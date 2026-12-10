@@ -1,21 +1,30 @@
 // audio_apple.mm — Apple (iOS / macOS) AudioUnit backend for the Artemis
 // compat engine.
 //
-// Structure mirrors the other backends (Android OpenSL ES) so behaviour such as
-// one output AudioUnit per voice; Vorbis decoding and intro/loop sequencing
-// stay in shared engine code, and the render callback only pulls the requested
-// stereo block from the PcmStream (padding the tail with silence) plus pan and
-// volume. Retired voices are queued to a releaser thread that stops the unit
-// and waits for any in-flight render callback before disposing it, so no
-// callback outlives its voice. Voices are never released on the render thread.
+// Decode-ahead architecture (RT-safe, mirroring Android OpenSL):
+//   - A dedicated background feed thread decodes Vorbis and FFmpeg movie audio
+//     into each voice's lock-free SPSC PcmFeedBuffer. When no live voice needs
+//     decoding (idle or paused), the feed thread sleeps indefinitely on its
+//     condition variable (zero idle wakeups).
+//   - The CoreAudio real-time render callback (OnRender) ONLY pulls pre-decoded
+//     stereo PCM from PcmFeedBuffer, pads silence on EOF/underrun, and applies
+//     pan and linear gain. It NEVER locks a mutex, NEVER calls getenv/stdio,
+//     NEVER allocates on the heap, and NEVER touches PcmStream.
+//   - macOS uses kAudioUnitSubType_DefaultOutput so plugging/unplugging
+//     headphones or switching Bluetooth/AirPods migrates active playback
+//     seamlessly without hardcoding an AudioDeviceID or touching the microphone;
+//     iOS uses kAudioUnitSubType_RemoteIO.
+//   - Retired voices are silenced immediately via an atomic flag and disposed
+//     asynchronously on a releaser thread without ever calling AudioOutputUnitStop
+//     while holding the voice-map mutex.
 //
 // PlaybackMs follows the OHAudio presentation-clock contract: the render
-// callback publishes the sample time of the buffer it is rendering, and the
-// unit keeps rendering (silence) after the stream ends, so the clock keeps
-// advancing past the submitted frame count exactly like
-// OH_AudioRenderer_GetTimestamp. A voice created while paused is never started
-// and therefore reports no presentation clock (-1).
+// callback advances the presentation sample count while rendering, and the
+// unit keeps rendering silence after the stream ends so the clock advances
+// past the submitted frame count. A voice created while paused is never
+// started and reports no presentation clock (-1).
 #include "audio/audio.h"
+#include "audio/pcm_ring.h"
 #include "audio/vorbis_stream.h"
 
 #import <TargetConditionals.h>
@@ -27,37 +36,74 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "log/logger.h"
-#include <cstdio>
-#include <cstdlib>
 #include "pack/pack_manager.h"
 
 namespace artc {
 
 namespace {
 
+// 16384 requested frames -> PcmRing allocates 65536 samples (32767 stereo frames,
+// ~682 ms at 48 kHz / ~743 ms at 44.1 kHz, 128 KiB per active voice). This absorbs
+// Vorbis/FFmpeg decode jitter and Bluetooth output buffers while letting the feed
+// thread sleep up to 80 ms between refills.
+constexpr size_t kRingFrames = 16384;
+// Prime 4096 frames (~85 ms at 48 kHz) synchronously before starting the unit so
+// short SFX finish decoding up front and long streams start without underruns.
+constexpr size_t kPrimeFrames = 4096;
+
+// Cache environment probe flag once off the real-time thread.
+bool AudioProbeEnabled() {
+    static const bool enabled = (std::getenv("ARTC_AUDIO_PROBE") != nullptr);
+    return enabled;
+}
+
 struct Voice {
     AudioUnit unit = nullptr;
+    std::mutex unit_mutex;           // control-plane ONLY (never OnRender or FeedLoop)
+    bool unit_running = false;       // protected by unit_mutex
+
+    // Owned exclusively by the producer (PlayStream prime, then FeedLoop).
+    // Never accessed by OnRender.
     std::unique_ptr<PcmStream> source;
+    PcmFeedBuffer buffer{kRingFrames};
+
     uint64_t total_frames = 0;
+    int sample_rate = 0;
     std::string key;
+
+    // Presentation clock state touched only on the single CoreAudio render
+    // thread for this AudioUnit.
+    int64_t last_sample_time = 0;
+    int64_t render_clock_frames = 0;
+    size_t prev_render_frames = 0;
+    bool has_sample_time = false;
+
     std::atomic<uint64_t> submitted_frames{0};
-    std::atomic<int64_t> presented_frames{0};  // render-clock sample time, frames
+    std::atomic<int64_t> presented_frames{0};
+    std::atomic<uint64_t> render_calls{0};
+    std::atomic<uint64_t> underruns{0};
     std::atomic<bool> finished{false};
     std::atomic<bool> started{false};
-    std::mutex mutex;              // serializes the render callback vs disposal
-    int sample_rate = 0;
+    std::atomic<bool> stopping{false};
+    std::atomic<bool> want_paused{false};
+    std::atomic<int> in_render{0};
     std::atomic<int> vol1000{1000};
     std::atomic<int> pan1000{0};
 };
@@ -68,70 +114,103 @@ float VolumeToGain(int vol1000) {
     return static_cast<float>(vol1000) / 1000.0f;
 }
 
-// Render callback: pull the requested stereo block from the stream, pad the
-// tail with silence, then apply pan and volume. Once published, the voice's
-// source is read only here (a single render thread per unit, like the OHAudio
-// write-data callback).
+// Real-time render callback: lock-free, allocation-free, syscall-free.
+// Pulls pre-decoded stereo PCM from the SPSC PcmFeedBuffer, pads the tail
+// with silence, and applies constant-power pan and linear volume.
 OSStatus OnRender(void *inRefCon, AudioUnitRenderActionFlags *,
                   const AudioTimeStamp *inTimeStamp, UInt32, UInt32,
                   AudioBufferList *ioData) {
     auto *v = static_cast<Voice *>(inRefCon);
-    if (std::getenv("ARTC_AUDIO_PROBE")) {
-        static std::atomic<uint64_t> entered{0};
-        const auto k = entered.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (k <= 3)
-            std::fprintf(stderr, "[probe] enter #%llu v=%p io=%p buffers=%u\n",
-                         (unsigned long long)k, (void *)v, (void *)ioData,
-                         ioData ? (unsigned)ioData->mNumberBuffers : 0u);
-        if (k <= 3) std::fflush(stderr);
-    }
     if (!v || !ioData || ioData->mNumberBuffers < 1) return noErr;
-    if (std::getenv("ARTC_AUDIO_PROBE")) {
-        static std::atomic<uint64_t> calls{0};
-        const auto n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n % 100 == 0) {
-            std::fprintf(stderr, "[probe] render calls=%llu submitted=%llu presented=%lld\n",
-                         (unsigned long long)n,
-                         (unsigned long long)v->submitted_frames.load(),
-                         (long long)v->presented_frames.load());
-            std::fflush(stderr);
-        }
-    }
     AudioBuffer &buf = ioData->mBuffers[0];
     if (!buf.mData || buf.mDataByteSize == 0) return noErr;
-    if (inTimeStamp)
-        v->presented_frames.store(static_cast<int64_t>(inTimeStamp->mSampleTime),
-                                  std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lk(v->mutex);
+
+    struct RenderScope {
+        std::atomic<int> &counter;
+        explicit RenderScope(std::atomic<int> &c) : counter(c) {
+            counter.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~RenderScope() { counter.fetch_sub(1, std::memory_order_release); }
+    } scope(v->in_render);
+
+    if (v->stopping.load(std::memory_order_acquire)) {
+        std::memset(buf.mData, 0, buf.mDataByteSize);
+        return noErr;
+    }
+
+    v->render_calls.fetch_add(1, std::memory_order_relaxed);
     auto *out = static_cast<int16_t *>(buf.mData);
     const size_t frames = buf.mDataByteSize / (sizeof(int16_t) * 2);
-    const size_t written = v->source->ReadStereo(out, frames);
-    v->submitted_frames.fetch_add(written, std::memory_order_relaxed);
+
+    // Advance monotonic presentation clock. Clamp discontinuities so a device
+    // switch (headphones/AirPods) or PauseAll/ResumeAll restart never moves
+    // PlaybackMs backwards or jumps forward by the paused wall-clock duration.
+    if (inTimeStamp && (inTimeStamp->mFlags & kAudioTimeStampSampleTimeValid)) {
+        const int64_t sample_time = static_cast<int64_t>(inTimeStamp->mSampleTime);
+        if (!v->has_sample_time) {
+            v->has_sample_time = true;
+            v->last_sample_time = sample_time;
+            v->render_clock_frames = 0;
+        } else {
+            const int64_t delta = sample_time - v->last_sample_time;
+            const int64_t max_delta = static_cast<int64_t>(
+                std::max<size_t>(4096, std::max(v->prev_render_frames, frames) * 4));
+            if (delta > 0 && delta <= max_delta) {
+                v->render_clock_frames += delta;
+            } else {
+                v->render_clock_frames += static_cast<int64_t>(v->prev_render_frames);
+            }
+            v->last_sample_time = sample_time;
+        }
+    } else if (v->prev_render_frames > 0) {
+        v->render_clock_frames += static_cast<int64_t>(v->prev_render_frames);
+    }
+    v->prev_render_frames = frames;
+    v->presented_frames.store(v->render_clock_frames, std::memory_order_relaxed);
+
+    const auto drained = v->buffer.Drain(out, frames);
+    const size_t written = drained.frames;
+    if (drained.underrun) {
+        v->underruns.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (written > 0) {
+        v->submitted_frames.fetch_add(written, std::memory_order_relaxed);
+    }
     const size_t bytes = written * sizeof(int16_t) * 2;
-    if (bytes < buf.mDataByteSize)
+    if (bytes < buf.mDataByteSize) {
         std::memset(static_cast<uint8_t *>(buf.mData) + bytes, 0,
                     buf.mDataByteSize - bytes);
-    if (v->source->Ended()) v->finished = true;
-    ApplyStereoPan(out, written, v->pan1000.load(std::memory_order_relaxed));
-    const float gain = VolumeToGain(v->vol1000.load(std::memory_order_relaxed));
-    if (gain < 1.0f) {
-        for (size_t i = 0; i < written * 2; ++i)
-            out[i] = static_cast<int16_t>(std::lround(static_cast<float>(out[i]) * gain));
+    }
+    if (written > 0) {
+        ApplyStereoPan(out, written, v->pan1000.load(std::memory_order_relaxed));
+        const float gain = VolumeToGain(v->vol1000.load(std::memory_order_relaxed));
+        if (gain < 1.0f) {
+            for (size_t i = 0; i < written * 2; ++i) {
+                out[i] = static_cast<int16_t>(std::lround(static_cast<float>(out[i]) * gain));
+            }
+        }
+    }
+    // Publish finished AFTER updating submitted_frames so IsPlaying() sees the
+    // final submitted count once finished becomes true.
+    if (drained.drained) {
+        v->finished.store(true, std::memory_order_release);
     }
     return noErr;
 }
 
-// One output unit per voice in the stream's own sample rate (the I/O unit
-// converts to the hardware route, like one OHAudio renderer per voice).
-// iOS uses AURemoteIO; macOS uses AUHAL in output-only mode.
+// One output unit per voice in the stream's own sample rate (the output unit
+// converts to the hardware route). iOS uses AURemoteIO; macOS uses
+// DefaultOutput so live voices follow system output device changes
+// (headphones, Bluetooth/AirPods) without touching the microphone.
 AudioUnit CreateVoiceUnit(int sample_rate, Voice *voice) {
+    if (sample_rate <= 0) return nullptr;
     AudioComponentDescription desc{};
     desc.componentType = kAudioUnitType_Output;
     desc.componentManufacturer = kAudioUnitManufacturer_Apple;
 #if TARGET_OS_IOS
     desc.componentSubType = kAudioUnitSubType_RemoteIO;
 #else
-    desc.componentSubType = kAudioUnitSubType_HALOutput;
+    desc.componentSubType = kAudioUnitSubType_DefaultOutput;
 #endif
     AudioComponent component = AudioComponentFindNext(nullptr, &desc);
     if (!component) {
@@ -140,41 +219,7 @@ AudioUnit CreateVoiceUnit(int sample_rate, Voice *voice) {
     }
     AudioUnit unit = nullptr;
     if (AudioComponentInstanceNew(component, &unit) != noErr || !unit) return nullptr;
-#if !TARGET_OS_IOS
-    // AUHAL on macOS: output only, never touch the microphone. The output
-    // element is 0; the input element of an output unit is 1.
-    const UInt32 enable = 1;
-    const UInt32 disable = 0;
-    if (AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO,
-                             kAudioUnitScope_Output, 0, &enable, sizeof(enable)) != noErr ||
-        AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO,
-                             kAudioUnitScope_Input, 1, &disable, sizeof(disable)) != noErr) {
-        AudioComponentInstanceDispose(unit);
-        return nullptr;
-    }
-#endif
-    // AUHAL starts successfully with no device but then never pulls the render
-    // callback (silent audio). Bind the current default output device first;
-    // the next voice picks up a device switch.
-    {
-        AudioDeviceID device = 0;
-        UInt32 size = sizeof(device);
-        AudioObjectPropertyAddress addr{kAudioHardwarePropertyDefaultOutputDevice,
-                                        kAudioObjectPropertyScopeGlobal,
-                                        kAudioObjectPropertyElementMain};
-        const OSStatus got = AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr,
-                                                        &size, &device);
-        if (got == noErr && device != 0) {
-            const OSStatus set = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
-                                                      kAudioUnitScope_Global, 0, &device, sizeof(device));
-            if (std::getenv("ARTC_AUDIO_PROBE")) {
-                std::fprintf(stderr, "[probe] device=%u get=%d set=%d\n", (unsigned)device, (int)got, (int)set);
-                std::fflush(stderr);
-            }
-        } else {
-            Log(kLogWarn, "audio: no default output device; AudioUnit may stay silent");
-        }
-    }
+
     // Client format: interleaved stereo signed 16-bit (PcmStream contract).
     AudioStreamBasicDescription fmt{};
     fmt.mFormatID = kAudioFormatLinearPCM;
@@ -198,19 +243,23 @@ AudioUnit CreateVoiceUnit(int sample_rate, Voice *voice) {
     return unit;
 }
 
-// Retire path: runs on the releaser thread. AudioOutputUnitStop only prevents
-// *new* callbacks, so wait for an in-flight one to leave the source before the
-// unit (and with it the source) is disposed.
-void DestroyVoice(std::unique_ptr<Voice> &v) {
+// Retire path: runs on the releaser thread (never holding the voice-map mutex).
+void DestroyVoice(std::shared_ptr<Voice> &v) {
     if (!v) return;
-    if (v->unit) {
-        AudioOutputUnitStop(v->unit);
-        {
-            std::lock_guard<std::mutex> lk(v->mutex);
+    v->stopping.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(v->unit_mutex);
+        if (v->unit) {
+            AudioOutputUnitStop(v->unit);
+            AudioUnitUninitialize(v->unit);
+            AudioComponentInstanceDispose(v->unit);
+            v->unit = nullptr;
+            v->unit_running = false;
         }
-        AudioUnitUninitialize(v->unit);
-        AudioComponentInstanceDispose(v->unit);
-        v->unit = nullptr;
+    }
+    // Defensive barrier: guarantee no in-flight OnRender outlives Voice.
+    while (v->in_render.load(std::memory_order_acquire) > 0) {
+        std::this_thread::yield();
     }
     v.reset();
 }
@@ -219,48 +268,183 @@ void DestroyVoice(std::unique_ptr<Voice> &v) {
 
 struct Audio::Impl {
     PackManager *packs = nullptr;
+    const bool probe = AudioProbeEnabled();
     std::mutex mutex;
-    std::map<std::string, std::unique_ptr<Voice>> voices;
+    std::map<std::string, std::shared_ptr<Voice>> voices;
     bool paused = false;
+
+    // Background decode-ahead thread (keeps Vorbis/FFmpeg off CoreAudio RT).
+    std::mutex feed_mutex;
+    std::condition_variable feed_cv;
+    bool feed_closing = false;
+    bool feed_wake = false;
+    std::thread feeder;
+
+    // Asynchronous AudioUnit disposal thread (keeps Stop/Dispose off engine thread).
     std::mutex retire_mutex;
     std::condition_variable retire_ready;
-    std::deque<std::unique_ptr<Voice>> retired;
-    bool closing = false;
+    std::deque<std::shared_ptr<Voice>> retired;
+    bool retire_closing = false;
     std::thread releaser;
 
-    Impl() : releaser([this] {
-        for (;;) {
-            std::unique_ptr<Voice> voice;
-            {
-                std::unique_lock<std::mutex> lock(retire_mutex);
-                retire_ready.wait(lock, [this] { return closing || !retired.empty(); });
-                if (retired.empty()) return;
-                voice = std::move(retired.front());
-                retired.pop_front();
-            }
-            // Stop and dispose are synchronous but still wait on the render
-            // thread; keep that off the engine's render/input thread.
-            DestroyVoice(voice);
-        }
-    }) {}
+    Impl()
+        : feeder([this] { FeedLoop(); }),
+          releaser([this] {
+              pthread_setname_np("artc-audio-retire");
+              for (;;) {
+                  std::shared_ptr<Voice> voice;
+                  {
+                      std::unique_lock<std::mutex> lock(retire_mutex);
+                      retire_ready.wait(lock, [this] {
+                          return retire_closing || !retired.empty();
+                      });
+                      if (retired.empty()) return;
+                      voice = std::move(retired.front());
+                      retired.pop_front();
+                  }
+                  DestroyVoice(voice);
+              }
+          }) {}
 
     ~Impl() {
+        // Join feeder before releaser so no Feed() holds a Voice while
+        // the backend is tearing down.
+        {
+            std::lock_guard<std::mutex> lock(feed_mutex);
+            feed_closing = true;
+        }
+        feed_cv.notify_all();
+        if (feeder.joinable()) feeder.join();
+
         {
             std::lock_guard<std::mutex> lock(retire_mutex);
-            closing = true;
+            retire_closing = true;
         }
-        retire_ready.notify_one();
-        releaser.join();  // every callback has ended before unloading the backend
+        retire_ready.notify_all();
+        if (releaser.joinable()) releaser.join();
     }
 
-    void Retire(std::unique_ptr<Voice> &voice) {
+    void WakeFeed() {
+        {
+            std::lock_guard<std::mutex> lock(feed_mutex);
+            feed_wake = true;
+        }
+        feed_cv.notify_one();
+    }
+
+    // Must be called WITHOUT holding `mutex` so AudioUnit teardown never
+    // blocks or deadlocks control-plane queries or other voices.
+    void EnqueueRetire(std::shared_ptr<Voice> voice) {
         if (!voice) return;
-        if (voice->unit) AudioOutputUnitStop(voice->unit);  // silence immediately
+        voice->stopping.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(retire_mutex);
             retired.push_back(std::move(voice));
         }
         retire_ready.notify_one();
+    }
+
+    void EnqueueRetireBatch(std::vector<std::shared_ptr<Voice>> &batch) {
+        if (batch.empty()) return;
+        for (auto &v : batch) {
+            if (v) v->stopping.store(true, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lock(retire_mutex);
+            for (auto &v : batch) {
+                if (v) retired.push_back(std::move(v));
+            }
+        }
+        batch.clear();
+        retire_ready.notify_one();
+    }
+
+    void FeedLoop() {
+        pthread_setname_np("artc-audio-feed");
+        uint64_t last_log_ms = 0;
+        uint64_t reported_underruns = 0;
+        for (;;) {
+            std::vector<std::shared_ptr<Voice>> snapshot;
+            bool is_paused = false;
+            {
+                std::lock_guard<std::mutex> lk(mutex);
+                is_paused = paused;
+                snapshot.reserve(voices.size());
+                for (const auto &kv : voices) {
+                    if (kv.second) snapshot.push_back(kv.second);
+                }
+            }
+
+            bool any_needs_feed = false;
+            int sleep_ms = 80;
+            uint64_t total_underruns = 0;
+            if (!is_paused) {
+                for (const auto &v : snapshot) {
+                    total_underruns += v->underruns.load(std::memory_order_relaxed);
+                    if (v->stopping.load(std::memory_order_acquire) ||
+                        v->buffer.StreamEnded() || !v->source) {
+                        continue;
+                    }
+                    v->buffer.Feed(*v->source, 0, &v->stopping);
+                    if (!v->stopping.load(std::memory_order_acquire) &&
+                        !v->buffer.StreamEnded()) {
+                        any_needs_feed = true;
+                        const size_t avail_frames = v->buffer.AvailableFrames();
+                        const int sr = v->sample_rate > 0 ? v->sample_rate : 48000;
+                        const int avail_ms = static_cast<int>(
+                            (avail_frames * 1000) / static_cast<size_t>(sr));
+                        const int target_ms = std::clamp(avail_ms / 3, 5, 80);
+                        sleep_ms = std::min(sleep_ms, target_ms);
+                    }
+                }
+            }
+
+            if (any_needs_feed || probe) {
+                const uint64_t now_ms = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
+                if (now_ms - last_log_ms >= 5000) {
+                    last_log_ms = now_ms;
+                    if (total_underruns > reported_underruns) {
+                        reported_underruns = total_underruns;
+                        Log(kLogWarn, "audio: Apple underruns=" +
+                                          std::to_string(total_underruns));
+                    }
+                    if (probe && !snapshot.empty()) {
+                        for (const auto &v : snapshot) {
+                            std::fprintf(stderr,
+                                         "[probe] key=%s calls=%llu submitted=%llu "
+                                         "presented=%lld underruns=%llu\n",
+                                         v->key.c_str(),
+                                         (unsigned long long)v->render_calls.load(std::memory_order_relaxed),
+                                         (unsigned long long)v->submitted_frames.load(std::memory_order_relaxed),
+                                         (long long)v->presented_frames.load(std::memory_order_relaxed),
+                                         (unsigned long long)v->underruns.load(std::memory_order_relaxed));
+                        }
+                        std::fflush(stderr);
+                    }
+                }
+            }
+
+            // Release snapshot before sleeping so retired voices drop promptly.
+            snapshot.clear();
+
+            std::unique_lock<std::mutex> lk(feed_mutex);
+            if (feed_closing) return;
+            if (feed_wake) {
+                feed_wake = false;
+                continue;
+            }
+            if (!any_needs_feed || is_paused) {
+                // Idle / paused / all streams decoded: zero timer wakeups.
+                feed_cv.wait(lk, [this] { return feed_closing || feed_wake; });
+                feed_wake = false;
+            } else {
+                feed_cv.wait_for(lk, std::chrono::milliseconds(sleep_ms),
+                                 [this] { return feed_closing || feed_wake; });
+                feed_wake = false;
+            }
+        }
     }
 };
 
@@ -290,7 +474,7 @@ void Audio::Init(PackManager *packs) {
         }
     }
 #endif
-    Log(kLogInfo, "audio: Apple AudioUnit backend ready");
+    Log(kLogInfo, "audio: Apple AudioUnit backend ready (decode-ahead feed thread)");
 }
 
 void Audio::Shutdown() {
@@ -301,7 +485,7 @@ void Audio::Shutdown() {
 bool Audio::Play(const std::string &key, const std::string &file, bool loop, int vol) {
     auto source = std::make_unique<VorbisStream>();
     if (!impl_->packs || !source->Open(
-            [this](const std::string& name, std::vector<uint8_t>& bytes) {
+            [this](const std::string &name, std::vector<uint8_t> &bytes) {
                 return impl_->packs->Read(name, bytes);
             }, file, loop)) {
         Log(kLogWarn, "audio: cannot open Vorbis stream: " + file);
@@ -310,55 +494,104 @@ bool Audio::Play(const std::string &key, const std::string &file, bool loop, int
     return PlayStream(key, std::move(source), vol);
 }
 
-bool Audio::PlayStream(const std::string& key, std::unique_ptr<PcmStream> source, int vol) {
+bool Audio::PlayStream(const std::string &key, std::unique_ptr<PcmStream> source, int vol) {
     if (!source) return false;
-    auto voice = std::make_unique<Voice>();
+    const int sample_rate = source->SampleRate();
+    if (sample_rate <= 0) return false;
+
+    auto voice = std::make_shared<Voice>();
     voice->source = std::move(source);
-    const int sample_rate = voice->source->SampleRate();
     voice->total_frames = voice->source->FrameCount();
     voice->key = key;
     voice->sample_rate = sample_rate;
-    voice->vol1000 = vol < 0 ? 0 : (vol > 1000 ? 1000 : vol);
+    voice->vol1000.store(std::clamp(vol, 0, 1000), std::memory_order_relaxed);
+
+    // Prime the SPSC buffer before the voice is visible to the feed thread or
+    // AudioUnit callback: race-free single-producer fill avoids startup
+    // underruns and completes short SFX before the first render callback.
+    voice->buffer.Feed(*voice->source, kPrimeFrames);
 
     voice->unit = CreateVoiceUnit(sample_rate, voice.get());
     if (!voice->unit) {
         Log(kLogError, "audio: AudioUnit create failed: " + key);
         return false;
     }
+
     const uint64_t voice_frames = voice->total_frames;
+    std::shared_ptr<Voice> old_voice;
+    bool start_paused = false;
     {
         std::lock_guard<std::mutex> lk(impl_->mutex);
         auto it = impl_->voices.find(key);
         if (it != impl_->voices.end()) {
-            impl_->Retire(it->second);
+            old_voice = std::move(it->second);
+            if (old_voice) old_voice->stopping.store(true, std::memory_order_release);
             impl_->voices.erase(it);
         }
-        const OSStatus start_status = impl_->paused ? noErr : AudioOutputUnitStart(voice->unit);
-        if (std::getenv("ARTC_AUDIO_PROBE")) {
-            UInt32 running = 0; UInt32 rsz = sizeof(running);
-            const OSStatus q = AudioUnitGetProperty(voice->unit, kAudioOutputUnitProperty_IsRunning,
-                                                    kAudioUnitScope_Global, 0, &running, &rsz);
-            AudioStreamBasicDescription got{};
-            UInt32 gsz = sizeof(got);
-            const OSStatus fq = AudioUnitGetProperty(voice->unit, kAudioUnitProperty_StreamFormat,
-                                                     kAudioUnitScope_Input, 0, &got, &gsz);
-            std::fprintf(stderr, "[probe] post-start %s runningQuery=%d running=%u fmtQuery=%d rate=%.0f ch=%u frames=%u bits=%u\n",
-                         key.c_str(), (int)q, (unsigned)running, (int)fq,
-                         (double)got.mSampleRate, (unsigned)got.mChannelsPerFrame,
-                         (unsigned)got.mFramesPerPacket, (unsigned)got.mBitsPerChannel);
-            std::fflush(stderr);
+        start_paused = impl_->paused;
+        voice->want_paused.store(start_paused, std::memory_order_release);
+        impl_->voices[key] = voice;
+    }
+
+    // Retire any replaced voice outside impl_->mutex.
+    if (old_voice) impl_->EnqueueRetire(std::move(old_voice));
+
+    // Start the AudioUnit outside impl_->mutex, serialized with PauseAll /
+    // ResumeAll / DestroyVoice via voice->unit_mutex.
+    OSStatus start_status = noErr;
+    bool failed_start = false;
+    {
+        std::lock_guard<std::mutex> ulk(voice->unit_mutex);
+        if (voice->unit && !voice->stopping.load(std::memory_order_acquire) &&
+            !voice->want_paused.load(std::memory_order_acquire) &&
+            !voice->unit_running) {
+            start_status = AudioOutputUnitStart(voice->unit);
+            if (impl_->probe) {
+                UInt32 running = 0;
+                UInt32 rsz = sizeof(running);
+                const OSStatus q = AudioUnitGetProperty(
+                    voice->unit, kAudioOutputUnitProperty_IsRunning,
+                    kAudioUnitScope_Global, 0, &running, &rsz);
+                AudioStreamBasicDescription got{};
+                UInt32 gsz = sizeof(got);
+                const OSStatus fq = AudioUnitGetProperty(
+                    voice->unit, kAudioUnitProperty_StreamFormat,
+                    kAudioUnitScope_Input, 0, &got, &gsz);
+                std::fprintf(stderr,
+                             "[probe] post-start %s status=%d runningQuery=%d running=%u "
+                             "fmtQuery=%d rate=%.0f ch=%u frames=%u bits=%u\n",
+                             key.c_str(), (int)start_status, (int)q, (unsigned)running,
+                             (int)fq, (double)got.mSampleRate,
+                             (unsigned)got.mChannelsPerFrame,
+                             (unsigned)got.mFramesPerPacket,
+                             (unsigned)got.mBitsPerChannel);
+                std::fflush(stderr);
+            }
+            if (start_status == noErr) {
+                voice->unit_running = true;
+                voice->started.store(true, std::memory_order_release);
+            } else {
+                failed_start = true;
+            }
         }
-        if (std::getenv("ARTC_AUDIO_PROBE"))
-            Log(kLogInfo, std::string("audio-probe: start ") + key + " -> " +
-                              std::to_string(static_cast<int>(start_status)) +
-                              " paused=" + std::to_string(impl_->paused ? 1 : 0));
-        if (!impl_->paused && start_status != noErr) {
-            Log(kLogError, "audio: AudioUnit start failed: " + key);
-            impl_->Retire(voice);
-            return false;
+    }
+
+    if (failed_start) {
+        Log(kLogError, "audio: AudioUnit start failed: " + key +
+                           " status=" + std::to_string(static_cast<int>(start_status)));
+        {
+            std::lock_guard<std::mutex> lk(impl_->mutex);
+            auto it = impl_->voices.find(key);
+            if (it != impl_->voices.end() && it->second == voice) {
+                impl_->voices.erase(it);
+            }
         }
-        voice->started = !impl_->paused;
-        impl_->voices[key] = std::move(voice);
+        impl_->EnqueueRetire(std::move(voice));
+        return false;
+    }
+
+    if (!start_paused && !voice->buffer.StreamEnded()) {
+        impl_->WakeFeed();
     }
 
     Log(kLogInfo, "audio: play " + key + " [2ch " + std::to_string(sample_rate) + "Hz " +
@@ -367,17 +600,17 @@ bool Audio::PlayStream(const std::string& key, std::unique_ptr<PcmStream> source
     return true;
 }
 
-double Audio::PlaybackMs(const std::string& key) const {
+double Audio::PlaybackMs(const std::string &key) const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     const auto it = impl_->voices.find(key);
     if (it == impl_->voices.end() || !it->second) return -1;
     const Voice &v = *it->second;
-    if (!v.started.load(std::memory_order_relaxed)) return -1;  // never rendered
+    if (!v.started.load(std::memory_order_acquire)) return -1;  // never rendered
     return 1000.0 * static_cast<double>(v.presented_frames.load(std::memory_order_relaxed)) /
            static_cast<double>(v.sample_rate);
 }
 
-double Audio::DurationMs(const std::string& key) const {
+double Audio::DurationMs(const std::string &key) const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     const auto it = impl_->voices.find(key);
     if (it == impl_->voices.end() || !it->second) return -1;
@@ -388,11 +621,16 @@ double Audio::DurationMs(const std::string& key) const {
 }
 
 void Audio::Stop(const std::string &key) {
-    std::lock_guard<std::mutex> lk(impl_->mutex);
-    auto it = impl_->voices.find(key);
-    if (it == impl_->voices.end()) return;
-    impl_->Retire(it->second);
-    impl_->voices.erase(it);
+    std::shared_ptr<Voice> doomed;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mutex);
+        auto it = impl_->voices.find(key);
+        if (it == impl_->voices.end()) return;
+        doomed = std::move(it->second);
+        if (doomed) doomed->stopping.store(true, std::memory_order_release);
+        impl_->voices.erase(it);
+    }
+    impl_->EnqueueRetire(std::move(doomed));
 }
 
 bool Audio::IsPlaying(const std::string &key) const {
@@ -400,51 +638,93 @@ bool Audio::IsPlaying(const std::string &key) const {
     auto it = impl_->voices.find(key);
     if (it == impl_->voices.end() || !it->second) return false;
     const Voice &v = *it->second;
-    if (!v.finished.load()) return true;
+    if (!v.finished.load(std::memory_order_acquire)) return true;
     // The callback queues PCM ahead of the speaker: keep reporting playing
     // until the rendered sample time passes the submitted frame count.
-    return static_cast<double>(v.presented_frames.load()) <
-           static_cast<double>(v.submitted_frames.load());
+    return v.presented_frames.load(std::memory_order_relaxed) <
+           static_cast<int64_t>(v.submitted_frames.load(std::memory_order_relaxed));
 }
 
 void Audio::StopAll() {
-    std::lock_guard<std::mutex> lk(impl_->mutex);
-    for (auto &kv : impl_->voices) impl_->Retire(kv.second);
-    impl_->voices.clear();
+    std::vector<std::shared_ptr<Voice>> doomed;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mutex);
+        doomed.reserve(impl_->voices.size());
+        for (auto &kv : impl_->voices) {
+            if (kv.second) {
+                kv.second->stopping.store(true, std::memory_order_release);
+                doomed.push_back(std::move(kv.second));
+            }
+        }
+        impl_->voices.clear();
+    }
+    impl_->EnqueueRetireBatch(doomed);
 }
 
 void Audio::SetVolume(const std::string &key, int vol) {
     std::lock_guard<std::mutex> lk(impl_->mutex);
     auto it = impl_->voices.find(key);
     if (it == impl_->voices.end() || !it->second) return;
-    it->second->vol1000 = vol < 0 ? 0 : (vol > 1000 ? 1000 : vol);
+    it->second->vol1000.store(std::clamp(vol, 0, 1000), std::memory_order_relaxed);
 }
 
 void Audio::SetPan(const std::string &key, int pan) {
     std::lock_guard<std::mutex> lk(impl_->mutex);
     const auto it = impl_->voices.find(key);
-    if (it != impl_->voices.end() && it->second)
+    if (it != impl_->voices.end() && it->second) {
         it->second->pan1000.store(std::clamp(pan, -1000, 1000), std::memory_order_relaxed);
+    }
 }
 
 void Audio::PauseAll() {
-    std::lock_guard<std::mutex> lk(impl_->mutex);
-    impl_->paused = true;
-    for (auto &kv : impl_->voices)
-        if (kv.second && kv.second->unit && kv.second->started.load())
-            AudioOutputUnitStop(kv.second->unit);
+    std::vector<std::shared_ptr<Voice>> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mutex);
+        impl_->paused = true;
+        snapshot.reserve(impl_->voices.size());
+        for (auto &kv : impl_->voices) {
+            if (kv.second) {
+                kv.second->want_paused.store(true, std::memory_order_release);
+                snapshot.push_back(kv.second);
+            }
+        }
+    }
+    for (auto &v : snapshot) {
+        std::lock_guard<std::mutex> ulk(v->unit_mutex);
+        if (v->unit && !v->stopping.load(std::memory_order_acquire) &&
+            v->want_paused.load(std::memory_order_acquire) && v->unit_running) {
+            AudioOutputUnitStop(v->unit);
+            v->unit_running = false;
+        }
+    }
 }
 
 void Audio::ResumeAll() {
-    std::lock_guard<std::mutex> lk(impl_->mutex);
-    impl_->paused = false;
-    for (auto &kv : impl_->voices) {
-        if (!kv.second || !kv.second->unit) continue;
-        // Starting an already-running unit is a no-op; this also starts voices
-        // that were created while paused (OHAudio resumes those too).
-        if (AudioOutputUnitStart(kv.second->unit) == noErr)
-            kv.second->started = true;
+    std::vector<std::shared_ptr<Voice>> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mutex);
+        impl_->paused = false;
+        snapshot.reserve(impl_->voices.size());
+        for (auto &kv : impl_->voices) {
+            if (kv.second) {
+                kv.second->want_paused.store(false, std::memory_order_release);
+                snapshot.push_back(kv.second);
+            }
+        }
     }
+    for (auto &v : snapshot) {
+        std::lock_guard<std::mutex> ulk(v->unit_mutex);
+        if (v->unit && !v->stopping.load(std::memory_order_acquire) &&
+            !v->want_paused.load(std::memory_order_acquire) && !v->unit_running) {
+            // Starting an unstarted unit also launches voices created while
+            // paused (OHAudio parity).
+            if (AudioOutputUnitStart(v->unit) == noErr) {
+                v->unit_running = true;
+                v->started.store(true, std::memory_order_release);
+            }
+        }
+    }
+    impl_->WakeFeed();
 }
 
 } // namespace artc

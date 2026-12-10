@@ -58,30 +58,39 @@ void Audio::ResumeAll() {}
 #else // __ANDROID__ ---------------------------------------------------------
 
 // Decode-ahead design (T2-3): one feed thread decodes every voice's Vorbis
-// stream into its SPSC ring; the OpenSL buffer-queue callback only copies
-// ring → buffer (silence on underrun). See audio/pcm_ring.h.
+// stream into its SPSC PcmFeedBuffer; the OpenSL buffer-queue callback only
+// drains ring -> buffer (silence on underrun) without ever accessing PcmStream.
+// See audio/pcm_ring.h.
 struct Audio::Impl {
     PackManager* packs = nullptr;
     SLObjectItf engine_obj = nullptr;
     SLEngineItf engine = nullptr;
     SLObjectItf output_mix = nullptr;
-    bool paused = false;
+    std::atomic<bool> paused{false};
 
     // 2048 stereo frames per OpenSL buffer (matches the 4096-sample buffers);
     // the ring holds 8 chunks ≈ 0.37 s at 44.1 kHz, absorbing decode jitter.
-    static constexpr size_t kChunkSamples = 4096;
-    static constexpr size_t kRingSamples = kChunkSamples * 8;
+    static constexpr size_t kChunkFrames = 2048;
+    static constexpr size_t kChunkSamples = kChunkFrames * 2;
+    static constexpr size_t kRingFrames = kChunkFrames * 8;
 
     struct Voice {
+        enum class QueueResult { kQueued, kDrained, kError };
+
         SLObjectItf obj = nullptr;
         SLPlayItf play = nullptr;
         SLAndroidSimpleBufferQueueItf bq = nullptr;
+        // Producer-only after PlayStream publishes the voice (FeedLoop thread).
+        // Never accessed from the OpenSL callback or DurationMs().
         std::unique_ptr<PcmStream> source;
+        int sample_rate = 0;
+        uint64_t total_frames = 0;
         std::array<std::array<int16_t, 4096>, 2> buffers{};
         size_t next_buffer = 0;
         std::atomic<int> pan{0};
+        std::atomic<bool> stopping{false};
         std::mutex mutex;
-        PcmRing ring{kRingSamples};
+        PcmFeedBuffer buffer{kRingFrames};
         // Shared with Impl so the feed thread can report underruns even after
         // this voice is stopped.
         std::atomic<uint64_t> *underruns = nullptr;
@@ -94,36 +103,33 @@ struct Audio::Impl {
         // Only the feed thread (or the one-shot prime in PlayStream, before
         // the voice is published) may call this.
         size_t Feed() {
-            int16_t scratch[kChunkSamples];
-            size_t produced = 0;
-            while (ring.Space() >= kChunkSamples && !source->Ended()) {
-                const size_t frames = source->ReadStereo(scratch, kChunkSamples / 2);
-                if (!frames) break;
-                ring.Write(scratch, frames * 2);
-                produced += frames * 2;
-            }
-            return produced;
+            if (!source) return 0;
+            return buffer.Feed(*source, 0, &stopping) * 2;
         }
         // Consumer side (OpenSL callback): pure memory copy + silence padding.
-        bool Queue() {
+        // Uses acquire-synchronized EOS via PcmFeedBuffer (no cross-thread
+        // source->Ended() race and no tail-audio drop race).
+        QueueResult Queue() {
             auto& pcm = buffers[next_buffer];
             const size_t frames = pcm.size() / 2;
-            const size_t got = ring.Read(pcm.data(), pcm.size()) / 2;
+            const auto drained = buffer.Drain(pcm.data(), frames);
+            const size_t got = drained.frames;
+            if (got == 0 && drained.drained) {
+                // Stream finished and its tail is drained: stop queuing so
+                // the queue count reaches zero (IsPlaying -> false).
+                return QueueResult::kDrained;
+            }
             if (got < frames) {
                 std::fill(pcm.begin() + got * 2, pcm.end(), 0);
-                if (source->Ended()) {
-                    // Stream finished and its tail is drained: stop queuing so
-                    // the queue count reaches zero (IsPlaying → false).
-                    if (got == 0) return false;
-                } else if (underruns) {
+                if (drained.underrun && underruns) {
                     underruns->fetch_add(1, std::memory_order_relaxed);
                 }
             }
             ApplyStereoPan(pcm.data(), frames, pan.load(std::memory_order_relaxed));
             if ((*bq)->Enqueue(bq, pcm.data(), static_cast<SLuint32>(frames * 4)) != SL_RESULT_SUCCESS)
-                return false;
+                return QueueResult::kError;
             next_buffer = (next_buffer + 1) % buffers.size();
-            return true;
+            return QueueResult::kQueued;
         }
     };
 
@@ -134,6 +140,15 @@ struct Audio::Impl {
     std::atomic<bool> feed_running{false};
     std::mutex feed_mutex;
     std::condition_variable feed_cv;
+    bool feed_wake = false;
+
+    void WakeFeed() {
+        {
+            std::lock_guard<std::mutex> lk(feed_mutex);
+            feed_wake = true;
+        }
+        feed_cv.notify_all();
+    }
 
     std::shared_ptr<Voice> FindVoice(const std::string& key) {
         std::lock_guard<std::mutex> lk(voices_mutex);
@@ -143,7 +158,7 @@ struct Audio::Impl {
 
     void FeedLoop() {
         uint64_t last_log = 0;
-        while (feed_running.load(std::memory_order_relaxed)) {
+        while (feed_running.load(std::memory_order_acquire)) {
             std::vector<std::shared_ptr<Voice>> snapshot;
             {
                 std::lock_guard<std::mutex> lk(voices_mutex);
@@ -151,11 +166,37 @@ struct Audio::Impl {
                 for (const auto& kv : voices) snapshot.push_back(kv.second);
             }
             bool produced = false;
-            for (const auto& v : snapshot)
-                if (v->Feed()) produced = true;
+            bool any_live = false;
+            if (!paused.load(std::memory_order_acquire)) {
+                for (const auto& v : snapshot) {
+                    if (!v || v->stopping.load(std::memory_order_acquire) ||
+                        v->buffer.StreamEnded()) {
+                        continue;
+                    }
+                    if (v->Feed()) produced = true;
+                    if (!v->stopping.load(std::memory_order_acquire) &&
+                        !v->buffer.StreamEnded()) {
+                        any_live = true;
+                    }
+                }
+            }
+            snapshot.clear();
             if (!produced) {
                 std::unique_lock<std::mutex> lk(feed_mutex);
-                feed_cv.wait_for(lk, std::chrono::milliseconds(5));
+                if (!feed_running.load(std::memory_order_acquire)) break;
+                if (feed_wake) {
+                    feed_wake = false;
+                } else if (!any_live || paused.load(std::memory_order_acquire)) {
+                    feed_cv.wait(lk, [this] {
+                        return !feed_running.load(std::memory_order_acquire) || feed_wake;
+                    });
+                    feed_wake = false;
+                } else {
+                    feed_cv.wait_for(lk, std::chrono::milliseconds(5), [this] {
+                        return !feed_running.load(std::memory_order_acquire) || feed_wake;
+                    });
+                    feed_wake = false;
+                }
             }
             // Underrun report (callback pulled silence): 5s cadence keeps it
             // off the hot path while still surfacing real playback hiccups.
@@ -194,14 +235,14 @@ void Audio::Init(PackManager* packs) {
     if ((*impl_->engine)->CreateOutputMix(impl_->engine, &impl_->output_mix, 0, nullptr, nullptr) != SL_RESULT_SUCCESS) return;
     if ((*impl_->output_mix)->Realize(impl_->output_mix, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS) return;
     // Decode-ahead thread: all decoding leaves the callback thread.
-    impl_->feed_running = true;
+    impl_->feed_running.store(true, std::memory_order_release);
     impl_->feed = std::thread([this] { impl_->FeedLoop(); });
     Log(kLogInfo, "audio: OpenSL ES ready (decode-ahead feed thread)");
 }
 
 void Audio::Shutdown() {
-    if (impl_->feed_running.exchange(false)) {
-        impl_->feed_cv.notify_all();
+    if (impl_->feed_running.exchange(false, std::memory_order_acq_rel)) {
+        impl_->WakeFeed();
         if (impl_->feed.joinable()) impl_->feed.join();
     }
     StopAll();
@@ -222,10 +263,14 @@ bool Audio::Play(const std::string& key, const std::string& file, bool loop, int
 
 bool Audio::PlayStream(const std::string& key, std::unique_ptr<PcmStream> pcm, int vol) {
     if (!impl_->engine || !impl_->output_mix || !pcm) return false;
+    const int sample_rate = pcm->SampleRate();
+    if (sample_rate <= 0) return false;
     auto v = std::make_shared<Impl::Voice>();
-    v->source=std::move(pcm);
+    v->sample_rate = sample_rate;
+    v->total_frames = pcm->FrameCount();
+    v->source = std::move(pcm);
     SLDataLocator_AndroidSimpleBufferQueue loc = {SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, 2};
-    SLDataFormat_PCM format = {SL_DATAFORMAT_PCM, 2, static_cast<SLuint32>(v->source->SampleRate()) * 1000,
+    SLDataFormat_PCM format = {SL_DATAFORMAT_PCM, 2, static_cast<SLuint32>(sample_rate) * 1000,
         SL_PCMSAMPLEFORMAT_FIXED_16, SL_PCMSAMPLEFORMAT_FIXED_16,
         SL_SPEAKER_FRONT_LEFT | SL_SPEAKER_FRONT_RIGHT, SL_BYTEORDER_LITTLEENDIAN};
     SLDataSource source = {&loc, &format};
@@ -244,18 +289,29 @@ bool Audio::PlayStream(const std::string& key, std::unique_ptr<PcmStream> pcm, i
     v->underruns = &impl_->underruns;
     v->Feed();
     (*v->bq)->RegisterCallback(v->bq, voice_callback, v.get());
-    if (!v->Queue()) return false;   // both startup buffers are checked
-    if (!v->Queue()) return false;
+    // Short SFX (<= 2048 frames, ~46 ms) fit entirely in the first buffer, so
+    // the second Queue() legitimately sees empty ring + stream_ended (kDrained)
+    // and must succeed rather than dropping the sound.
+    if (v->Queue() != Impl::Voice::QueueResult::kQueued) return false;
+    if (v->Queue() == Impl::Voice::QueueResult::kError) return false;
     SLVolumeItf gain = nullptr;
     if ((*v->obj)->GetInterface(v->obj, SL_IID_VOLUME, &gain) == SL_RESULT_SUCCESS)
         (*gain)->SetVolumeLevel(gain, volume_to_mb(vol));
-    if (!impl_->paused && (*v->play)->SetPlayState(v->play, SL_PLAYSTATE_PLAYING) != SL_RESULT_SUCCESS)
-        return false;
+    std::shared_ptr<Impl::Voice> replaced;
     {
         std::lock_guard<std::mutex> lk(impl_->voices_mutex);
+        if (!impl_->paused.load(std::memory_order_acquire) &&
+            (*v->play)->SetPlayState(v->play, SL_PLAYSTATE_PLAYING) != SL_RESULT_SUCCESS)
+            return false;
+        auto it = impl_->voices.find(key);
+        if (it != impl_->voices.end()) {
+            replaced = std::move(it->second);
+            if (replaced) replaced->stopping.store(true, std::memory_order_release);
+        }
         impl_->voices[key] = v;
     }
-    impl_->feed_cv.notify_all();
+    replaced.reset();  // destroy any replaced OpenSL player outside voices_mutex
+    impl_->WakeFeed();
     Log(kLogInfo, "audio: play stream " + key);
     return true;
 }
@@ -269,26 +325,39 @@ double Audio::PlaybackMs(const std::string& key) const {
 
 double Audio::DurationMs(const std::string& key) const {
     const auto v = const_cast<Impl*>(impl_)->FindVoice(key);
-    if (!v || !v->source) return -1;
-    const int rate = v->source->SampleRate();
-    const uint64_t frames = v->source->FrameCount();
-    if (rate <= 0 || frames == 0) return -1;
-    return 1000.0 * static_cast<double>(frames) / static_cast<double>(rate);
+    if (!v || v->sample_rate <= 0 || v->total_frames == 0) return -1;
+    return 1000.0 * static_cast<double>(v->total_frames) / static_cast<double>(v->sample_rate);
 }
 
 void Audio::Stop(const std::string& key) {
+    std::shared_ptr<Impl::Voice> doomed;
     {
         std::lock_guard<std::mutex> lk(impl_->voices_mutex);
-        impl_->voices.erase(key);
+        auto it = impl_->voices.find(key);
+        if (it != impl_->voices.end()) {
+            doomed = std::move(it->second);
+            if (doomed) doomed->stopping.store(true, std::memory_order_release);
+            impl_->voices.erase(it);
+        }
     }
-    impl_->feed_cv.notify_all();
+    doomed.reset();
+    impl_->WakeFeed();
 }
 void Audio::StopAll() {
+    std::vector<std::shared_ptr<Impl::Voice>> doomed;
     {
         std::lock_guard<std::mutex> lk(impl_->voices_mutex);
+        doomed.reserve(impl_->voices.size());
+        for (auto& kv : impl_->voices) {
+            if (kv.second) {
+                kv.second->stopping.store(true, std::memory_order_release);
+                doomed.push_back(std::move(kv.second));
+            }
+        }
         impl_->voices.clear();
     }
-    impl_->feed_cv.notify_all();
+    doomed.clear();
+    impl_->WakeFeed();
 }
 
 bool Audio::IsPlaying(const std::string& key) const {
@@ -315,25 +384,25 @@ void Audio::SetPan(const std::string& key, int pan) {
 }
 
 void Audio::PauseAll() {
-    impl_->paused = true;
     std::vector<std::shared_ptr<Impl::Voice>> snapshot;
     {
         std::lock_guard<std::mutex> lk(impl_->voices_mutex);
+        impl_->paused.store(true, std::memory_order_release);
         for (const auto& kv : impl_->voices) snapshot.push_back(kv.second);
     }
     for (const auto& v : snapshot)
         (*v->play)->SetPlayState(v->play, SL_PLAYSTATE_PAUSED);
 }
 void Audio::ResumeAll() {
-    impl_->paused = false;
     std::vector<std::shared_ptr<Impl::Voice>> snapshot;
     {
         std::lock_guard<std::mutex> lk(impl_->voices_mutex);
+        impl_->paused.store(false, std::memory_order_release);
         for (const auto& kv : impl_->voices) snapshot.push_back(kv.second);
     }
     for (const auto& v : snapshot)
         (*v->play)->SetPlayState(v->play, SL_PLAYSTATE_PLAYING);
-    impl_->feed_cv.notify_all();
+    impl_->WakeFeed();
 }
 
 #endif // __ANDROID__

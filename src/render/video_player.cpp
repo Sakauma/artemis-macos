@@ -8,20 +8,27 @@ VideoPlayer::VideoPlayer(Compositor& compositor, Audio& audio) : compositor_(com
 VideoPlayer::~VideoPlayer() { Stop(); }
 
 bool VideoPlayer::Start(VideoDecoder::Bytes bytes, const std::string& layer, bool loop,
-                        bool fullscreen, int volume, double now_ms) {
+                        bool fullscreen, int volume, double now_ms,
+                        VideoDecoder::Bytes mask_bytes) {
     Stop();
-    if(!decoder_.Open(std::move(bytes)) || !decoder_.Next(next_)) return false;
+    if(!decoder_.Open(std::move(bytes),std::move(mask_bytes)) || !decoder_.Advance(next_pts_ms_,next_duration_ms_)) return false;
+    const double first_end=next_pts_ms_+next_duration_ms_;
+    if(!decoder_.StageLookahead() || !decoder_.ConvertStaged(frame_)) return false;
     layer_=layer; audio_key_="movie:"+layer;
     loop_=loop; fullscreen_=fullscreen; started_ms_=now_ms; cycle_ms_=elapsed_ms_=0;
-    next_valid_=active_=true;
-    end_ms_=std::max(decoder_.DurationMs(),next_.pts_ms+next_.duration_ms);
+    presented_w_=presented_h_=presented_stage_w_=presented_stage_h_=0;
+    active_=true;
+    end_ms_=std::max(decoder_.DurationMs(),first_end);
     if(fullscreen_) {
         const uint8_t black[]={0,0,0,255};
         compositor_.SetPixels(layer_+".0",black,1,1);
         compositor_.SetProps(layer_+".0",{{"w",std::to_string(compositor_.StageWidth())},
                                         {"h",std::to_string(compositor_.StageHeight())}});
     }
-    Present(next_);
+    Present(frame_);
+    // Advance to the next frame's compressed lookahead (no RGBA conversion yet)
+    // so Update() does not re-upload frame 0 on its first tick.
+    next_valid_=decoder_.Advance(next_pts_ms_,next_duration_ms_);
     if(auto pcm=decoder_.OpenAudio(loop)) audio_.PlayStream(audio_key_,std::move(pcm),volume);
     return true;
 }
@@ -30,18 +37,25 @@ void VideoPlayer::Present(const VideoDecoder::Frame& frame) {
     const std::string id=fullscreen_ ? layer_+".1" : layer_;
     compositor_.SetPixels(id,frame.rgba.data(),frame.width,frame.height);
     if(fullscreen_) {
-        const float scale=std::min(float(compositor_.StageWidth())/frame.width,
-                                  float(compositor_.StageHeight())/frame.height);
-        const float w=frame.width*scale,h=frame.height*scale;
-        compositor_.SetProps(id,{{"w",std::to_string(w)},{"h",std::to_string(h)},
-            {"left",std::to_string((compositor_.StageWidth()-w)/2)},
-            {"top",std::to_string((compositor_.StageHeight()-h)/2)}});
+        const int stage_w=compositor_.StageWidth();
+        const int stage_h=compositor_.StageHeight();
+        if(frame.width!=presented_w_ || frame.height!=presented_h_ ||
+           stage_w!=presented_stage_w_ || stage_h!=presented_stage_h_) {
+            const float scale=std::min(float(stage_w)/frame.width,
+                                      float(stage_h)/frame.height);
+            const float w=frame.width*scale,h=frame.height*scale;
+            compositor_.SetProps(id,{{"w",std::to_string(w)},{"h",std::to_string(h)},
+                {"left",std::to_string((stage_w-w)/2)},
+                {"top",std::to_string((stage_h-h)/2)}});
+            presented_w_=frame.width; presented_h_=frame.height;
+            presented_stage_w_=stage_w; presented_stage_h_=stage_h;
+        }
     }
 }
 
 void VideoPlayer::Update(double now_ms) {
     if(!active_) return;
-    // OHAudio/OpenSL report consumed frames, not PCM queued ahead. Silent
+    // OHAudio/OpenSL/Apple report consumed frames, not PCM queued ahead. Silent
     // hosts and video-only clips use the same paused clock as script waits.
     const bool audio_playing=audio_.IsPlaying(audio_key_);
     const double audio_ms=audio_playing ? audio_.PlaybackMs(audio_key_) : -1;
@@ -51,18 +65,34 @@ void VideoPlayer::Update(double now_ms) {
     const double elapsed=elapsed_ms_=std::max(elapsed_ms_,
         audio_ms>=0 ? audio_ms : now_ms-started_ms_);
     if(audio_ms>=0) started_ms_=now_ms-elapsed;
+    bool have_target=false;
     int decoded=0;
-    while(next_valid_ && next_.pts_ms+cycle_ms_<=elapsed && decoded++<8) {
-        Present(next_);
-        end_ms_=std::max(end_ms_,cycle_ms_+next_.pts_ms+next_.duration_ms);
-        next_valid_=decoder_.Next(next_);
+    while(next_valid_ && next_pts_ms_+cycle_ms_<=elapsed && decoded++<8) {
+        end_ms_=std::max(end_ms_,cycle_ms_+next_pts_ms_+next_duration_ms_);
+        // Stage the due frame in O(1) without converting or uploading
+        // intermediate skipped frames; only the final target frame is
+        // converted to RGBA and uploaded to GPU after catch-up completes.
+        if(decoder_.StageLookahead()) have_target=true;
+        next_valid_=decoder_.Advance(next_pts_ms_,next_duration_ms_);
     }
     if(!next_valid_ && elapsed>=end_ms_) {
-        if(loop_ && decoder_.Rewind() && decoder_.Next(next_)) {
+        if(loop_ && decoder_.Rewind() && decoder_.Advance(next_pts_ms_,next_duration_ms_)) {
             cycle_ms_=end_ms_;
-            next_valid_=true;
-            end_ms_=cycle_ms_+std::max(decoder_.DurationMs(),next_.pts_ms+next_.duration_ms);
-        } else if(!audio_playing) Stop();
+            end_ms_=cycle_ms_+std::max(decoder_.DurationMs(),next_pts_ms_+next_duration_ms_);
+            if(next_pts_ms_+cycle_ms_<=elapsed) {
+                if(decoder_.StageLookahead()) have_target=true;
+                next_valid_=decoder_.Advance(next_pts_ms_,next_duration_ms_);
+            } else {
+                have_target=false;
+                next_valid_=true;
+            }
+        } else if(!audio_playing) {
+            Stop();
+            return;
+        }
+    }
+    if(have_target && decoder_.ConvertStaged(frame_)) {
+        Present(frame_);
     }
 }
 

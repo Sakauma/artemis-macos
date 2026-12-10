@@ -17,8 +17,14 @@ public:
     };
     VideoDecoder();
     ~VideoDecoder();
-    bool Open(Bytes bytes);
+    bool Open(Bytes bytes, Bytes mask_bytes = {});
     bool Next(Frame& frame);
+    // Catch-up pipeline: decode the next compressed video frame into the
+    // lookahead slot without YUV->RGBA conversion, stage it in O(1) when due,
+    // and convert only the final target frame to RGBA once per Update().
+    bool Advance(double& pts_ms, double& duration_ms);
+    bool StageLookahead();
+    bool ConvertStaged(Frame& frame);
     bool Rewind();
     double DurationMs() const;
     std::unique_ptr<PcmStream> OpenAudio(bool loop) const;

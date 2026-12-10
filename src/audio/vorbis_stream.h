@@ -30,7 +30,8 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Same constant-power balance used by the original native mixer.
+// DirectSound-style stereo balance matching HENPRI.exe CSoundPlayer::SetPan
+// (0x140162e00): unity gain at center (pan=0), attenuating only the opposite side.
 void ApplyStereoPan(int16_t* samples, size_t frames, int pan1000);
 
 } // namespace artc
