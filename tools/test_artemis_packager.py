@@ -1,0 +1,965 @@
+#!/usr/bin/env python3
+"""Pure-synthetic automated test suite for the Artemis macOS build & .app packager.
+
+Zero commercial game assets are referenced or required. Every PE executable,
+ICO/PNG image, PF6/PF8 archive, and mock runtime binary is synthesized in memory
+or in temporary directories. Runs cleanly on both macOS and Linux CI:
+
+    PYTHONDONTWRITEBYTECODE=1 python3 tools/test_artemis_packager.py
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import zlib
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import pe_icon  # noqa: E402
+
+
+def _load_packager_module():
+    mod_path = TOOLS_DIR / "artemis-pack-macos.py"
+    spec = importlib.util.spec_from_file_location("artemis_pack_macos", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["artemis_pack_macos"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+packager = _load_packager_module()
+
+
+# ---------------------------------------------------------------------------
+# Synthetic fixture builders (100% clean-room)
+# ---------------------------------------------------------------------------
+
+
+def decode_rgba_png(png_bytes: bytes) -> tuple[int, int, bytes]:
+    """Minimal pure-Python RGBA PNG decoder for verifying test outputs (filter 0)."""
+    assert png_bytes[:8] == pe_icon.PNG_SIGNATURE
+    pos = 8
+    width = height = 0
+    idat = bytearray()
+    while pos < len(png_bytes):
+        length, tag = struct.unpack_from(">I4s", png_bytes, pos)
+        payload = png_bytes[pos + 8 : pos + 8 + length]
+        crc_actual = struct.unpack_from(">I", png_bytes, pos + 8 + length)[0]
+        crc_expect = zlib.crc32(payload, zlib.crc32(tag)) & 0xFFFFFFFF
+        assert crc_actual == crc_expect, f"CRC mismatch in {tag!r}"
+        if tag == b"IHDR":
+            width, height, bit_depth, color_type, _, _, _ = struct.unpack(">IIBBBBB", payload)
+            assert bit_depth == 8 and color_type == 6
+        elif tag == b"IDAT":
+            idat.extend(payload)
+        elif tag == b"IEND":
+            break
+        pos += 12 + length
+
+    raw = zlib.decompress(bytes(idat))
+    stride = width * 4
+    out = bytearray()
+    for y in range(height):
+        row_start = y * (stride + 1)
+        assert raw[row_start] == 0
+        out.extend(raw[row_start + 1 : row_start + 1 + stride])
+    return width, height, bytes(out)
+
+
+def make_solid_png(width: int, height: int, rgba: tuple[int, int, int, int]) -> bytes:
+    buf = bytes(rgba) * (width * height)
+    return pe_icon.encode_rgba_png(width, height, buf)
+
+
+def make_dib_32bit(
+    width: int,
+    height: int,
+    pixels_top_down: list[tuple[int, int, int, int]],
+    and_transparent_coords: set[tuple[int, int]] | None = None,
+) -> bytes:
+    """Build a bottom-up 32-bit BGRA icon DIB (BITMAPINFOHEADER + XOR + AND)."""
+    header = struct.pack(
+        "<IiiHHIIiiII",
+        40,
+        width,
+        height * 2,  # ICO DIBs double biHeight for XOR + AND
+        1,
+        32,
+        0,  # BI_RGB
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+    xor_buf = bytearray()
+    for y in range(height - 1, -1, -1):
+        for x in range(width):
+            r, g, b, a = pixels_top_down[y * width + x]
+            xor_buf.extend((b, g, r, a))
+
+    and_stride = ((width + 31) // 32) * 4
+    and_buf = bytearray(and_stride * height)
+    if and_transparent_coords:
+        for y in range(height):
+            src_y = height - 1 - y
+            for x in range(width):
+                if (x, y) in and_transparent_coords:
+                    and_buf[src_y * and_stride + (x >> 3)] |= 1 << (7 - (x & 7))
+    return header + bytes(xor_buf) + bytes(and_buf)
+
+
+def make_dib_24bit(
+    width: int,
+    height: int,
+    rgb: tuple[int, int, int],
+    transparent_coords: set[tuple[int, int]],
+) -> bytes:
+    header = struct.pack("<IiiHHIIiiII", 40, width, height * 2, 1, 24, 0, 0, 0, 0, 0, 0)
+    xor_stride = ((width * 24 + 31) // 32) * 4
+    xor_buf = bytearray(xor_stride * height)
+    r, g, b = rgb
+    for src_y in range(height):
+        for x in range(width):
+            off = src_y * xor_stride + x * 3
+            xor_buf[off : off + 3] = bytes((b, g, r))
+
+    and_stride = ((width + 31) // 32) * 4
+    and_buf = bytearray(and_stride * height)
+    for y in range(height):
+        src_y = height - 1 - y
+        for x in range(width):
+            if (x, y) in transparent_coords:
+                and_buf[src_y * and_stride + (x >> 3)] |= 1 << (7 - (x & 7))
+    return header + bytes(xor_buf) + bytes(and_buf)
+
+
+def make_dib_paletted(
+    width: int,
+    height: int,
+    bpp: int,
+    palette_rgb: list[tuple[int, int, int]],
+    indices_top_down: list[int],
+    transparent_coords: set[tuple[int, int]],
+) -> bytes:
+    assert bpp in (4, 8)
+    header = struct.pack(
+        "<IiiHHIIiiII", 40, width, height * 2, 1, bpp, 0, 0, 0, 0, len(palette_rgb), 0
+    )
+    pal = bytearray()
+    for r, g, b in palette_rgb:
+        pal.extend((b, g, r, 0))
+
+    xor_stride = ((width * bpp + 31) // 32) * 4
+    xor_buf = bytearray(xor_stride * height)
+    for y in range(height):
+        src_y = height - 1 - y
+        row_off = src_y * xor_stride
+        for x in range(width):
+            idx = indices_top_down[y * width + x]
+            if bpp == 8:
+                xor_buf[row_off + x] = idx
+            else:
+                if (x & 1) == 0:
+                    xor_buf[row_off + (x >> 1)] |= (idx & 0x0F) << 4
+                else:
+                    xor_buf[row_off + (x >> 1)] |= idx & 0x0F
+
+    and_stride = ((width + 31) // 32) * 4
+    and_buf = bytearray(and_stride * height)
+    for y in range(height):
+        src_y = height - 1 - y
+        for x in range(width):
+            if (x, y) in transparent_coords:
+                and_buf[src_y * and_stride + (x >> 3)] |= 1 << (7 - (x & 7))
+    return header + bytes(pal) + bytes(xor_buf) + bytes(and_buf)
+
+
+def build_synthetic_pe(
+    icon_entries: list[tuple[int, int, int, int, bytes]],
+    *,
+    pe32_plus: bool = True,
+) -> bytes:
+    """Build a minimal valid PE32 or PE32+ executable with RT_GROUP_ICON & RT_ICON.
+
+    icon_entries: list of (icon_id, width, height, bpp, blob_bytes)
+    """
+    # Build RT_GROUP_ICON payload (GRPICONDIR + GRPICONDIRENTRY * N)
+    grp = bytearray(struct.pack("<HHH", 0, 1, len(icon_entries)))
+    for icon_id, w, h, bpp, blob in icon_entries:
+        w_b = 0 if w >= 256 else w
+        h_b = 0 if h >= 256 else h
+        grp.extend(struct.pack("<BBBBHHIH", w_b, h_b, 0, 0, 1, bpp, len(blob), icon_id))
+    grp_bytes = bytes(grp)
+
+    # Assemble .rsrc section layout at RVA 0x2000, raw offset 0x400.
+    rsrc_rva = 0x2000
+    rsrc_raw = 0x400
+
+    # Resource tree:
+    #   Root dir (2 ID entries: RT_ICON=3, RT_GROUP_ICON=14)
+    #   Type dir for RT_ICON (N ID entries: icon_id)
+    #   Type dir for RT_GROUP_ICON (1 ID entry: id=101)
+    #   Lang dir for each icon (1 ID entry: lang=0x0409)
+    #   Lang dir for group (1 ID entry: lang=0x0409)
+    #   Data entries (N + 1) * 16 bytes
+    #   Raw payloads aligned to 4 bytes
+    n_icons = len(icon_entries)
+
+    def dir_size(count: int) -> int:
+        return 16 + count * 8
+
+    off_root = 0
+    off_type_icon = off_root + dir_size(2)
+    off_type_grp = off_type_icon + dir_size(n_icons)
+    off_lang_icons = [off_type_grp + dir_size(1) + i * dir_size(1) for i in range(n_icons)]
+    off_lang_grp = off_type_grp + dir_size(1) + n_icons * dir_size(1)
+    off_data_entries = off_lang_grp + dir_size(1)
+    off_payloads = off_data_entries + (n_icons + 1) * 16
+
+    payloads_buf = bytearray()
+    icon_payload_rvas: list[tuple[int, int]] = []
+    for _id, _w, _h, _bpp, blob in icon_entries:
+        while len(payloads_buf) % 4 != 0:
+            payloads_buf.append(0)
+        icon_payload_rvas.append((rsrc_rva + off_payloads + len(payloads_buf), len(blob)))
+        payloads_buf.extend(blob)
+    while len(payloads_buf) % 4 != 0:
+        payloads_buf.append(0)
+    grp_payload_rva = rsrc_rva + off_payloads + len(payloads_buf)
+    payloads_buf.extend(grp_bytes)
+
+    rsrc = bytearray()
+
+    def emit_dir(entries: list[tuple[int, int, bool]]) -> None:
+        rsrc.extend(struct.pack("<IIHHHH", 0, 0, 0, 0, 0, len(entries)))
+        for res_id, target, is_subdir in entries:
+            val = target | (0x80000000 if is_subdir else 0)
+            rsrc.extend(struct.pack("<II", res_id, val))
+
+    # Root dir
+    emit_dir([(pe_icon.RT_ICON, off_type_icon, True), (pe_icon.RT_GROUP_ICON, off_type_grp, True)])
+    # Type dir: RT_ICON
+    emit_dir([(icon_entries[i][0], off_lang_icons[i], True) for i in range(n_icons)])
+    # Type dir: RT_GROUP_ICON
+    emit_dir([(101, off_lang_grp, True)])
+    # Lang dirs for icons
+    for i in range(n_icons):
+        emit_dir([(0x0409, off_data_entries + i * 16, False)])
+    # Lang dir for group
+    emit_dir([(0x0409, off_data_entries + n_icons * 16, False)])
+    # Data entries
+    for data_rva, size in icon_payload_rvas:
+        rsrc.extend(struct.pack("<IIII", data_rva, size, 0, 0))
+    rsrc.extend(struct.pack("<IIII", grp_payload_rva, len(grp_bytes), 0, 0))
+    assert len(rsrc) == off_payloads
+    rsrc.extend(payloads_buf)
+
+    rsrc_vsize = len(rsrc)
+    rsrc_raw_size = ((rsrc_vsize + 0x1FF) // 0x200) * 0x200
+    rsrc.extend(b"\x00" * (rsrc_raw_size - rsrc_vsize))
+
+    # Build DOS + PE headers
+    dos = bytearray(0x80)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x80)
+
+    opt_size = 240 if pe32_plus else 224
+    machine = 0x8664 if pe32_plus else 0x014C
+    coff = struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, opt_size, 0x0002)
+
+    opt = bytearray(opt_size)
+    if pe32_plus:
+        struct.pack_into("<H", opt, 0, 0x20B)
+        struct.pack_into("<I", opt, 108, 16)
+        struct.pack_into("<II", opt, 112 + 2 * 8, rsrc_rva, rsrc_vsize)
+    else:
+        struct.pack_into("<H", opt, 0, 0x10B)
+        struct.pack_into("<I", opt, 92, 16)
+        struct.pack_into("<II", opt, 96 + 2 * 8, rsrc_rva, rsrc_vsize)
+
+    section_hdr = struct.pack(
+        "<8sIIIIIIHHI",
+        b".rsrc\x00\x00\x00",
+        rsrc_vsize,
+        rsrc_rva,
+        rsrc_raw_size,
+        rsrc_raw,
+        0,
+        0,
+        0,
+        0,
+        0x40000040,
+    )
+
+    headers = bytes(dos) + b"PE\x00\x00" + coff + bytes(opt) + section_hdr
+    assert len(headers) <= rsrc_raw
+    return headers + b"\x00" * (rsrc_raw - len(headers)) + bytes(rsrc)
+
+
+def build_synthetic_ico(entries: list[tuple[int, int, int, bytes]]) -> bytes:
+    """Build a valid Windows .ico file from (width, height, bpp, blob) entries."""
+    out = bytearray(struct.pack("<HHH", 0, 1, len(entries)))
+    offset = 6 + len(entries) * 16
+    blobs = bytearray()
+    for w, h, bpp, blob in entries:
+        w_b = 0 if w >= 256 else w
+        h_b = 0 if h >= 256 else h
+        out.extend(struct.pack("<BBBBHHII", w_b, h_b, 0, 0, 1, bpp, len(blob), offset))
+        offset += len(blob)
+        blobs.extend(blob)
+    return bytes(out) + bytes(blobs)
+
+
+def build_synthetic_pf_pack(
+    files: dict[str, bytes],
+    *,
+    version: str = "6",
+    name_encoding: str = "utf-8",
+) -> bytes:
+    """Build a valid Artemis PF6 (clear) or PF8 (SHA-1 XOR) archive."""
+    assert version in ("2", "6", "8")
+    names_encoded = [(name.encode(name_encoding), data) for name, data in files.items()]
+
+    # Calculate index_size: 4 (file_count) + sum(4 + len(name) + 12)
+    table_len = sum(4 + len(nb) + 12 for nb, _ in names_encoded)
+    index_size = 4 + table_len
+    data_start = 7 + index_size
+
+    # Build hashed region [7, 7 + index_size): file_count + records
+    hashed = bytearray(struct.pack("<I", len(names_encoded)))
+    cur_off = data_start
+    for nb, data in names_encoded:
+        hashed.extend(struct.pack("<I", len(nb)))
+        hashed.extend(nb)
+        hashed.extend(struct.pack("<III", 0, cur_off, len(data)))
+        cur_off += len(data)
+    assert len(hashed) == index_size
+
+    key = hashlib.sha1(bytes(hashed)).digest() if version == "8" else b""
+    out = bytearray(b"pf" + version.encode("ascii") + struct.pack("<I", index_size))
+    out.extend(hashed)
+    for _, data in names_encoded:
+        if key:
+            out.extend(bytes(b ^ key[i % 20] for i, b in enumerate(data)))
+        else:
+            out.extend(data)
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# Test cases
+# ---------------------------------------------------------------------------
+
+
+class TestPeIconExtractor(unittest.TestCase):
+    def test_pe32_plus_dib_and_png_extraction(self) -> None:
+        # 16x16 32-bit DIB with explicit alpha (top-left red semi-transparent, rest blue opaque)
+        px16 = [(10, 20, 200, 255)] * (16 * 16)
+        px16[0] = (250, 40, 60, 128)
+        dib16 = make_dib_32bit(16, 16, px16)
+
+        # 256x256 PNG-compressed Vista+ icon
+        png256 = make_solid_png(256, 256, (30, 180, 90, 255))
+
+        pe_bytes = build_synthetic_pe(
+            [
+                (1, 16, 16, 32, dib16),
+                (2, 256, 256, 32, png256),
+            ],
+            pe32_plus=True,
+        )
+
+        icons = pe_icon.extract_icons_from_pe(pe_bytes)
+        self.assertEqual(len(icons), 2)
+        # Sorted largest first
+        self.assertEqual((icons[0].width, icons[0].height, icons[0].source_format), (256, 256, "png"))
+        self.assertEqual((icons[1].width, icons[1].height, icons[1].source_format), (16, 16, "dib"))
+
+        w16, h16, rgba16 = decode_rgba_png(icons[1].png_bytes)
+        self.assertEqual((w16, h16), (16, 16))
+        self.assertEqual(tuple(rgba16[0:4]), (250, 40, 60, 128))
+        self.assertEqual(tuple(rgba16[4:8]), (10, 20, 200, 255))
+
+        w256, h256, rgba256 = decode_rgba_png(icons[0].png_bytes)
+        self.assertEqual((w256, h256), (256, 256))
+        self.assertEqual(tuple(rgba256[0:4]), (30, 180, 90, 255))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            icns_path = Path(tmp) / "AppIcon.icns"
+            pe_icon.build_icns_from_icons(icons, icns_path)
+            self.assertTrue(icns_path.is_file())
+            raw = icns_path.read_bytes()
+            self.assertEqual(raw[:4], b"icns")
+            self.assertEqual(struct.unpack_from(">I", raw, 4)[0], len(raw))
+
+    def test_pe32_legacy_dib_formats_and_and_masks(self) -> None:
+        # 32-bit DIB with all-zero alpha -> must fall back to AND mask
+        px32_zero_a = [(100, 150, 200, 0)] * (4 * 4)
+        dib32_mask = make_dib_32bit(4, 4, px32_zero_a, and_transparent_coords={(0, 0), (3, 3)})
+
+        # 24-bit DIB + AND mask
+        dib24 = make_dib_24bit(8, 8, (11, 22, 33), transparent_coords={(1, 0)})
+
+        # 8-bit paletted DIB + AND mask
+        pal8 = [(0, 0, 0), (255, 128, 0)]
+        dib8 = make_dib_paletted(
+            8, 8, 8, pal8, [1] * 64, transparent_coords={(0, 0)}
+        )
+
+        # 4-bit paletted DIB + AND mask
+        pal4 = [(0, 0, 0), (0, 200, 100), (200, 0, 100)]
+        idx4 = [1 if (i % 2 == 0) else 2 for i in range(16)]
+        dib4 = make_dib_paletted(4, 4, 4, pal4, idx4, transparent_coords={(1, 0)})
+
+        pe32 = build_synthetic_pe(
+            [
+                (10, 4, 4, 32, dib32_mask),
+                (11, 8, 8, 24, dib24),
+                (12, 8, 8, 8, dib8),
+                (13, 4, 4, 4, dib4),
+            ],
+            pe32_plus=False,
+        )
+        icons = pe_icon.extract_icons_from_pe(pe32)
+        self.assertEqual(len(icons), 4)
+        by_bpp = {ic.bit_count: ic for ic in icons}
+
+        _, _, rgba32 = decode_rgba_png(by_bpp[32].png_bytes)
+        self.assertEqual(tuple(rgba32[0:4]), (100, 150, 200, 0))  # masked transparent
+        self.assertEqual(tuple(rgba32[4:8]), (100, 150, 200, 255))  # opaque
+
+        _, _, rgba24 = decode_rgba_png(by_bpp[24].png_bytes)
+        self.assertEqual(tuple(rgba24[0:4]), (11, 22, 33, 255))
+        self.assertEqual(tuple(rgba24[4:8]), (11, 22, 33, 0))
+
+        _, _, rgba8 = decode_rgba_png(by_bpp[8].png_bytes)
+        self.assertEqual(tuple(rgba8[0:4]), (255, 128, 0, 0))
+        self.assertEqual(tuple(rgba8[4:8]), (255, 128, 0, 255))
+
+        _, _, rgba4 = decode_rgba_png(by_bpp[4].png_bytes)
+        self.assertEqual(tuple(rgba4[0:4]), (0, 200, 100, 255))
+        self.assertEqual(tuple(rgba4[4:8]), (200, 0, 100, 0))
+
+    def test_ico_and_main_exe_selection(self) -> None:
+        png32 = make_solid_png(32, 32, (255, 0, 128, 255))
+        ico_bytes = build_synthetic_ico([(32, 32, 32, png32)])
+        icons = pe_icon.extract_icons_from_ico(ico_bytes)
+        self.assertEqual(len(icons), 1)
+        self.assertEqual((icons[0].width, icons[0].height), (32, 32))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "MyNovel"
+            gdir.mkdir()
+            (gdir / "UNINSTALL.exe").write_bytes(b"MZ" + b"\x00" * 5000)
+            (gdir / "unins000.exe").write_bytes(b"MZ" + b"\x00" * 5000)
+            (gdir / "setup_helper.exe").write_bytes(b"MZ" + b"\x00" * 5000)
+            (gdir / "Config.exe").write_bytes(b"MZ" + b"\x00" * 5000)
+            (gdir / "MyNovel.exe").write_bytes(b"MZ" + b"\x00" * 100)
+            self.assertEqual(pe_icon.find_main_exe(gdir), gdir / "MyNovel.exe")
+
+            # Test pure-Python ICNS fallback writer explicitly regardless of OS
+            icns_fallback = Path(tmp) / "fallback.icns"
+            pe_icon._write_pure_python_icns(icons, icns_fallback)
+            raw = icns_fallback.read_bytes()
+            self.assertEqual(raw[:4], b"icns")
+            self.assertIn(b"icp5", raw)
+
+
+class TestPackDiscoveryAndIni(unittest.TestCase):
+    def test_pf6_shift_jis_and_patch_override(self) -> None:
+        ini_base = (
+            "[WINDOWS]\r\n"
+            "TITLE=テスト作品\r\n"
+            "WIDTH=1280\r\n"
+            "HEIGHT=720\r\n"
+            "SAVEPATH=savedata\r\n"
+        ).encode("cp932")
+        ini_patch = (
+            "[WINDOWS]\r\n"
+            "TITLE=テスト作品 Ver2\r\n"
+            "WIDTH=1920\r\n"
+            "HEIGHT=1080\r\n"
+            "SAVEPATH=save_v2\r\n"
+        ).encode("cp932")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "SampleTitle"
+            gdir.mkdir()
+            (gdir / "SampleTitle.pfs").write_bytes(
+                build_synthetic_pf_pack({"system.ini": ini_base}, version="6")
+            )
+            (gdir / "SampleTitle.pfs.000").write_bytes(
+                build_synthetic_pf_pack({"dummy.txt": b"ok"}, version="6")
+            )
+            (gdir / "SampleTitle.pfs.010").write_bytes(
+                build_synthetic_pf_pack({"system.ini": ini_patch}, version="6")
+            )
+            # Decoy secondary pack should NOT beat <dirname>.pfs
+            (gdir / "aaa_voice.pfs").write_bytes(
+                build_synthetic_pf_pack({"voice.ogg": b"x"}, version="6")
+            )
+
+            disc = packager.discover_game(gdir, target_os="windows")
+            self.assertEqual(disc.base_pack, (gdir / "SampleTitle.pfs").resolve())
+            self.assertEqual(disc.pack_version, "PF6")
+            self.assertEqual(len(disc.patch_volumes), 2)
+            self.assertEqual(disc.ini_source, "SampleTitle.pfs.010")
+            self.assertEqual(disc.ini_title, "テスト作品 Ver2")
+            self.assertEqual((disc.width, disc.height), (1920, 1080))
+            self.assertEqual(disc.savepath, "save_v2")
+
+    def test_pf8_utf8_and_root_priority(self) -> None:
+        ini_utf8 = (
+            "\ufeff[WINDOWS]\n"
+            "TITLE = Clean-Room <Demo> & \"Test\"\n"
+            "WIDTH = 1600\n"
+            "HEIGHT = 900\n"
+            "SAVEPATH = user_saves\n"
+        ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "EncryptedGame"
+            gdir.mkdir()
+            (gdir / "root.pfs").write_bytes(
+                build_synthetic_pf_pack({"system.ini": ini_utf8}, version="8")
+            )
+            (gdir / "EncryptedGame.pfs").write_bytes(
+                build_synthetic_pf_pack({"other.txt": b"1"}, version="8")
+            )
+
+            disc = packager.discover_game(gdir)
+            self.assertEqual(disc.base_pack, (gdir / "root.pfs").resolve())
+            self.assertEqual(disc.pack_version, "PF8")
+            self.assertEqual(disc.ini_title, 'Clean-Room <Demo> & "Test"')
+            self.assertEqual((disc.width, disc.height), (1600, 900))
+            self.assertEqual(disc.savepath, "user_saves")
+
+    def test_loose_only_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp) / "LooseGame"
+            gdir.mkdir()
+            (gdir / "system.ini").write_text(
+                "[WINDOWS]\nTITLE=Loose Demo\nWIDTH=800\nHEIGHT=600\nSAVEPATH=saves\n",
+                encoding="utf-8",
+            )
+            disc = packager.discover_game(gdir)
+            self.assertTrue(disc.loose_only)
+            self.assertIsNone(disc.base_pack)
+            self.assertEqual(disc.ini_title, "Loose Demo")
+            self.assertEqual((disc.width, disc.height), (800, 600))
+
+
+class TestEndToEndAppAssembly(unittest.TestCase):
+    def _make_mock_binary(self, path: Path) -> Path:
+        """Executable mock artemis-mac that dumps env + argv as JSON."""
+        path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "print(json.dumps({'argv': sys.argv[1:], 'app_name': os.environ.get('ARTC_APP_NAME', '')}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o755)
+        return path
+
+    def test_end_to_end_bundle_plist_launcher_and_relocation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            game_dir = tmp_path / "Game With Spaces"
+            game_dir.mkdir()
+
+            # Synthetic PF6 pack + synthetic PE32+ executable with icons
+            ini_bytes = (
+                "[WINDOWS]\n"
+                'TITLE=Synth <Novel> & "Demo"\n'
+                "WIDTH=1600\n"
+                "HEIGHT=900\n"
+                "SAVEPATH=savedata\n"
+            ).encode("utf-8")
+            (game_dir / "SynthNovel.pfs").write_bytes(
+                build_synthetic_pf_pack({"system.ini": ini_bytes}, version="6")
+            )
+            png256 = make_solid_png(256, 256, (80, 120, 240, 255))
+            dib32 = make_dib_32bit(32, 32, [(200, 50, 50, 255)] * (32 * 32))
+            (game_dir / "SynthNovel.exe").write_bytes(
+                build_synthetic_pe([(1, 32, 32, 32, dib32), (2, 256, 256, 32, png256)])
+            )
+            (game_dir / "UNINSTALL.exe").write_bytes(b"MZ" + b"\x00" * 1000)
+
+            mock_bin = self._make_mock_binary(tmp_path / "mock-artemis-mac")
+
+            # 1. Dry-run produces no output
+            dry_out = tmp_path / "DryOnly.app"
+            rc = packager.main(
+                [
+                    str(game_dir),
+                    "--binary",
+                    str(mock_bin),
+                    "--output",
+                    str(dry_out),
+                    "--no-sign",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(dry_out.exists())
+
+            # 2. Full synthetic .app assembly directly inside game_dir (default output)
+            rc = packager.main(
+                [
+                    str(game_dir),
+                    "--binary",
+                    str(mock_bin),
+                    "--version",
+                    "2.3.4",
+                    "--no-sign",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            expected_app = game_dir / 'Synth <Novel> & "Demo".app'
+            self.assertTrue(expected_app.is_dir())
+
+            # Verify Info.plist via plistlib (everywhere) and plutil -lint (macOS)
+            plist_path = expected_app / "Contents" / "Info.plist"
+            plist_data = plistlib.loads(plist_path.read_bytes())
+            self.assertEqual(plist_data["CFBundleExecutable"], "run")
+            self.assertEqual(plist_data["CFBundleDisplayName"], 'Synth <Novel> & "Demo"')
+            self.assertEqual(plist_data["CFBundleShortVersionString"], "2.3.4")
+            self.assertEqual(plist_data["CFBundleIconFile"], "AppIcon")
+            self.assertEqual(plist_data["LSMinimumSystemVersion"], "11.0")
+            self.assertIs(plist_data["NSHighResolutionCapable"], True)
+            self.assertEqual(plist_data["CFBundleIdentifier"], "local.artemis.synth-novel-demo")
+
+            if shutil.which("plutil"):
+                lint = subprocess.run(
+                    ["plutil", "-lint", str(plist_path)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(lint.returncode, 0, lint.stderr)
+
+            # Verify AppIcon.icns generated
+            icns_path = expected_app / "Contents" / "Resources" / "AppIcon.icns"
+            self.assertTrue(icns_path.is_file())
+            self.assertEqual(icns_path.read_bytes()[:4], b"icns")
+
+            # Verify Contents/MacOS/run syntax under bash -n
+            run_script = expected_app / "Contents" / "MacOS" / "run"
+            self.assertTrue(os.access(run_script, os.X_OK))
+            chk = subprocess.run(["bash", "-n", str(run_script)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
+            # 3. Execute launcher IN-PLACE (strips -psn_*, passes --os windows & extra args)
+            out1 = subprocess.run(
+                [str(run_script), "-psn_0_123456", "--window", "1280x720"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload1 = json.loads(out1.stdout)
+            self.assertEqual(Path(payload1["argv"][0]).resolve(), game_dir.resolve())
+            self.assertEqual(payload1["argv"][1:], ["--os", "windows", "--window", "1280x720"])
+            self.assertEqual(payload1["app_name"], 'Synth <Novel> & "Demo"')
+
+            # 4. Copy .app to a ~/Applications-like folder (no game data adjacent):
+            #    must fall back to recorded game_dir!
+            fake_apps = tmp_path / "FakeApplications"
+            fake_apps.mkdir()
+            copied_app = fake_apps / "CopiedGame.app"
+            shutil.copytree(expected_app, copied_app, symlinks=True)
+            out2 = subprocess.run(
+                [str(copied_app / "Contents" / "MacOS" / "run"), "-psn_0_999"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload2 = json.loads(out2.stdout)
+            self.assertEqual(Path(payload2["argv"][0]).resolve(), game_dir.resolve())
+            self.assertEqual(payload2["argv"][1:], ["--os", "windows"])
+
+            # 5. Move the whole game folder + .app elsewhere, then symlink from FakeApplications:
+            #    symlink physical parent has *.pfs and MUST take precedence over stale recorded path!
+            moved_dir = tmp_path / "MovedGameDir"
+            shutil.move(str(game_dir), str(moved_dir))
+            moved_app = moved_dir / expected_app.name
+            symlink_app = fake_apps / "SymlinkedGame.app"
+            symlink_app.symlink_to(moved_app)
+            out3 = subprocess.run(
+                [str(symlink_app / "Contents" / "MacOS" / "run")],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload3 = json.loads(out3.stdout)
+            self.assertEqual(Path(payload3["argv"][0]).resolve(), moved_dir.resolve())
+
+            # 6. Test explicit --save-dir baked in + CLI --save-dir override (no duplicate flag)
+            custom_save = tmp_path / "baked-save"
+            custom_out = tmp_path / "WithSave.app"
+            rc2 = packager.main(
+                [
+                    str(moved_dir),
+                    "--binary",
+                    str(mock_bin),
+                    "--output",
+                    str(custom_out),
+                    "--save-dir",
+                    str(custom_save),
+                    "--os",
+                    "android",
+                    "--no-sign",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            out4 = subprocess.run(
+                [str(custom_out / "Contents" / "MacOS" / "run")],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload4 = json.loads(out4.stdout)
+            self.assertEqual(
+                payload4["argv"][1:],
+                ["--os", "android", "--save-dir", str(custom_save.resolve())],
+            )
+            # Passing --save-dir on CLI overrides baked-in default cleanly
+            override_save = tmp_path / "cli-save"
+            out5 = subprocess.run(
+                [
+                    str(custom_out / "Contents" / "MacOS" / "run"),
+                    "--save-dir",
+                    str(override_save),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload5 = json.loads(out5.stdout)
+            self.assertEqual(payload5["argv"].count("--save-dir"), 1)
+            self.assertEqual(
+                payload5["argv"][1:],
+                ["--os", "android", "--save-dir", str(override_save)],
+            )
+
+    def test_build_scripts_syntax_and_help(self) -> None:
+        for script in ("build-macos.sh", "build-henpri-macos.sh"):
+            path = TOOLS_DIR / script
+            self.assertTrue(path.is_file())
+            chk = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+            hlp = subprocess.run(["bash", str(path), "--help"], capture_output=True, text=True)
+            self.assertEqual(hlp.returncode, 0, hlp.stderr)
+            self.assertIn("--build-dir", hlp.stdout)
+            self.assertIn("--with-cli", hlp.stdout)
+
+    def test_cjk_only_title_generates_valid_ascii_bundle_id(self) -> None:
+        slug = packager.make_bundle_id_slug("テスト作品", "", "", "日本語フォルダ")
+        self.assertRegex(slug, r"^[a-z0-9-]+$")
+        self.assertTrue(slug.startswith("game-"))
+
+    def test_custom_icon_sources_and_parent_output_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            game_dir = tmp_path / "IconTestGame"
+            game_dir.mkdir()
+            (game_dir / "system.ini").write_text(
+                "[WINDOWS]\nTITLE=CustomIconApp\nWIDTH=1280\nHEIGHT=720\n",
+                encoding="utf-8",
+            )
+            mock_bin = tmp_path / "mock-sh"
+            mock_bin.write_text("#!/bin/sh\nprintf '%s\\n' \"$ARTC_APP_NAME|$*\"\n", encoding="utf-8")
+            os.chmod(mock_bin, 0o755)
+
+            # Custom .png icon + parent directory --output + explicit --bundle-id
+            png_icon = tmp_path / "custom.png"
+            png_icon.write_bytes(make_solid_png(128, 128, (20, 200, 140, 255)))
+            out_parent = tmp_path / "out_parent"
+            out_parent.mkdir()
+            rc = packager.main(
+                [
+                    str(game_dir),
+                    "--binary",
+                    str(mock_bin),
+                    "--output",
+                    str(out_parent),
+                    "--bundle-id",
+                    "com.example.custom",
+                    "--icon",
+                    str(png_icon),
+                    "--no-sign",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            app = out_parent / "CustomIconApp.app"
+            self.assertTrue(app.is_dir())
+            icns = app / "Contents" / "Resources" / "AppIcon.icns"
+            self.assertTrue(icns.is_file())
+            self.assertEqual(icns.read_bytes()[:4], b"icns")
+            plist_data = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
+            self.assertEqual(plist_data["CFBundleIdentifier"], "com.example.custom")
+
+            # Launch under completely clean env -i (Finder simulation)
+            env_res = subprocess.run(
+                ["env", "-i", str(app / "Contents" / "MacOS" / "run"), "-psn_0_42"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("CustomIconApp|", env_res.stdout)
+            self.assertNotIn("-psn_", env_res.stdout)
+
+            # Custom .ico and .icns icon sources
+            ico_path = tmp_path / "custom.ico"
+            ico_path.write_bytes(build_synthetic_ico([(32, 32, 32, make_solid_png(32, 32, (255, 10, 10, 255)))]))
+            app_ico = tmp_path / "FromIco.app"
+            self.assertEqual(
+                packager.main(
+                    [str(game_dir), "--binary", str(mock_bin), "--output", str(app_ico), "--icon", str(ico_path), "--no-sign"]
+                ),
+                0,
+            )
+            self.assertEqual((app_ico / "Contents" / "Resources" / "AppIcon.icns").read_bytes()[:4], b"icns")
+
+            app_icns = tmp_path / "FromIcns.app"
+            self.assertEqual(
+                packager.main(
+                    [str(game_dir), "--binary", str(mock_bin), "--output", str(app_icns), "--icon", str(icns), "--no-sign"]
+                ),
+                0,
+            )
+            self.assertEqual((app_icns / "Contents" / "Resources" / "AppIcon.icns").read_bytes(), icns.read_bytes())
+
+    @unittest.skipUnless(
+        sys.platform == "darwin"
+        and shutil.which("clang")
+        and shutil.which("otool")
+        and shutil.which("install_name_tool")
+        and shutil.which("codesign"),
+        "macOS Mach-O relocation & codesign test",
+    )
+    def test_macho_bundle_libs_and_codesign_macos(self) -> None:
+        """Synthesize a 2-level dylib chain, bundle with --bundle-libs, delete originals, and run."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            lib_dir = tmp_path / "external_libs"
+            lib_dir.mkdir()
+            game_dir = tmp_path / "SynthMachoGame"
+            game_dir.mkdir()
+            (game_dir / "system.ini").write_text(
+                "[WINDOWS]\nTITLE=MachoRelocTest\nWIDTH=1280\nHEIGHT=720\n",
+                encoding="utf-8",
+            )
+
+            # Build libleaf.dylib -> libmid.dylib (via @rpath) -> fake_artemis (via absolute path)
+            leaf_c = tmp_path / "leaf.c"
+            leaf_c.write_text("int leaf_val(void) { return 40; }\n", encoding="utf-8")
+            leaf_dylib = lib_dir / "libleaf.1.dylib"
+            subprocess.run(
+                [
+                    "clang",
+                    "-dynamiclib",
+                    "-install_name",
+                    "@rpath/libleaf.1.dylib",
+                    str(leaf_c),
+                    "-o",
+                    str(leaf_dylib),
+                ],
+                check=True,
+            )
+
+            mid_c = tmp_path / "mid.c"
+            mid_c.write_text(
+                "extern int leaf_val(void);\nint mid_val(void) { return leaf_val() + 2; }\n",
+                encoding="utf-8",
+            )
+            mid_dylib = lib_dir / "libmid.1.dylib"
+            subprocess.run(
+                [
+                    "clang",
+                    "-dynamiclib",
+                    "-install_name",
+                    str(mid_dylib),
+                    f"-Wl,-rpath,{lib_dir}",
+                    str(mid_c),
+                    str(leaf_dylib),
+                    "-o",
+                    str(mid_dylib),
+                ],
+                check=True,
+            )
+
+            main_c = tmp_path / "main.c"
+            main_c.write_text(
+                "#include <stdio.h>\n"
+                "extern int mid_val(void);\n"
+                "int main(int argc, char **argv) {\n"
+                '    printf("RELOC_OK=%d argc=%d\\n", mid_val(), argc);\n'
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            fake_exe = tmp_path / "fake_artemis"
+            subprocess.run(
+                [
+                    "clang",
+                    str(main_c),
+                    str(mid_dylib),
+                    f"-Wl,-rpath,{lib_dir}",
+                    "-o",
+                    str(fake_exe),
+                ],
+                check=True,
+            )
+
+            out_app = tmp_path / "MachoRelocTest.app"
+            rc = packager.main(
+                [
+                    str(game_dir),
+                    "--binary",
+                    str(fake_exe),
+                    "--output",
+                    str(out_app),
+                    "--bundle-libs",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            fw = out_app / "Contents" / "Frameworks"
+            self.assertTrue((fw / "libmid.1.dylib").is_file())
+            self.assertTrue((fw / "libleaf.1.dylib").is_file())
+
+            # Delete original external_libs completely so runtime MUST use Contents/Frameworks/!
+            shutil.rmtree(lib_dir)
+
+            verify = subprocess.run(
+                ["codesign", "--verify", "--deep", "--strict", str(out_app)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(verify.returncode, 0, verify.stderr)
+
+            run_res = subprocess.run(
+                ["env", "-i", str(out_app / "Contents" / "MacOS" / "run"), "-psn_0_777"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("RELOC_OK=42", run_res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

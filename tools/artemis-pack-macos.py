@@ -1,0 +1,1300 @@
+#!/usr/bin/env python3
+"""Universal One-Command Artemis Engine macOS .app Packager.
+
+Packages any Windows/Android Artemis Engine title into a native macOS .app
+bundle powered by `artemis-mac`:
+  - Auto-discovers base .pfs pack (root.pfs, <dirname>.pfs, <exe>.pfs, first *.pfs)
+    or loose system.ini layout, plus .000-.999 patch volumes.
+  - Pure-Python PF6/PF8 reader extracts system.ini (UTF-8 / Shift-JIS CP932) for
+    TITLE, WIDTH/HEIGHT, and SAVEPATH.
+  - Pure-Python Windows PE (.exe) / .ico / .png / .icns icon extraction into a
+    Retina-ready Contents/Resources/AppIcon.icns.
+  - Generates NSHighResolutionCapable Info.plist and Bash 3.2-safe portable
+    Contents/MacOS/run launcher (strips Finder -psn_*, checks adjacent/symlinked
+    game data first, falls back to recorded <game-dir>).
+  - Optional --bundle-libs recursively bundles FFmpeg & all transitive non-system
+    dylibs into Contents/Frameworks/, rewrites LC_ID_DYLIB / LC_LOAD_DYLIB to
+    @loader_path / @executable_path/../Frameworks/, strips non-system LC_RPATHs,
+    verifies zero /opt/homebrew or /usr/local refs via otool -L, and ad-hoc signs
+    inside-out with codesign --verify --deep --strict.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from dataclasses import dataclass, field
+import glob
+import hashlib
+import os
+from pathlib import Path
+import plistlib
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+from typing import Dict, List, Optional, Sequence, Tuple
+
+TOOLS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOLS_DIR.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import pe_icon  # noqa: E402
+
+
+MAX_PFS_INDEX_BYTES = 256 * 1024 * 1024
+SYSTEM_LIB_PREFIXES = (
+    "/System/Library/",
+    "/usr/lib/",
+    "/Library/Apple/",
+)
+ALLOWED_BUNDLED_PREFIXES = SYSTEM_LIB_PREFIXES + (
+    "@loader_path/",
+    "@executable_path/../Frameworks/",
+)
+FORBIDDEN_BUNDLED_SUBSTRINGS = (
+    "/opt/homebrew",
+    "/usr/local",
+)
+
+
+class PackagerError(RuntimeError):
+    """Raised when discovery, packaging, relocation, or signing fails."""
+
+
+def _normalize_pack_key(raw_name: str) -> str:
+    s = raw_name.replace("\\", "/").lstrip("/")
+    return "".join(ch.lower() if "A" <= ch <= "Z" else ch for ch in s)
+
+
+class PfPackReader:
+    """Minimal read-only pure-Python reader for Artemis PF2 / PF6 / PF8 packs."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.version: str = ""
+        self.encrypted: bool = False
+        self._key: bytes = b""
+        self._file_size: int = 0
+        self._index: Dict[str, Tuple[int, int]] = {}
+        self._open()
+
+    def _open(self) -> None:
+        self._file_size = self.path.stat().st_size
+        if self._file_size < 11:
+            raise PackagerError(f"pack too small: {self.path}")
+        with self.path.open("rb") as fp:
+            header = fp.read(11)
+            if len(header) != 11 or header[:2] != b"pf":
+                raise PackagerError(f"not a PF archive: {self.path}")
+            version_ch = chr(header[2])
+            if version_ch not in ("2", "6", "8"):
+                raise PackagerError(f"unsupported PF version '{version_ch}': {self.path}")
+            self.version = version_ch
+            self.encrypted = version_ch == "8"
+            index_size, file_count = struct.unpack_from("<II", header, 3)
+            if (
+                index_size <= 4
+                or index_size > self._file_size - 7
+                or index_size > MAX_PFS_INDEX_BYTES
+            ):
+                raise PackagerError(f"invalid PF index size ({index_size}): {self.path}")
+
+            fp.seek(7)
+            hashed_region = fp.read(index_size)
+            if len(hashed_region) != index_size:
+                raise PackagerError(f"truncated PF index table: {self.path}")
+
+        if self.encrypted:
+            self._key = hashlib.sha1(hashed_region).digest()
+        else:
+            self._key = b""
+
+        table = hashed_region[4:]
+        if file_count > len(table) // 16:
+            raise PackagerError(f"corrupt PF file count ({file_count}): {self.path}")
+
+        pos = 0
+        tlen = len(table)
+        for _ in range(file_count):
+            if pos + 4 > tlen:
+                break
+            name_len = struct.unpack_from("<I", table, pos)[0]
+            pos += 4
+            if tlen - pos < 12 or name_len > tlen - pos - 12:
+                break
+            raw_name_bytes = table[pos : pos + name_len]
+            pos += name_len
+            _pad, offset, size = struct.unpack_from("<III", table, pos)
+            pos += 12
+            name_str = decode_artemis_text(raw_name_bytes)
+            key = _normalize_pack_key(name_str)
+            # First record wins (matches src/pack/pf8_reader.cpp).
+            self._index.setdefault(key, (offset, size))
+
+    def has(self, name: str) -> bool:
+        return _normalize_pack_key(name) in self._index
+
+    def read(self, name: str) -> Optional[bytes]:
+        entry = self._index.get(_normalize_pack_key(name))
+        if entry is None:
+            return None
+        offset, size = entry
+        if offset == 0 or size == 0:
+            return b""
+        if offset > self._file_size or size > self._file_size - offset:
+            return None
+        with self.path.open("rb") as fp:
+            fp.seek(offset)
+            data = fp.read(size)
+        if len(data) != size:
+            return None
+        if self._key:
+            key = self._key
+            klen = len(key)
+            data = bytes(b ^ key[i % klen] for i, b in enumerate(data))
+        return data
+
+
+def decode_artemis_text(raw: bytes) -> str:
+    """Decode UTF-8 (with optional BOM) or Shift-JIS / CP932 Artemis text."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("cp932")
+    except UnicodeDecodeError:
+        return raw.decode("cp932", errors="replace")
+
+
+def parse_ini_text(text: str) -> Dict[str, Dict[str, str]]:
+    """Parse Artemis system.ini matching src/config/ini.cpp semantics."""
+    sections: Dict[str, Dict[str, str]] = {}
+    current: Optional[str] = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip(" \t\r")
+        if not line or line.startswith(";") or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            close = line.find("]")
+            if close != -1:
+                current = line[1:close].strip(" \t\r").upper()
+                sections.setdefault(current, {})
+            continue
+        if "=" not in line or current is None:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip(" \t\r").upper()
+        val = val.strip(" \t\r")
+        if key:
+            sections[current][key] = val
+    return sections
+
+
+def _find_loose_file(game_dir: Path, filename_lower: str) -> Optional[Path]:
+    direct = game_dir / filename_lower
+    if direct.is_file():
+        return direct
+    try:
+        for entry in sorted(game_dir.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_file() and entry.name.lower() == filename_lower:
+                return entry
+    except OSError:
+        return None
+    return None
+
+
+def discover_patch_volumes(base_pack: Path) -> List[Path]:
+    """Find `<base_pack.name>.000` .. `.999` patch volumes in ascending numeric order."""
+    base_lower = base_pack.name.lower()
+    prefix_len = len(base_lower)
+    found: List[Tuple[int, Path]] = []
+    try:
+        entries = list(base_pack.parent.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_file():
+            continue
+        name = entry.name
+        if len(name) != prefix_len + 4 or name[prefix_len] != ".":
+            continue
+        if name[:prefix_len].lower() != base_lower:
+            continue
+        suffix = name[prefix_len + 1 :]
+        if len(suffix) == 3 and suffix.isascii() and suffix.isdigit():
+            found.append((int(suffix), entry))
+    found.sort(key=lambda item: item[0])
+    return [p for _, p in found]
+
+
+def _read_system_ini_bytes(
+    game_dir: Path,
+    base_pack: Optional[Path],
+    patch_volumes: Sequence[Path],
+) -> Tuple[Optional[bytes], str]:
+    loose = _find_loose_file(game_dir, "system.ini")
+    if loose is not None:
+        return loose.read_bytes(), f"loose ({loose.name})"
+
+    if base_pack is None:
+        return None, ""
+
+    # Later-pack-wins: check patch volumes from highest index down, then base pack.
+    for pack_path in list(reversed(patch_volumes)) + [base_pack]:
+        try:
+            reader = PfPackReader(pack_path)
+            raw = reader.read("system.ini")
+            if raw is not None:
+                return raw, pack_path.name
+        except PackagerError:
+            continue
+    return None, ""
+
+
+@dataclass
+class GameDiscovery:
+    game_dir: Path
+    base_pack: Optional[Path]
+    patch_volumes: List[Path] = field(default_factory=list)
+    loose_only: bool = False
+    main_exe: Optional[Path] = None
+    ini_source: str = ""
+    ini_title: str = ""
+    width: int = 0
+    height: int = 0
+    savepath: str = ""
+    pack_version: str = ""
+
+
+def discover_game(game_input: Path, target_os: str = "windows") -> GameDiscovery:
+    """Auto-discover an Artemis game directory (or direct .pfs pack)."""
+    resolved = game_input.expanduser().resolve()
+    if not resolved.exists():
+        raise PackagerError(f"game path does not exist: {game_input}")
+
+    explicit_pack: Optional[Path] = None
+    if resolved.is_file():
+        if resolved.suffix.lower() != ".pfs":
+            raise PackagerError(
+                f"expected a game directory or .pfs file, got: {game_input}"
+            )
+        explicit_pack = resolved
+        game_dir = resolved.parent
+    elif resolved.is_dir():
+        game_dir = resolved
+    else:
+        raise PackagerError(f"unsupported game path: {game_input}")
+
+    # Find candidate .pfs files first so we can hint preferred exe stems too.
+    pfs_files = sorted(
+        (
+            p
+            for p in game_dir.iterdir()
+            if p.is_file() and p.suffix.lower() == ".pfs"
+        ),
+        key=lambda p: p.name.lower(),
+    )
+
+    preferred_exe_stems: List[str] = [game_dir.name]
+    if explicit_pack is not None:
+        preferred_exe_stems.insert(0, explicit_pack.stem)
+    elif len(pfs_files) == 1:
+        preferred_exe_stems.insert(0, pfs_files[0].stem)
+    main_exe = pe_icon.find_main_exe(game_dir, preferred_stems=preferred_exe_stems)
+
+    base_pack: Optional[Path] = explicit_pack
+    if base_pack is None and pfs_files:
+        by_lower = {p.name.lower(): p for p in pfs_files}
+        dirname_pfs = f"{game_dir.name.lower()}.pfs"
+        exe_pfs = f"{main_exe.stem.lower()}.pfs" if main_exe is not None else ""
+        if "root.pfs" in by_lower:
+            base_pack = by_lower["root.pfs"]
+        elif dirname_pfs in by_lower:
+            base_pack = by_lower[dirname_pfs]
+        elif exe_pfs and exe_pfs in by_lower:
+            base_pack = by_lower[exe_pfs]
+        else:
+            # Prefer a .pfs containing system.ini when multiple packs exist.
+            for cand in pfs_files:
+                try:
+                    if PfPackReader(cand).has("system.ini"):
+                        base_pack = cand
+                        break
+                except PackagerError:
+                    continue
+            if base_pack is None:
+                base_pack = pfs_files[0]
+
+    loose_ini = _find_loose_file(game_dir, "system.ini")
+    loose_only = False
+    if base_pack is None:
+        if loose_ini is not None:
+            loose_only = True
+        else:
+            raise PackagerError(
+                f"no .pfs archive or loose system.ini found in {game_dir}"
+            )
+
+    patch_volumes: List[Path] = []
+    pack_version = ""
+    if base_pack is not None:
+        try:
+            pack_version = f"PF{PfPackReader(base_pack).version}"
+        except PackagerError as exc:
+            raise PackagerError(f"failed to open base pack {base_pack}: {exc}") from exc
+        patch_volumes = discover_patch_volumes(base_pack)
+
+    ini_raw, ini_source = _read_system_ini_bytes(game_dir, base_pack, patch_volumes)
+    ini_title = ""
+    width = 0
+    height = 0
+    savepath = ""
+    if ini_raw is not None:
+        sections = parse_ini_text(decode_artemis_text(ini_raw))
+        primary = "WINDOWS" if target_os == "windows" else "ANDROID"
+        secondary = "ANDROID" if target_os == "windows" else "WINDOWS"
+
+        def get_ini(key: str, extra_sections: Sequence[str] = ()) -> str:
+            for sec in (primary, secondary, *extra_sections):
+                val = sections.get(sec, {}).get(key, "")
+                if val:
+                    return val
+            return ""
+
+        ini_title = get_ini("TITLE", extra_sections=("SYSTEM", "GAME"))
+        savepath = get_ini("SAVEPATH")
+        try:
+            width = int(get_ini("WIDTH") or "0")
+        except ValueError:
+            width = 0
+        try:
+            height = int(get_ini("HEIGHT") or "0")
+        except ValueError:
+            height = 0
+
+    return GameDiscovery(
+        game_dir=game_dir,
+        base_pack=base_pack,
+        patch_volumes=patch_volumes,
+        loose_only=loose_only,
+        main_exe=main_exe,
+        ini_source=ini_source,
+        ini_title=ini_title,
+        width=width,
+        height=height,
+        savepath=savepath,
+        pack_version=pack_version,
+    )
+
+
+def sanitize_bundle_stem(name: str) -> str:
+    """Make a safe macOS .app bundle directory stem from a display name."""
+    cleaned = re.sub(r'[/\\:\x00-\x1f]+', "-", name).strip(" .")
+    return cleaned or "ArtemisGame"
+
+
+def make_bundle_id_slug(*candidates: str) -> str:
+    """Create a valid Apple CFBundleIdentifier slug ([a-z0-9-]+)."""
+    for cand in candidates:
+        if not cand:
+            continue
+        ascii_only = cand.encode("ascii", errors="ignore").decode("ascii").lower()
+        slug = re.sub(r"[^a-z0-9]+", "-", ascii_only).strip("-")
+        if slug:
+            return slug
+    seed = "|".join(c for c in candidates if c) or "artemis"
+    digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:8]
+    return f"game-{digest}"
+
+
+def resolve_binary_path(
+    explicit_binary: Optional[str],
+    build_dir: Optional[str],
+    dry_run: bool,
+) -> Tuple[Optional[Path], Optional[Path]]:
+    """Locate prebuilt artemis-mac binary or determine build dir for auto-build.
+
+    Returns (binary_path_if_found, planned_build_dir_if_autobuild_needed).
+    """
+    if explicit_binary:
+        p = Path(explicit_binary).expanduser().resolve()
+        if not p.is_file():
+            raise PackagerError(f"--binary does not exist: {p}")
+        return p, None
+
+    candidates: List[Path] = []
+    resolved_build_dir: Path
+    if build_dir:
+        resolved_build_dir = Path(build_dir).expanduser().resolve()
+        candidates.append(resolved_build_dir / "artemis-mac")
+    else:
+        resolved_build_dir = REPO_ROOT / "build-macos"
+        candidates.append(REPO_ROOT / "build-macos" / "artemis-mac")
+        candidates.append(REPO_ROOT / "build-henpri" / "artemis-mac")
+
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve(), None
+
+    if dry_run:
+        return None, resolved_build_dir
+
+    build_script = TOOLS_DIR / "build-macos.sh"
+    if not build_script.is_file():
+        raise PackagerError(
+            f"artemis-mac binary not found and {build_script} is missing; pass --binary"
+        )
+    print(f"[build] artemis-mac not found; building via {build_script} -> {resolved_build_dir}")
+    cmd = ["bash", str(build_script), "--build-dir", str(resolved_build_dir)]
+    res = subprocess.run(cmd)
+    if res.returncode != 0:
+        raise PackagerError(f"auto-build via {build_script} failed (exit {res.returncode})")
+    built = resolved_build_dir / "artemis-mac"
+    if not built.is_file() or not os.access(built, os.X_OK):
+        raise PackagerError(f"build finished without executable: {built}")
+    return built.resolve(), None
+
+
+def render_info_plist(
+    app_name: str,
+    bundle_id: str,
+    version: str,
+    has_icon: bool,
+) -> bytes:
+    """Build valid XML Info.plist bytes using plistlib."""
+    plist: Dict[str, object] = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": app_name,
+        "CFBundleExecutable": "run",
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": app_name,
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": version,
+        "LSMinimumSystemVersion": "11.0",
+        "NSHighResolutionCapable": True,
+        "NSSupportsAutomaticGraphicsSwitching": True,
+    }
+    if has_icon:
+        plist["CFBundleIconFile"] = "AppIcon"
+    return plistlib.dumps(plist, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
+def render_launcher_script(
+    app_name: str,
+    game_dir: Path,
+    target_os: str,
+    save_dir: Optional[str],
+) -> str:
+    """Generate a Bash 3.2-safe, portable Contents/MacOS/run launcher script."""
+    q_app = shlex.quote(app_name)
+    q_game = shlex.quote(str(game_dir))
+    q_os = shlex.quote(target_os)
+    q_save = shlex.quote(save_dir) if save_dir else "''"
+
+    return (
+        "#!/usr/bin/env bash\n"
+        "# Generated by tools/artemis-pack-macos.py — compatible with macOS Bash 3.2.\n"
+        "set -eu\n\n"
+        'export PATH="${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"\n'
+        f"DEFAULT_APP_NAME={q_app}\n"
+        'if [ -z "${ARTC_APP_NAME:-}" ]; then\n'
+        '    export ARTC_APP_NAME="$DEFAULT_APP_NAME"\n'
+        "fi\n\n"
+        'MACOS_DIR=$(cd "$(dirname "$0")" && pwd)\n'
+        'APP_DIR_LOGICAL=$(cd "$MACOS_DIR/../.." && pwd)\n'
+        'APP_DIR_PHYSICAL=$(cd "$MACOS_DIR/../.." && pwd -P)\n'
+        'APP_PARENT_LOGICAL=$(dirname "$APP_DIR_LOGICAL")\n'
+        'APP_PARENT_PHYSICAL=$(dirname "$APP_DIR_PHYSICAL")\n\n'
+        f"DEFAULT_GAME_DIR={q_game}\n"
+        f"TARGET_OS={q_os}\n"
+        f"DEFAULT_SAVE_DIR={q_save}\n\n"
+        "has_game_data() {\n"
+        '    local dir="$1"\n'
+        '    [ -d "$dir" ] || return 1\n'
+        '    if [ -f "$dir/system.ini" ] || [ -f "$dir/SYSTEM.INI" ] || [ -f "$dir/System.ini" ]; then\n'
+        "        return 0\n"
+        "    fi\n"
+        "    local f\n"
+        '    for f in "$dir"/*.pfs "$dir"/*.PFS; do\n'
+        '        if [ -f "$f" ]; then\n'
+        "            return 0\n"
+        "        fi\n"
+        "    done\n"
+        "    return 1\n"
+        "}\n\n"
+        'GAME_DIR=""\n'
+        'if has_game_data "$APP_PARENT_LOGICAL"; then\n'
+        '    GAME_DIR="$APP_PARENT_LOGICAL"\n'
+        'elif [ "$APP_PARENT_PHYSICAL" != "$APP_PARENT_LOGICAL" ] && has_game_data "$APP_PARENT_PHYSICAL"; then\n'
+        '    GAME_DIR="$APP_PARENT_PHYSICAL"\n'
+        "else\n"
+        '    GAME_DIR="$DEFAULT_GAME_DIR"\n'
+        "fi\n\n"
+        'if [ ! -e "$GAME_DIR" ]; then\n'
+        "    printf 'Artemis launcher: game data directory not found: %s\\n' \"$GAME_DIR\" >&2\n"
+        "    exit 1\n"
+        "fi\n\n"
+        "HAS_SAVE_DIR_ARG=0\n"
+        "HAS_OS_ARG=0\n"
+        'if [ "$#" -gt 0 ]; then\n'
+        '    for arg in "$@"; do\n'
+        '        case "$arg" in\n'
+        "            --save-dir) HAS_SAVE_DIR_ARG=1 ;;\n"
+        "            --os) HAS_OS_ARG=1 ;;\n"
+        "        esac\n"
+        "    done\n"
+        "fi\n\n"
+        'ARGS=("$GAME_DIR")\n'
+        'if [ "$HAS_OS_ARG" -eq 0 ]; then\n'
+        '    ARGS+=(--os "$TARGET_OS")\n'
+        "fi\n"
+        'if [ -n "$DEFAULT_SAVE_DIR" ] && [ "$HAS_SAVE_DIR_ARG" -eq 0 ]; then\n'
+        '    ARGS+=(--save-dir "$DEFAULT_SAVE_DIR")\n'
+        "fi\n"
+        'if [ "$#" -gt 0 ]; then\n'
+        '    for arg in "$@"; do\n'
+        '        case "$arg" in\n'
+        "            -psn_*) continue ;;\n"
+        "        esac\n"
+        '        ARGS+=("$arg")\n'
+        "    done\n"
+        "fi\n\n"
+        'exec "$MACOS_DIR/artemis-mac" "${ARGS[@]+"${ARGS[@]}"}"\n'
+    )
+
+
+# ---------------------------------------------------------------------------
+# Mach-O dylib discovery, recursive bundling, relocation & codesign
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MachOInfo:
+    install_id: Optional[str] = None
+    deps: List[Tuple[str, bool]] = field(default_factory=list)  # (path, is_weak)
+    rpaths: List[str] = field(default_factory=list)
+
+
+def _is_system_lib(ref: str) -> bool:
+    return any(ref.startswith(prefix) for prefix in SYSTEM_LIB_PREFIXES)
+
+
+def _run_checked(cmd: Sequence[str], label: str) -> subprocess.CompletedProcess[str]:
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        raise PackagerError(f"{label} failed ({' '.join(cmd)}): {detail}")
+    return res
+
+
+def parse_macho_load_commands(path: Path) -> MachOInfo:
+    """Parse LC_ID_DYLIB, LC_LOAD*_DYLIB, and LC_RPATH via `otool -l`."""
+    res = _run_checked(["otool", "-l", str(path)], f"otool -l {path.name}")
+    info = MachOInfo()
+    seen_deps: set[str] = set()
+    seen_rpaths: set[str] = set()
+
+    current_cmd = ""
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
+        if line.startswith("cmd "):
+            current_cmd = line.split(None, 1)[1].strip()
+        elif line.startswith("name ") and current_cmd in (
+            "LC_ID_DYLIB",
+            "LC_LOAD_DYLIB",
+            "LC_LOAD_WEAK_DYLIB",
+            "LC_REEXPORT_DYLIB",
+            "LC_LAZY_LOAD_DYLIB",
+            "LC_LOAD_UPWARD_DYLIB",
+        ):
+            # Format: `name /path/to/lib.dylib (offset 24)`
+            val = line[5:]
+            idx = val.rfind(" (offset ")
+            if idx != -1:
+                val = val[:idx]
+            val = val.strip()
+            if current_cmd == "LC_ID_DYLIB":
+                info.install_id = val
+            elif val and val not in seen_deps:
+                seen_deps.add(val)
+                info.deps.append((val, current_cmd == "LC_LOAD_WEAK_DYLIB"))
+        elif line.startswith("path ") and current_cmd == "LC_RPATH":
+            val = line[5:]
+            idx = val.rfind(" (offset ")
+            if idx != -1:
+                val = val[:idx]
+            val = val.strip()
+            if val and val not in seen_rpaths:
+                seen_rpaths.add(val)
+                info.rpaths.append(val)
+    return info
+
+
+def _otool_linked_libs(path: Path) -> List[str]:
+    """Return every dependency path reported by `otool -L` (excluding own header)."""
+    res = _run_checked(["otool", "-L", str(path)], f"otool -L {path.name}")
+    lines = res.stdout.splitlines()
+    libs: List[str] = []
+    for line in lines[1:]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        idx = stripped.rfind(" (compatibility version ")
+        if idx != -1:
+            stripped = stripped[:idx].strip()
+        libs.append(stripped)
+    return libs
+
+
+def _homebrew_fallback_dirs() -> List[Path]:
+    dirs: List[Path] = []
+    for base in ("/opt/homebrew/lib", "/usr/local/lib"):
+        p = Path(base)
+        if p.is_dir():
+            dirs.append(p)
+    for pattern in ("/opt/homebrew/opt/*/lib", "/usr/local/opt/*/lib"):
+        for match in sorted(glob.glob(pattern)):
+            p = Path(match)
+            if p.is_dir():
+                dirs.append(p)
+    return dirs
+
+
+def _resolve_dylib_ref(
+    ref: str,
+    owner_src: Path,
+    owner_rpaths: Sequence[str],
+    exe_src: Path,
+    exe_rpaths: Sequence[str],
+    fallback_dirs: Sequence[Path],
+) -> Optional[Path]:
+    """Resolve a Mach-O dependency reference to an on-disk file path."""
+    if ref.startswith("/"):
+        cand = Path(ref)
+        return cand if cand.exists() else None
+
+    owner_dirs = [owner_src.parent]
+    real_parent = owner_src.resolve().parent
+    if real_parent != owner_src.parent:
+        owner_dirs.append(real_parent)
+
+    exe_dirs = [exe_src.parent]
+    real_exe_parent = exe_src.resolve().parent
+    if real_exe_parent != exe_src.parent:
+        exe_dirs.append(real_exe_parent)
+
+    if ref.startswith("@loader_path/"):
+        rel = ref[len("@loader_path/") :]
+        for d in owner_dirs:
+            cand = d / rel
+            if cand.exists():
+                return cand
+        for d in fallback_dirs:
+            cand = d / Path(rel).name
+            if cand.exists():
+                return cand
+        return None
+
+    if ref.startswith("@executable_path/"):
+        rel = ref[len("@executable_path/") :]
+        for d in exe_dirs:
+            cand = d / rel
+            if cand.exists():
+                return cand
+        for d in fallback_dirs:
+            cand = d / Path(rel).name
+            if cand.exists():
+                return cand
+        return None
+
+    if ref.startswith("@rpath/"):
+        rel = ref[len("@rpath/") :]
+        for rp in list(owner_rpaths) + list(exe_rpaths):
+            expanded: List[Path] = []
+            if rp.startswith("@loader_path"):
+                tail = rp[len("@loader_path") :].lstrip("/")
+                expanded.extend((d / tail) if tail else d for d in owner_dirs)
+            elif rp.startswith("@executable_path"):
+                tail = rp[len("@executable_path") :].lstrip("/")
+                expanded.extend((d / tail) if tail else d for d in exe_dirs)
+            else:
+                expanded.append(Path(rp))
+            for base in expanded:
+                cand = base / rel
+                if cand.exists():
+                    return cand
+        for d in owner_dirs + list(fallback_dirs):
+            cand = d / rel
+            if cand.exists():
+                return cand
+            cand2 = d / Path(rel).name
+            if cand2.exists():
+                return cand2
+        return None
+
+    # Bare relative name fallback
+    for d in owner_dirs + list(fallback_dirs):
+        cand = d / ref
+        if cand.exists():
+            return cand
+    return None
+
+
+def _remove_signature_if_present(macho: Path) -> None:
+    if shutil.which("codesign"):
+        subprocess.run(
+            ["codesign", "--remove-signature", str(macho)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def _is_stale_rpath(rp: str) -> bool:
+    if any(sub in rp for sub in FORBIDDEN_BUNDLED_SUBSTRINGS):
+        return True
+    if rp.startswith("/") and not _is_system_lib(rp):
+        return True
+    if rp.startswith("@loader_path/") or rp.startswith("@executable_path/"):
+        if "Frameworks" not in rp:
+            return True
+    return False
+
+
+def bundle_and_relocate_dylibs(
+    orig_exe_path: Path,
+    bundled_exe_path: Path,
+    frameworks_dir: Path,
+) -> List[Path]:
+    """Recursively copy & relocate all non-system dylibs into Contents/Frameworks/."""
+    for tool in ("otool", "install_name_tool"):
+        if not shutil.which(tool):
+            raise PackagerError(f"--bundle-libs requires macOS tool '{tool}'")
+
+    frameworks_dir.mkdir(parents=True, exist_ok=True)
+    fallback_dirs = _homebrew_fallback_dirs()
+
+    exe_info = parse_macho_load_commands(orig_exe_path)
+
+    # Map canonical real_path -> bundled filename inside Contents/Frameworks/
+    real_to_name: Dict[Path, str] = {}
+    used_names: Dict[str, Path] = {}
+    # Queue of (original_ref_path, canonical_real_path) for BFS
+    queue: deque[Tuple[Path, Path]] = deque()
+    # Map target Mach-O destination path -> (is_dylib, bundled_name, [(old_ref, dep_name)], stale_rpaths)
+    rewrite_plan: Dict[Path, Tuple[bool, str, List[Tuple[str, str]], List[str]]] = {}
+
+    def register_dylib(resolved_path: Path) -> str:
+        real = resolved_path.resolve()
+        existing = real_to_name.get(real)
+        if existing is not None:
+            return existing
+        name = real.name
+        if name in used_names and used_names[name] != real:
+            stem = real.stem
+            suffix = real.suffix
+            tag = hashlib.sha1(str(real).encode("utf-8")).hexdigest()[:6]
+            name = f"{stem}_{tag}{suffix}"
+        real_to_name[real] = name
+        used_names[name] = real
+        dst = frameworks_dir / name
+        shutil.copyfile(real, dst)
+        os.chmod(dst, 0o755)
+        queue.append((resolved_path, real))
+        return name
+
+    # 1. Process root executable dependencies.
+    exe_changes: List[Tuple[str, str]] = []
+    for dep_ref, is_weak in exe_info.deps:
+        if _is_system_lib(dep_ref):
+            continue
+        resolved = _resolve_dylib_ref(
+            dep_ref, orig_exe_path, exe_info.rpaths, orig_exe_path, exe_info.rpaths, fallback_dirs
+        )
+        if resolved is None:
+            if is_weak:
+                continue
+            raise PackagerError(
+                f"could not resolve dependency '{dep_ref}' of {orig_exe_path}"
+            )
+        dep_name = register_dylib(resolved)
+        exe_changes.append((dep_ref, dep_name))
+
+    rewrite_plan[bundled_exe_path] = (
+        False,
+        bundled_exe_path.name,
+        exe_changes,
+        [rp for rp in exe_info.rpaths if _is_stale_rpath(rp)],
+    )
+
+    # 2. BFS over all transitive dylib dependencies.
+    while queue:
+        src_ref_path, real_path = queue.popleft()
+        bundled_name = real_to_name[real_path]
+        dst_path = frameworks_dir / bundled_name
+        info = parse_macho_load_commands(real_path)
+
+        dep_changes: List[Tuple[str, str]] = []
+        for dep_ref, is_weak in info.deps:
+            if _is_system_lib(dep_ref):
+                continue
+            # Self-reference edge case
+            if info.install_id and dep_ref == info.install_id:
+                dep_changes.append((dep_ref, bundled_name))
+                continue
+            resolved = _resolve_dylib_ref(
+                dep_ref,
+                src_ref_path,
+                info.rpaths,
+                orig_exe_path,
+                exe_info.rpaths,
+                fallback_dirs,
+            )
+            if resolved is None:
+                if is_weak:
+                    continue
+                raise PackagerError(
+                    f"could not resolve transitive dependency '{dep_ref}' of {real_path}"
+                )
+            dep_name = register_dylib(resolved)
+            dep_changes.append((dep_ref, dep_name))
+
+        rewrite_plan[dst_path] = (
+            True,
+            bundled_name,
+            dep_changes,
+            [rp for rp in info.rpaths if _is_stale_rpath(rp)],
+        )
+
+    # 3. Apply install_name_tool rewrites to every bundled dylib & artemis-mac.
+    for target_path, (is_dylib, bundled_name, changes, stale_rpaths) in rewrite_plan.items():
+        _remove_signature_if_present(target_path)
+        cmd: List[str] = ["install_name_tool"]
+        if is_dylib:
+            cmd.extend(["-id", f"@loader_path/{bundled_name}"])
+        seen_old: set[str] = set()
+        for old_ref, dep_name in changes:
+            if old_ref in seen_old:
+                continue
+            seen_old.add(old_ref)
+            new_ref = (
+                f"@loader_path/{dep_name}"
+                if is_dylib
+                else f"@executable_path/../Frameworks/{dep_name}"
+            )
+            if old_ref != new_ref:
+                cmd.extend(["-change", old_ref, new_ref])
+        for rp in stale_rpaths:
+            cmd.extend(["-delete_rpath", rp])
+        if len(cmd) > 1:
+            cmd.append(str(target_path))
+            _run_checked(cmd, f"install_name_tool {target_path.name}")
+
+    bundled_dylibs = sorted(p for p in frameworks_dir.iterdir() if p.is_file())
+
+    # 4. Strict verification via `otool -L` and `otool -l` across ALL Mach-Os.
+    verify_relocated_bundle(bundled_exe_path, frameworks_dir)
+    return bundled_dylibs
+
+
+def verify_relocated_bundle(bundled_exe_path: Path, frameworks_dir: Path) -> None:
+    """Assert zero /opt/homebrew or /usr/local refs remain in any Mach-O."""
+    machos = [bundled_exe_path] + sorted(
+        p for p in frameworks_dir.iterdir() if p.is_file()
+    )
+    violations: List[str] = []
+    for macho in machos:
+        linked = _otool_linked_libs(macho)
+        for lib in linked:
+            if any(bad in lib for bad in FORBIDDEN_BUNDLED_SUBSTRINGS):
+                violations.append(f"{macho.name}: forbidden ref '{lib}'")
+                continue
+            if not any(lib.startswith(ok) for ok in ALLOWED_BUNDLED_PREFIXES):
+                violations.append(f"{macho.name}: unexpected non-bundled ref '{lib}'")
+                continue
+            if lib.startswith("@loader_path/"):
+                target = frameworks_dir / lib[len("@loader_path/") :]
+                if not target.is_file():
+                    violations.append(f"{macho.name}: missing bundled dylib '{lib}'")
+            elif lib.startswith("@executable_path/../Frameworks/"):
+                target = frameworks_dir / lib[len("@executable_path/../Frameworks/") :]
+                if not target.is_file():
+                    violations.append(f"{macho.name}: missing bundled dylib '{lib}'")
+
+        info = parse_macho_load_commands(macho)
+        for rp in info.rpaths:
+            if any(bad in rp for bad in FORBIDDEN_BUNDLED_SUBSTRINGS):
+                violations.append(f"{macho.name}: forbidden LC_RPATH '{rp}'")
+
+    if violations:
+        raise PackagerError(
+            "dylib relocation verification failed:\n  - " + "\n  - ".join(violations)
+        )
+
+
+def sign_app_bundle(app_path: Path) -> None:
+    """Ad-hoc sign Frameworks dylibs, artemis-mac, and outer .app inside-out, then verify."""
+    if not shutil.which("codesign"):
+        raise PackagerError("codesign not found (pass --no-sign on non-macOS hosts)")
+
+    frameworks_dir = app_path / "Contents" / "Frameworks"
+    if frameworks_dir.is_dir():
+        for dylib in sorted(p for p in frameworks_dir.iterdir() if p.is_file()):
+            _run_checked(
+                ["codesign", "--force", "--sign", "-", str(dylib)],
+                f"codesign {dylib.name}",
+            )
+
+    artemis_bin = app_path / "Contents" / "MacOS" / "artemis-mac"
+    _run_checked(
+        ["codesign", "--force", "--sign", "-", str(artemis_bin)],
+        "codesign artemis-mac",
+    )
+
+    _run_checked(
+        ["codesign", "--force", "--sign", "-", str(app_path)],
+        f"codesign {app_path.name}",
+    )
+
+    _run_checked(
+        ["codesign", "--verify", "--deep", "--strict", str(app_path)],
+        f"codesign --verify {app_path.name}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Main packaging orchestration
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PackPlan:
+    discovery: GameDiscovery
+    app_name: str
+    bundle_stem: str
+    bundle_id: str
+    version: str
+    output_app: Path
+    binary_path: Optional[Path]
+    autobuild_dir: Optional[Path]
+    icon_source: Optional[Path]
+    icon_explicit: bool
+    target_os: str
+    save_dir: Optional[str]
+    bundle_libs: bool
+    install_applications: bool
+    no_sign: bool
+
+
+def build_pack_plan(args: argparse.Namespace) -> PackPlan:
+    discovery = discover_game(Path(args.game_dir), target_os=args.os)
+
+    # Display name fallback: --name -> system.ini TITLE -> main .exe stem -> game_dir basename
+    if args.name:
+        app_name = args.name
+    elif discovery.ini_title:
+        app_name = discovery.ini_title
+    elif discovery.main_exe is not None:
+        app_name = discovery.main_exe.stem
+    else:
+        app_name = discovery.game_dir.name
+
+    bundle_stem = sanitize_bundle_stem(app_name)
+
+    if args.bundle_id:
+        bundle_id = args.bundle_id
+    else:
+        slug = make_bundle_id_slug(
+            app_name,
+            discovery.main_exe.stem if discovery.main_exe else "",
+            discovery.base_pack.stem if discovery.base_pack else "",
+            discovery.game_dir.name,
+        )
+        bundle_id = f"local.artemis.{slug}"
+
+    if args.output:
+        out_raw = Path(args.output).expanduser()
+        if out_raw.suffix.lower() == ".app":
+            output_app = out_raw.resolve()
+        else:
+            output_app = (out_raw / f"{bundle_stem}.app").resolve()
+    else:
+        output_app = (discovery.game_dir / f"{bundle_stem}.app").resolve()
+
+    if output_app == discovery.game_dir:
+        raise PackagerError(f"output .app path collides with game directory: {output_app}")
+
+    icon_source: Optional[Path] = None
+    icon_explicit = False
+    if args.icon:
+        icon_source = Path(args.icon).expanduser().resolve()
+        icon_explicit = True
+        if not icon_source.is_file():
+            raise PackagerError(f"--icon source does not exist: {icon_source}")
+    elif discovery.main_exe is not None:
+        icon_source = discovery.main_exe
+
+    save_dir: Optional[str] = None
+    if args.save_dir:
+        save_dir = str(Path(args.save_dir).expanduser().resolve())
+
+    binary_path, autobuild_dir = resolve_binary_path(
+        args.binary, args.build_dir, dry_run=args.dry_run
+    )
+
+    return PackPlan(
+        discovery=discovery,
+        app_name=app_name,
+        bundle_stem=bundle_stem,
+        bundle_id=bundle_id,
+        version=args.version,
+        output_app=output_app,
+        binary_path=binary_path,
+        autobuild_dir=autobuild_dir,
+        icon_source=icon_source,
+        icon_explicit=icon_explicit,
+        target_os=args.os,
+        save_dir=save_dir,
+        bundle_libs=bool(args.bundle_libs),
+        install_applications=bool(args.install_applications),
+        no_sign=bool(args.no_sign),
+    )
+
+
+def print_plan(plan: PackPlan, dry_run: bool) -> None:
+    d = plan.discovery
+    header = "Artemis macOS Packager (dry-run)" if dry_run else "Artemis macOS Packager"
+    print(header)
+    print(f"  Game dir:      {d.game_dir}")
+    if d.base_pack is not None:
+        print(
+            f"  Base pack:     {d.base_pack.name} ({d.pack_version}, "
+            f"{len(d.patch_volumes)} patch volume(s))"
+        )
+    else:
+        print("  Base pack:     (loose-files-only directory)")
+    if d.ini_source:
+        dims = f"{d.width}x{d.height}" if d.width and d.height else "default"
+        print(
+            f"  system.ini:    {d.ini_source} "
+            f"(TITLE={d.ini_title!r}, stage={dims}, SAVEPATH={d.savepath!r})"
+        )
+    else:
+        print("  system.ini:    (not found)")
+    print(f"  App name:      {plan.app_name}")
+    print(f"  Bundle ID:     {plan.bundle_id}")
+    print(f"  Version:       {plan.version}")
+    print(f"  Target OS:     {plan.target_os}")
+    print(f"  Save dir:      {plan.save_dir or '(engine default / system.ini SAVEPATH)'}")
+    print(f"  Output .app:   {plan.output_app}")
+    if plan.binary_path is not None:
+        print(f"  Binary:        {plan.binary_path}")
+    elif plan.autobuild_dir is not None:
+        print(f"  Binary:        (will auto-build via tools/build-macos.sh -> {plan.autobuild_dir})")
+    print(f"  Icon source:   {plan.icon_source or '(none)'}")
+    print(f"  Bundle libs:   {'yes (self-contained Frameworks)' if plan.bundle_libs else 'no (lightweight)'}")
+    print(f"  Code sign:     {'skip (--no-sign)' if plan.no_sign else 'ad-hoc + verify'}")
+    if plan.install_applications:
+        install_dst = Path.home() / "Applications" / f"{plan.bundle_stem}.app"
+        print(f"  Install copy:  {install_dst}")
+
+
+def execute_pack(plan: PackPlan) -> Path:
+    assert plan.binary_path is not None
+    app_path = plan.output_app
+    contents = app_path / "Contents"
+    macos_dir = contents / "MacOS"
+    resources_dir = contents / "Resources"
+    frameworks_dir = contents / "Frameworks"
+
+    if app_path.exists():
+        shutil.rmtree(app_path)
+    macos_dir.mkdir(parents=True, exist_ok=True)
+    resources_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Copy runtime binary.
+    bundled_bin = macos_dir / "artemis-mac"
+    shutil.copyfile(plan.binary_path, bundled_bin)
+    os.chmod(bundled_bin, 0o755)
+
+    # 2. Extract / build AppIcon.icns.
+    has_icon = False
+    if plan.icon_source is not None:
+        icns_dst = resources_dir / "AppIcon.icns"
+        try:
+            _, extracted = pe_icon.build_icns_from_source(plan.icon_source, icns_dst)
+            has_icon = True
+            if extracted:
+                sizes = ", ".join(f"{ic.width}x{ic.height}" for ic in extracted)
+                print(
+                    f"  [icon] extracted {len(extracted)} image(s) ({sizes}) -> "
+                    f"AppIcon.icns ({icns_dst.stat().st_size} bytes)"
+                )
+            else:
+                print(f"  [icon] copied {plan.icon_source.name} -> AppIcon.icns")
+        except pe_icon.IconExtractionError as exc:
+            # Explicit --icon must fail hard; auto-discovered .exe without icons warns cleanly.
+            if plan.icon_explicit:
+                raise PackagerError(f"failed to process --icon {plan.icon_source}: {exc}") from exc
+            print(
+                f"  [icon] warning: no icon extracted from {plan.icon_source.name}: {exc}",
+                file=sys.stderr,
+            )
+
+    # 3. Write Info.plist and validate with plutil on macOS.
+    plist_path = contents / "Info.plist"
+    plist_bytes = render_info_plist(
+        app_name=plan.app_name,
+        bundle_id=plan.bundle_id,
+        version=plan.version,
+        has_icon=has_icon,
+    )
+    plist_path.write_bytes(plist_bytes)
+    if shutil.which("plutil"):
+        _run_checked(["plutil", "-lint", str(plist_path)], "plutil -lint Info.plist")
+
+    # 4. Write Bash 3.2-safe Contents/MacOS/run launcher.
+    run_path = macos_dir / "run"
+    run_path.write_text(
+        render_launcher_script(
+            app_name=plan.app_name,
+            game_dir=plan.discovery.game_dir,
+            target_os=plan.target_os,
+            save_dir=plan.save_dir,
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(run_path, 0o755)
+
+    # 5. Optional recursive dylib bundling & relocation.
+    if plan.bundle_libs:
+        bundled_dylibs = bundle_and_relocate_dylibs(
+            orig_exe_path=plan.binary_path,
+            bundled_exe_path=bundled_bin,
+            frameworks_dir=frameworks_dir,
+        )
+        print(
+            f"  [libs] bundled & relocated {len(bundled_dylibs)} dylib(s) into "
+            "Contents/Frameworks/ (0 /opt/homebrew or /usr/local refs)"
+        )
+
+    # 6. Ad-hoc signing & verification.
+    if not plan.no_sign:
+        sign_app_bundle(app_path)
+        print("  [sign] ad-hoc signed & verified (codesign --verify --deep --strict PASS)")
+
+    # 7. Optional ~/Applications install.
+    if plan.install_applications:
+        apps_dir = Path.home() / "Applications"
+        apps_dir.mkdir(parents=True, exist_ok=True)
+        install_dst = apps_dir / f"{plan.bundle_stem}.app"
+        if install_dst.resolve() != app_path.resolve():
+            if install_dst.exists():
+                shutil.rmtree(install_dst)
+            shutil.copytree(app_path, install_dst, symlinks=True)
+            if not plan.no_sign:
+                _run_checked(
+                    ["codesign", "--verify", "--deep", "--strict", str(install_dst)],
+                    f"codesign --verify {install_dst}",
+                )
+        print(f"  [install] installed signed bundle to {install_dst}")
+
+    print(f"Done: {app_path}")
+    return app_path
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="artemis-pack-macos.py",
+        description="Package any Artemis Engine game into a native macOS .app bundle.",
+    )
+    parser.add_argument(
+        "game_dir",
+        help="Path to the Artemis game directory (or base .pfs archive)",
+    )
+    parser.add_argument(
+        "--output",
+        help="Output .app path OR parent directory (default: <game-dir>/<AppName>.app)",
+    )
+    parser.add_argument(
+        "--name",
+        help="Display / bundle name (default: system.ini TITLE -> main .exe stem -> <game-dir> basename)",
+    )
+    parser.add_argument(
+        "--bundle-id",
+        help="CFBundleIdentifier (default: local.artemis.<slug>)",
+    )
+    parser.add_argument(
+        "--version",
+        default="1.0.0",
+        help="CFBundleShortVersionString (default: 1.0.0)",
+    )
+    parser.add_argument(
+        "--binary",
+        help="Prebuilt artemis-mac binary (else auto-locates build-macos/artemis-mac or builds via build-macos.sh)",
+    )
+    parser.add_argument(
+        "--build-dir",
+        help="Build directory used when auto-building artemis-mac",
+    )
+    parser.add_argument(
+        "--icon",
+        help="Custom .icns / .png / .ico / .exe icon source (default: auto-extract from main Windows .exe in <game-dir>)",
+    )
+    parser.add_argument(
+        "--os",
+        choices=("windows", "android"),
+        default="windows",
+        help="Target OS profile passed to artemis-mac (default: windows)",
+    )
+    parser.add_argument(
+        "--save-dir",
+        help="Optional explicit --save-dir override in launcher (default: let engine use system.ini SAVEPATH)",
+    )
+    parser.add_argument(
+        "--bundle-libs",
+        action="store_true",
+        help="Bundle all non-system dylibs into Contents/Frameworks/ and relocate Mach-O load paths",
+    )
+    parser.add_argument(
+        "--install-applications",
+        action="store_true",
+        help="Also copy the signed .app into ~/Applications/<AppName>.app",
+    )
+    parser.add_argument(
+        "--no-sign",
+        action="store_true",
+        help="Skip ad-hoc codesign (mainly for dry-run / non-macOS unit tests)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate inputs and print planned bundle metadata without writing",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        plan = build_pack_plan(args)
+        print_plan(plan, dry_run=args.dry_run)
+        if args.dry_run:
+            return 0
+        execute_pack(plan)
+        return 0
+    except PackagerError as exc:
+        print(f"artemis-pack-macos: error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
