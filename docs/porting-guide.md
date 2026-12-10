@@ -91,7 +91,7 @@ python3 tools/artemis-pack-macos.py "/path/to/WindowsGame" \
 
 常用选项一览：
 - `--output <path>`：输出 `.app` 路径或父目录（默认 `<game-dir>/<AppName>.app`）。
-- `--name <AppName>`：应用显示名称（默认依次取 `system.ini` `TITLE` → 主 `.exe` 名称 → 目录名），并会通过 `--app-name` 传给 `artemis-mac`。
+- `--name <AppName>`：应用显示名称（默认依次取 `system.ini` `TITLE` → 主 `.exe` 名称 → 目录名），并会写入 `Info.plist` 及启动脚本的 `ARTC_APP_NAME` 传给 `artemis-mac`。
 - `--bundle-id <id>` / `--version <ver>`：自定义 `CFBundleIdentifier` 与版本号。
 - `--binary <path>` / `--build-dir <dir>`：指定已编译好的 `artemis-mac` 或自动编译目录。
 - `--icon <path>`：自定义 `.icns` / `.png` / `.ico` / `.exe` 图标来源（默认自动从主 `.exe` 提取）。
