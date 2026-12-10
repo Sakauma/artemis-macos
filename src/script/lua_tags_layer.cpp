@@ -200,13 +200,23 @@ bool LuaEngine::TagTrans(const std::string &tag, TagAttrs &m) {
     const auto input_it = m.find("input");
     transition_input_block_ = input_it != m.end() && input_it->second == "0";
     if (type == 0) {
-        // Immediate cut: no crossfade source, and the script does not wait.
+        // Immediate cut: commit current layers to the retained scene FBO
+        // (HENPRI.exe 0x1400e119e -> CStage::Flip 0x14014e380), drop any
+        // running crossfade, and do not wait.
         compositor_->DiscardTransitionFrame();
+        compositor_->CommitScene();
         transition_wait_ = false;
         return true;
     }
     transition_wait_ = true;
-    if (time <= 0) return true;
+    if (time <= 0) {
+        // Zero-duration fade commits immediately (HENPRI.exe 0x1400b7660 ->
+        // CStage::Flip 0x14014e380) so a subsequent [trans time>0] in the same
+        // tick captures this committed state instead of the pre-edit frame.
+        compositor_->DiscardTransitionFrame();
+        compositor_->CommitScene();
+        return true;
+    }
     // type=1 is a plain fade even when a rule is named; type=2 (or no type and
     // a rule present) is the rule wipe.
     const bool want_rule = type == 2 || (type < 0 && m.count("rule") && !m.at("rule").empty());
@@ -464,7 +474,12 @@ bool LuaEngine::TagUiTrans(const std::string &tag, TagAttrs &m) {
     const std::string t = m.count("time") ? m["time"] : (m.count("0") ? m["0"] : "500");
     const int time = std::atoi(t.c_str());
     transition_wait_ = true;
-    if (time > 0) compositor_->BeginTransition(NowMs(), time, {}, 0, 0, 0);
+    if (time > 0) {
+        compositor_->BeginTransition(NowMs(), time, {}, 0, 0, 0);
+    } else {
+        compositor_->DiscardTransitionFrame();
+        compositor_->CommitScene();
+    }
     return true;
 }
 

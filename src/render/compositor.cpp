@@ -203,31 +203,67 @@ bool Compositor::RenameLayer(const std::string& id,const std::string& to) {
     ++revision_;return true;
 }
 
-// Artemis layer z is a two-level sort. The leading integer is the primary
-// layer ("600", "1", "-273"); within the same primary layer the SECOND id
-// segment breaks ties the way the engine draws it:
-//   * numeric second segments sort by value — the message layer ("1.80…")
-//     sits ABOVE the scene group ("1.0…") because 80 > 0;
-//   * a letter second segment sorts ABOVE any number — the title button
-//     ("500.d.…") sits ABOVE the title background ("500.0").
-// Official z-order spec (spec/layer.md): stacking is decided by the LAYER ID.
-//   * purely-numeric ids sort numerically (larger = drawn on top);
-//   * an id with a leading number sorts by that number's VALUE first, then
-//     by the string tail (so "500.d.1.0" > "500.0", and "1hoge" < "20hoge",
-//     matching the documented example);
-//   * an id with NO leading number ("bg", "froid"...) sorts to the bottom
-//     (letter-only names are framework helper/background layers and must not
-//     cover the numeric layer-set UI and scene layers).
-// Segment-wise id comparison for same-Z layers: numeric segments compare by
-// value, so "500.z.bt.3.bg.2" sorts below "500.z.bt.3.bg.10.0" (the save UI's
-// thumbnail layer sits above the .0/.2 slot panels). Plain lexicographic order
-// put ".10.0" before ".2" and the panel covered the thumbnail. Non-numeric
-// segments keep the documented rule (letters sort above digits because 'a' >
-// '9').
-bool AllDigits(std::string_view s) {
+// Layer stacking follows HENPRI.exe's CLayerSet key comparator (0x140183aa0 /
+// 0x140183b20 / 0x140185a30), where dotted paths split into segments
+// (0x140170210) and each segment compares numerically if both sides are signed
+// integers (atoi), otherwise in ASCII byte order (std::string::compare).
+// Because '-' (0x2D) and '0'..'9' (0x30..0x39) precede 'A'..'Z' / 'a'..'z',
+// signed numeric IDs ("-273", "0", "1", "500", "600") sort numerically below
+// letter-prefixed overlays ("startmask", "znotify", "zzamask", "zzlogn",
+// "zzlogo", "zzzz"). Partitioning segments into three buckets (< '-', signed
+// integer, >= '-') preserves that exact ordering on all real IDs while
+// guaranteeing a strict total order (transitivity for std::sort) with zero
+// heap allocations.
+bool ParseSignedSegment(std::string_view s, int64_t *out) {
     if (s.empty()) return false;
-    for (const char c : s) if (c < '0' || c > '9') return false;
+    size_t i = 0;
+    const bool neg = (s[0] == '-');
+    if (neg) {
+        if (s.size() == 1) return false;
+        i = 1;
+    }
+    uint64_t mag = 0;
+    constexpr uint64_t kMaxPos = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    constexpr uint64_t kMaxNeg = kMaxPos + 1u;
+    const uint64_t limit = neg ? kMaxNeg : kMaxPos;
+    for (; i < s.size(); ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        const uint64_t d = static_cast<uint64_t>(s[i] - '0');
+        if (mag > (limit - d) / 10u) return false;
+        mag = mag * 10u + d;
+    }
+    if (out) {
+        if (neg)
+            *out = (mag == kMaxNeg) ? std::numeric_limits<int64_t>::min()
+                                    : -static_cast<int64_t>(mag);
+        else
+            *out = static_cast<int64_t>(mag);
+    }
     return true;
+}
+
+int CompareSegment(std::string_view sa, std::string_view sb) {
+    if (sa == sb) return 0;
+    int64_t va = 0, vb = 0;
+    const bool na = ParseSignedSegment(sa, &va);
+    const bool nb = ParseSignedSegment(sb, &vb);
+    auto bucket = [](std::string_view s, bool is_num) -> int {
+        if (is_num) return 1;
+        if (s.empty() || static_cast<unsigned char>(s[0]) < static_cast<unsigned char>('-'))
+            return 0;
+        return 2;
+    };
+    const int ba = bucket(sa, na);
+    const int bb = bucket(sb, nb);
+    if (ba != bb) return ba < bb ? -1 : 1;
+    if (ba == 1 && va != vb) return va < vb ? -1 : 1;
+    const size_t n = std::min(sa.size(), sb.size());
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char ca = static_cast<unsigned char>(sa[i]);
+        const unsigned char cb = static_cast<unsigned char>(sb[i]);
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    return sa.size() < sb.size() ? -1 : 1;
 }
 
 int IdSegmentCmp(std::string_view a, std::string_view b) {
@@ -236,51 +272,20 @@ int IdSegmentCmp(std::string_view a, std::string_view b) {
         const auto db = b.find('.');
         const auto sa = da == std::string_view::npos ? a : a.substr(0, da);
         const auto sb = db == std::string_view::npos ? b : b.substr(0, db);
-        if (sa != sb) {
-            if (AllDigits(sa) && AllDigits(sb)) {
-                std::string_view ta = sa, tb = sb;
-                while (ta.size() > 1 && ta[0] == '0') ta.remove_prefix(1);
-                while (tb.size() > 1 && tb[0] == '0') tb.remove_prefix(1);
-                if (ta.size() != tb.size()) return ta.size() < tb.size() ? -1 : 1;
-                if (ta != tb) return ta < tb ? -1 : 1;
-            } else {
-                return sa < sb ? -1 : 1;
-            }
-        }
-        a = da == std::string_view::npos ? std::string_view() : a.substr(da + 1);
-        b = db == std::string_view::npos ? std::string_view() : b.substr(db + 1);
-        if (a.empty() && b.empty()) return 0;
-        if (a.empty()) return -1;
-        if (b.empty()) return 1;
+        if (const int c = CompareSegment(sa, sb); c != 0) return c;
+        const bool more_a = da != std::string_view::npos;
+        const bool more_b = db != std::string_view::npos;
+        if (!more_a && !more_b) return 0;
+        if (!more_a) return -1;
+        if (!more_b) return 1;
+        a = a.substr(da + 1);
+        b = b.substr(db + 1);
     }
     return 0;
 }
 
 int ZCmp(std::string_view a, std::string_view b) {
-    auto lead = [](std::string_view s) -> long long {
-        size_t i = 0;
-        while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
-        if (i == 0) return -1;                 // no leading number
-        long long v = 0;
-        // Preserve the old stoll overflow fallback without constructing an
-        // owning substring (this function also runs in draw/hit comparators).
-        for(size_t n=0;n<i;++n) {
-            const int digit=s[n]-'0';
-            if(v>(std::numeric_limits<long long>::max()-digit)/10)return 0;
-            v=v*10+digit;
-        }
-        return v;
-    };
-    const long long pa = lead(a);
-    const long long pb = lead(b);
-    if (pa == -1 && pb == -1) return a == b ? 0 : (a < b ? -1 : 1);
-    if (pa != pb) return pa < pb ? -1 : 1;
-    // Same leading z: compare the remaining segments with numeric awareness
-    // ("500.z.bt.3.bg.2" below "500.z.bt.3.bg.10.0"). Plain lexicographic order
-    // put ".10.0" first and the slot panel covered the save thumbnail.
-    const int tail = IdSegmentCmp(a, b);
-    if (tail != 0) return tail;
-    return a == b ? 0 : (a < b ? -1 : 1);
+    return IdSegmentCmp(a, b);
 }
 
 // Layer hierarchy depth ("500.d.1.0" → 4 segments). Ties at the same z break
@@ -2245,7 +2250,7 @@ void Compositor::ApplyWaitingLayers(const DecodedImage &done) {
         if (it != decode_waiters_.end()) { waiters.swap(it->second); decode_waiters_.erase(it); }
     }
     for (const auto &w : waiters) {
-        if (w.id == done.id) continue;
+        if (w.id == done.id && w.seq == done.seq) continue;
         const auto want = layer_decode_seq_.find(w.id);
         if (want == layer_decode_seq_.end() || want->second == w.seq)
             AttachDecoded(w.id, done.file, done.w, done.h, done.rgba.data());
@@ -3233,6 +3238,31 @@ void Compositor::DiscardPendingDecodes() {
     decode_done_.clear();
 }
 
+void Compositor::ResetScene() {
+    DiscardPendingDecodes();
+    for (auto &mask : masks_)
+        if (mask.second.texture) glDeleteTextures(1, &mask.second.texture);
+    masks_.clear();
+    for (auto &l : layers_) {
+        if (l.texture) glDeleteTextures(1, &l.texture);
+    }
+    InvalidateLayerIndex();
+    layers_.clear();
+    tweens_.clear();
+    finished_tweens_.clear();
+    tween_set_.clear();
+    collecting_tweens_ = false;
+    anime_.clear();
+    text_rules_.clear();
+    if (trans_rule_tex_) { glDeleteTextures(1, &trans_rule_tex_); trans_rule_tex_ = 0; }
+    ReleaseStageMaskGl();
+    trans_active_ = false;
+    trans_start_ms_ = 0;
+    trans_time_ms_ = 0;
+    draw_textures_rev_ = ~0ull;
+    ++revision_;
+}
+
 void Compositor::ReleaseGl() {
     DiscardPendingDecodes();
     decode_mode_ready_ = false;
@@ -3247,7 +3277,10 @@ void Compositor::ReleaseGl() {
     InvalidateLayerIndex();
     layers_.clear();
     tweens_.clear();
+    finished_tweens_.clear();
     tween_set_.clear(); collecting_tweens_ = false;
+    anime_.clear();
+    text_rules_.clear();
     if (trans_rule_tex_) { glDeleteTextures(1, &trans_rule_tex_); trans_rule_tex_ = 0; }
     if (last_frame_tex_) { glDeleteTextures(1, &last_frame_tex_); last_frame_tex_ = 0; }
     if (scene_fbo_) { glDeleteFramebuffers(1, &scene_fbo_); scene_fbo_ = 0; }
@@ -3258,6 +3291,7 @@ void Compositor::ReleaseGl() {
     if (tprog_.program) { glDeleteProgram(tprog_.program); tprog_.program = 0; }
     trans_active_ = false;
     trans_have_frame_ = false;
+    draw_textures_rev_ = ~0ull;
     gl_ready_ = false;
 }
 
@@ -3360,8 +3394,8 @@ void Compositor::FlushPendingDecodes() {
     WaitForDecodeBatch();
 }
 
-void Compositor::Draw() {
-    if (!gl_ready_) return;
+bool Compositor::RenderSceneFbo() {
+    if (!gl_ready_ || stage_w_ < 1 || stage_h_ < 1) return false;
     // Parallel decode is still synchronous for the game: upload this frame's
     // images before anything is rendered, so the frame shows the new scene and
     // never a placeholder or the previous character sheet.
@@ -3421,7 +3455,8 @@ void Compositor::Draw() {
             glDeleteFramebuffers(1, &scene_fbo_); scene_fbo_ = 0;
             glDeleteTextures(1, &scene_tex_); scene_tex_ = 0;
             glBindFramebuffer(GL_FRAMEBUFFER, target);
-            return;
+            glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+            return false;
         }
         scene_fbo_w_ = fbo_w; scene_fbo_h_ = fbo_h;
     }
@@ -3679,10 +3714,27 @@ void Compositor::Draw() {
     DrawTransitionOverlay();
     glBindFramebuffer(GL_FRAMEBUFFER, target);
     glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    return true;
+}
+
+void Compositor::CommitScene() {
+    trans_active_ = false;
+    trans_start_ms_ = 0;
+    trans_time_ms_ = 0;
+    RenderSceneFbo();
+}
+
+void Compositor::Draw() {
+    if (!RenderSceneFbo()) return;
+    glDisable(GL_BLEND);
     glUseProgram(prog_.program);
+    glDisableVertexAttribArray(prog_.a_opacity);
+    glVertexAttrib1f(prog_.a_opacity, 1);
+    glUniform2f(prog_.u_screen, (float)stage_w_, (float)stage_h_);
+    glUniform1i(prog_.u_tex, 0);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, scene_tex_);
-    glUniform1f(prog_.u_top_down,0);
+    glUniform1f(prog_.u_top_down, 0);
     glUniform1f(prog_.u_alpha, 1);
     const float w = float(stage_w_), h = float(stage_h_);
     const float screen[16] = {0,0,0,1, w,0,1,1, 0,h,0,0, w,h,1,0};
@@ -4187,7 +4239,23 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
     return true;
 }
 void Compositor::Shutdown() { InvalidateLayerIndex(); layers_.clear(); ClearFontCache(); present_cb_ = nullptr; }
-void Compositor::ReleaseGl() { ++revision_; InvalidateLayerIndex(); layers_.clear(); tweens_.clear(); tween_set_.clear(); collecting_tweens_ = false; trans_active_ = false; gl_ready_ = false; }
+void Compositor::ResetScene() {
+    ++revision_;
+    InvalidateLayerIndex();
+    layers_.clear();
+    tweens_.clear();
+    finished_tweens_.clear();
+    tween_set_.clear();
+    collecting_tweens_ = false;
+    anime_.clear();
+    text_rules_.clear();
+    trans_active_ = false;
+    trans_start_ms_ = 0;
+    trans_time_ms_ = 0;
+}
+void Compositor::ReleaseGl() { ResetScene(); gl_ready_ = false; }
+bool Compositor::RenderSceneFbo() { return false; }
+void Compositor::CommitScene() { trans_active_ = false; trans_start_ms_ = 0; trans_time_ms_ = 0; }
 uint32_t Compositor::RenderStageMask(const std::string &, const std::vector<std::string> &) { return 0; }
 uint32_t Compositor::RenderStageMask(int, const std::vector<std::string> &) { return 0; }
 void Compositor::ReleaseStageMask(const std::string &) {}
@@ -4521,9 +4589,13 @@ bool Compositor::ValidateScene(const std::vector<SavedCommand>& scene, std::stri
 
 bool Compositor::RestoreScene(const std::vector<SavedCommand>& scene, std::string& error) {
     if (!ValidateScene(scene, error)) return false;
-    const int width = stage_w_, height = stage_h_;
-    ReleaseGl();
-    Init(width, height);
+    if (gl_ready_) {
+        ResetScene();
+    } else {
+        const int width = stage_w_, height = stage_h_;
+        ReleaseGl();
+        Init(width, height);
+    }
     std::map<std::string, std::string> text_style;
     for (const auto& command : scene) {
         const std::string& id = command.attrs.at("id");

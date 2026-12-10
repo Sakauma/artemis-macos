@@ -377,6 +377,18 @@ public:
     // Drop GL resources (context is going away on window loss). Layer state is
     // discarded; a re-boot re-creates everything through the tags.
     void ReleaseGl();
+    // Clear scene-owned state (layers, tweens, anime, text rules, masks, active
+    // transition overlay, pending decodes) while keeping GL programs, glyph
+    // cache, decoded image cache, and the retained scene_fbo_ front frame
+    // intact so a subsequent [trans] after [load] still cross-fades from the
+    // last presented screen (matching HENPRI.exe 0x14013e6c0 / 0x14013d7f0).
+    void ResetScene();
+    // Commit the current layer state into the retained scene_fbo_ without
+    // blitting to the window framebuffer or invoking present_cb_. Used by
+    // immediate [trans type=0] / [trans time<=0] so a following [trans time>0]
+    // in the same tick captures the committed frame (HENPRI.exe 0x1400e119e /
+    // 0x1400b7660 -> CStage::Flip 0x14014e380).
+    void CommitScene();
 
     // Topmost visible textured layer whose rect contains the stage point.
     void EffectiveRect(const Layer &l, float *ex, float *ey,
@@ -615,6 +627,7 @@ private:
     };
 
     bool InitGl();
+    bool RenderSceneFbo();
     bool ContainsPoint(const Layer& layer, float x, float y) const;
     uint32_t CreateTexture(const uint8_t *pixels, int w, int h);
     void DrawTransitionOverlay();

@@ -3091,8 +3091,7 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
     ClearVarScopes();
     advance(LoadPhase::SnapshotScene);
     if(compositor_) {
-        const int w=compositor_->StageWidth(),h=compositor_->StageHeight();
-        compositor_->ReleaseGl();compositor_->Init(w,h);
+        compositor_->ResetScene();
         for(const auto& c:snapshot.layers)
             DispatchTag(c.name,{c.attrs.begin(),c.attrs.end()});
     }

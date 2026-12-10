@@ -365,24 +365,24 @@ int main() {
         artc::LuaEngine nested_messages;
         Check(nested_messages.Init(&packs,ini,"android",32,32,&c), "nested messages init");
         Check(nested_messages.DoString(R"(
-            e:tag{'chgmsg',id='dialogue',layered=0}
+            e:tag{'chgmsg',id='0.dialogue',layered=0}
             e:tag{'font',face='font.ttf',size=10,width=30}
             e:tag{'print',data='A'}
-            e:tag{'chgmsg',id='icon',layered=1}
+            e:tag{'chgmsg',id='0.icon',layered=1}
             e:tag{'font',size=10,width=30,left=20}
             e:tag{'print',data='A'}
             e:tag{'/chgmsg'}
-            assert(e:var('s.current_message_layer')=='dialogue')
+            assert(e:var('s.current_message_layer')=='0.dialogue')
             e:tag{'print',data='A'}
         )", "nested message pixels"), "nested icon restores the scenario message and its font");
         c.Draw();
         Check(At(3,4)[0]==255 && At(9,4)[0]==255 && At(23,4)[0]==0,
               "non-layered message renders above the scene; layered icon retains ID order");
-        Check(nested_messages.DoString("e:tag{'chgmsg',id='dialogue',layered=1}; e:tag{'/chgmsg'}",
+        Check(nested_messages.DoString("e:tag{'chgmsg',id='0.dialogue',layered=1}; e:tag{'/chgmsg'}",
                                       "change message layering"), "change existing message layering");
         c.Draw();
         Check(At(3,4)[0]==0 && At(9,4)[0]==0, "layered message returns to scene ID order");
-        c.DeleteLayer("dialogue"); c.DeleteLayer("icon");
+        c.DeleteLayer("0.dialogue"); c.DeleteLayer("0.icon");
     }
     c.DeleteTweens("1"); c.SetProps("1",{{"alpha","255"}});
     c.Update(3000);
@@ -2140,6 +2140,150 @@ int main() {
                   "inline TextSpan glyph 2 restores white after [/font]");
         }
         sc.Shutdown();
+    }
+
+    // ---- Load transition parity: Windows layer ID order (HENPRI.exe 0x140183b20),
+    // zero-duration trans commit, ResetScene scene_fbo_ retention, and same-id
+    // parallel decode reload ----
+    {
+        artc::Compositor load_c;
+        load_c.Init(32, 32);
+        load_c.SetPackManager(&packs);
+        const uint8_t black[4] = {0, 0, 0, 255};
+        const uint8_t red_px[4] = {255, 0, 0, 255};
+        const uint8_t green_px[4] = {0, 255, 0, 255};
+        const uint8_t blue_px[4] = {0, 0, 255, 255};
+        const uint8_t cyan_px[4] = {0, 255, 255, 255};
+        auto put = [&](const std::string &id, const uint8_t *rgba) {
+            Check(load_c.SetPixels(id, rgba, 1, 1), "load parity pixel layer");
+            load_c.SetProps(id, {{"left", "0"}, {"top", "0"}, {"w", "32"}, {"h", "32"}});
+        };
+
+        // 1. Exact Windows CLayerSet ordering: signed numeric IDs sort numerically
+        //    below letter-prefixed overlays (zzamask/zzlogn/znotify/startmask),
+        //    and DrawOrderLess stays strictly transitive + allocation-free even
+        //    on mixed numeric/alphanumeric IDs.
+        put("-273", black);
+        put("1.0.-1", black);
+        put("1.0.bx", red_px);
+        put("500.0", green_px);
+        put("500.z.bt.3.bg.2", green_px);
+        put("500.z.bt.3.bg.10.0", green_px);
+        put("600", blue_px);
+        put("20", red_px);
+        put("100", red_px);
+        put("1hoge", red_px);
+        put("20hoge", red_px);
+        put("zzamask", black);
+        put("zzlogn", cyan_px);
+        artc::CompositorOrderRegression::AllocationFree(load_c);
+        const auto desc = load_c.DescribeDrawList(32);
+        Check(desc.find(" -273[") < desc.find(" 1.0.-1[") &&
+              desc.find(" 1.0.-1[") < desc.find(" 1.0.bx[") &&
+              desc.find(" 1.0.bx[") < desc.find(" 20[") &&
+              desc.find(" 20[") < desc.find(" 100[") &&
+              desc.find(" 100[") < desc.find(" 500.0[") &&
+              desc.find(" 500.0[") < desc.find(" 500.z.bt.3.bg.2[") &&
+              desc.find(" 500.z.bt.3.bg.2[") < desc.find(" 500.z.bt.3.bg.10.0[") &&
+              desc.find(" 500.z.bt.3.bg.10.0[") < desc.find(" 600[") &&
+              desc.find(" 600[") < desc.find(" zzamask[") &&
+              desc.find(" zzamask[") < desc.find(" zzlogn["),
+              "Windows layer ID stacking places negative/numeric layers below letter overlays");
+        glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+        glViewport(0, 0, 32, 32);
+        load_c.Draw();
+        Check(Pixel()[0] == 0 && Pixel()[1] == 255 && Pixel()[2] == 255,
+              "zzlogn renders above zzamask and numeric UI");
+        load_c.DeleteLayer("zzlogn");
+        load_c.Draw();
+        Check(Pixel()[0] == 0 && Pixel()[1] == 0 && Pixel()[2] == 0,
+              "zzamask covers numeric scene/UI/dialog layers");
+        Check(load_c.HitLayer(16, 16) == "zzamask",
+              "zzamask sits topmost for hit testing as well");
+
+        // 2. Full HENPRI Load sequence: click YES -> dialog closes via trans time=0 ->
+        //    *load fades Load UI (500.0) to black (zzamask) -> [load] ResetScene ->
+        //    restore() puts zzamask + flip() -> quickjumpui trans -> main_blj fades
+        //    from black into target scene with ZERO background flash frames.
+        load_c.ResetScene();
+        put("1.0", red_px);     // current scene background
+        put("500.0", green_px); // Load UI
+        put("600", blue_px);    // Confirm dialog
+        load_c.Draw();
+        Check(Pixel()[2] == 255 && Pixel()[1] == 0, "confirm dialog covers Load UI");
+
+        // Click YES (init.dlg_fade == 0 -> trans type=1 time=0 commits dialog hide
+        // before *load's uitrans time=1000 captures the Load UI).
+        load_c.SetProps("600", {{"visible", "0"}});
+        load_c.DiscardTransitionFrame();
+        load_c.CommitScene();
+        load_c.DeleteLayer("600");
+        put("zzamask", black);
+        Check(load_c.BeginTransition(1000.0, 1000, {}, 0, 0, 0),
+              "start *load fade-to-black transition");
+        load_c.Update(1000.0);
+        load_c.Draw();
+        auto p0 = Pixel();
+        Check(p0[1] > 240 && p0[0] < 10 && p0[2] < 10,
+              "t=0 of *load fade starts cleanly from Load UI (confirm dialog committed away)");
+        load_c.Update(1500.0);
+        load_c.Draw();
+        auto pmid = Pixel();
+        Check(pmid[1] >= 120 && pmid[1] <= 136 && pmid[0] == 0 && pmid[2] == 0,
+              "midpoint of *load fade blends Load UI to black without flashing background");
+        load_c.Update(2000.0);
+        load_c.Draw();
+        auto pend = Pixel();
+        Check(pend[0] == 0 && pend[1] == 0 && pend[2] == 0,
+              "end of *load fade reaches solid black");
+
+        // Simulate [load] -> ResetScene() + saved layers + restore() zzamask + flip().
+        load_c.ResetScene();
+        put("1.0", red_px);     // saved scene background
+        put("500.0", green_px); // saved Save UI
+        // restore(): save_reset deletes 500, uimask_on creates zzamask, notification_clear calls flip()
+        load_c.DeleteLayer("500");
+        put("zzamask", black);
+        load_c.Draw();
+        auto pflip = Pixel();
+        Check(pflip[0] == 0 && pflip[1] == 0 && pflip[2] == 0,
+              "flip() after [load] stays solid black with zzamask above 1.0 (zero bg flash)");
+
+        // Also verify conf.notify==0 path: ResetScene() retains scene_fbo_ (black)
+        // so BeginTransition() immediately after ResetScene() without a flip() still succeeds.
+        load_c.ResetScene();
+        put("1.0", cyan_px); // target scene after quickjump + main_blj lydel zzamask
+        Check(load_c.BeginTransition(3000.0, 1000, {}, 0, 0, 0),
+              "BeginTransition succeeds right after ResetScene without an intervening flip()");
+        load_c.Update(3500.0);
+        load_c.Draw();
+        auto pfadein = Pixel();
+        Check(pfadein[0] == 0 && pfadein[1] >= 120 && pfadein[1] <= 136 &&
+              pfadein[2] >= 120 && pfadein[2] <= 136,
+              "fade-in after ResetScene smoothly blends from retained black frame to target scene");
+        load_c.Update(4000.0);
+        load_c.Draw();
+        auto pdone = Pixel();
+        Check(pdone[0] == 0 && pdone[1] == 255 && pdone[2] == 255,
+              "loaded target scene reaches full brightness");
+
+        // 3. Same-layer-ID parallel decode waiter reload (LoadSnapshot + anime_reload):
+        //    loading the same uncached image onto the same layer ID twice in one
+        //    frame before Draw() must still attach the texture instead of dropping it.
+        load_c.ResetScene();
+        Check(load_c.LoadImage("1.0.fg", "small.tga"), "first parallel lyc of 1.0.fg");
+        load_c.DeleteLayerExact("1.0.fg");
+        Check(load_c.LoadImage("1.0.fg", "small.tga"), "same-frame reload of 1.0.fg");
+        load_c.SetProps("1.0.fg", {{"left", "0"}, {"top", "0"}, {"w", "32"}, {"h", "32"}});
+        load_c.Draw();
+        const auto *fg_layer = load_c.FindLayerById("1.0.fg");
+        Check(fg_layer && fg_layer->texture != 0,
+              "same-id same-file parallel decode reload attaches its texture");
+        auto pfg = Pixel();
+        Check(pfg[0] > 0 || pfg[1] > 0 || pfg[2] > 0,
+              "same-id parallel decode reload renders visible pixels");
+
+        load_c.Shutdown();
     }
 
     // ---- ARTC_ASYNC_DECODE=1 + ReleaseGl() counter underflow / wait safety ----

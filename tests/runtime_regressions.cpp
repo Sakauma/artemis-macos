@@ -2343,6 +2343,39 @@ int main(int argc, char** argv) {
         const auto ov_ok = ov_comp.GetLayerInfo("ov_ok");
         Check(ov_ok.found && ov_ok.height <= 70.0f, "fitting ruby layer preserved");
     }
+
+    // Load transition tag/ordering regressions: letter-prefixed masks (zzamask)
+    // sit above numeric UI/scene layers, and immediate trans (type=0 / time=0)
+    // clears any running transition without waiting.
+    {
+        artc::Compositor lc;
+        lc.Init(1280, 720);
+        artc::LuaEngine le;
+        Check(le.Init(&packs, ini, "windows", 1280, 720, &lc), "lua init for load mask ordering");
+        const uint8_t red[4] = {255, 0, 0, 255};
+        const uint8_t green[4] = {0, 255, 0, 255};
+        const uint8_t black[4] = {0, 0, 0, 255};
+        Check(lc.SetPixels("1.0", red, 1, 1) && lc.SetPixels("500.0", green, 1, 1) &&
+              lc.SetPixels("zzamask", black, 1, 1),
+              "create scene, UI, and zzamask layers");
+        lc.SetProps("1.0", {{"w", "1280"}, {"h", "720"}});
+        lc.SetProps("500.0", {{"w", "1280"}, {"h", "720"}});
+        lc.SetProps("zzamask", {{"w", "1280"}, {"h", "720"}});
+        Check(lc.HitLayer(640, 360) == "zzamask",
+              "zzamask sorts above numeric 1.0 and 500.0 layers");
+        const auto dl = lc.DescribeDrawList(16);
+        Check(dl.find(" 1.0[") < dl.find(" 500.0[") && dl.find(" 500.0[") < dl.find(" zzamask["),
+              "draw list orders 1.0 < 500.0 < zzamask");
+        Check(le.DoString("e:tag{'trans', type='1', time='500'}", "start-trans"),
+              "start 500ms transition");
+        Check(lc.TransitionActive(), "500ms transition activates");
+        Check(le.DoString("e:tag{'trans', type='1', time='0'}", "zero-trans"),
+              "zero-duration trans commits immediately");
+        Check(!lc.TransitionActive(), "zero-duration trans clears active transition");
+        Check(le.DoString("e:tag{'trans', type='1', time='500'}; e:tag{'trans', type='0'}", "cut-trans"),
+              "type=0 trans commits immediately");
+        Check(!lc.TransitionActive(), "type=0 trans clears active transition");
+    }
     Check(e3_private_pass,"Pass private nonloop fades exactly 20 frames once, without finishing globals or loops");
     std::cout << "audio channels and wait regressions passed\n";
 }
