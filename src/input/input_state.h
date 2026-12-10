@@ -36,18 +36,19 @@ public:
     bool Query(int key, QueryFlag flag) const {
         if (key<0 || key>=Count) return false;
         const auto& k=keys_[key];
+        if (k.override_bits) return (k.override_bits & flag)!=0;
         bool value=false;
-        if (k.override_bits) value=(k.override_bits & flag)!=0;
-        else switch(flag) {
+        switch(flag) {
             case Push: value=k.push; break;
             case Down: value=k.down; break;
             case DownEdge: value=k.down_edge; break;
             case UpEdge: value=k.up_edge; break;
-            // Pointer activation occurs on release; keyboard activation on
-            // press. A script may explicitly override Decide independently.
-            case Decide: value=key==1 ? k.up_edge : k.down_edge; break;
+            // Pointer and touch activation occur on release; keyboard
+            // activation on press. A script may override Decide independently.
+            case Decide: value=(key==1 || key==138) ? k.up_edge : k.down_edge; break;
         }
-        // The reference aliases the first touch key (138) to mouse/tap (1).
+        // The reference aliases the first touch key (138) to mouse/tap (1)
+        // when key 1 itself is not overridden.
         return value || (key==1 && Query(138,flag));
     }
     bool Overridden(int key) const {

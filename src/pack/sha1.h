@@ -37,7 +37,7 @@ inline void Sha1(const uint8_t *data, size_t len, uint8_t out[20]) {
 
     uint8_t tail[128];
     const size_t rem = len - full;
-    std::memcpy(tail, data + full, rem);
+    if (rem > 0) std::memcpy(tail, data + full, rem);
     tail[rem] = 0x80;
     const size_t tail_len = (rem + 9 <= 64) ? 64 : 128;
     std::memset(tail + rem + 1, 0, tail_len - rem - 1);

@@ -7,6 +7,7 @@
 #include "pack/pf8_reader.h"
 #include "pack/pack_manager.h"
 #include "pack/sha1.h"
+#include "util/byteutil.h"
 #include "util/encoding.h"
 
 #include <cstdint>
@@ -224,6 +225,136 @@ void TestDescriptorProvider() {
 
 } // namespace
 
+void TestCp932TrailBytesAndReverseTable() {
+    // CP932 characters whose trail byte is 0x5C ('\\') or 0x41 ('A'):
+    // ソ = 0x83 0x5C, 表 = 0x95 0x5C, ア = 0x83 0x41.
+    const std::string cp932_path = std::string("BG\\") + "\x83\x5c" + "\\" + "\x95\x5c\x83\x41" + ".PNG";
+    const std::string expected_norm = std::string("BG/") + "\x83\x5c" + "/" + "\x95\x5c\x83\x41" + ".PNG";
+    const std::string expected_key = std::string("bg/") + "\x83\x5c" + "/" + "\x95\x5c\x83\x41" + ".png";
+    Check(artc::NormalizePackName(cp932_path) == expected_norm,
+          "NormalizePackName preserves CP932 0x5C trail bytes");
+    Check(artc::NormalizeLookupKey(cp932_path) == expected_key,
+          "NormalizeLookupKey preserves CP932 0x5C and 0x41..0x5A trail bytes");
+    // UTF-8 path where the last byte of 'あ' (0xE3 0x81 0x82) is 0x82 (a CP932 lead byte)
+    // followed by '\\' and 'B' must still normalize cleanly!
+    Check(artc::NormalizeLookupKey("あ\\B") == "あ/b",
+          "NormalizeLookupKey normalizes UTF-8 paths without misclassifying UTF-8 as CP932");
+
+    // Pack lookup for CP932 filename containing ソ/表/ア via UTF-8 query.
+    const std::string utf8_name = "BG/ソ/表ア.PNG";
+    std::string encoded_cp932;
+    Check(artc::Utf8ToShiftJis(utf8_name, encoded_cp932), "UTF-8 -> CP932 encode for ソ/表/ア");
+    Check(encoded_cp932 == expected_norm, "CP932 bytes match ソ/表/ア");
+    const std::string path = WriteTemp(BuildPack('2', {{cp932_path, {'S', 'J'}}}),
+                                       "artc_cp932_trail_test.pfs");
+    artc::Pf8Reader reader;
+    Check(reader.Open(path), "open pack with CP932 0x5C trail-byte name");
+    std::vector<uint8_t> got;
+    Check(reader.Read("bg/ソ/表ア.png", got) && got == std::vector<uint8_t>({'S', 'J'}),
+          "UTF-8 query resolves CP932 0x5C/0x41 trail-byte entry");
+    std::filesystem::remove(path);
+
+    // Reverse table must pick standard Windows CP932 over IBM extensions:
+    // U+2160 ('Ⅰ') -> standard 0x87 0x54 (not IBM 0xFA 0x4A)
+    // U+3231 ('㈱') -> standard 0x87 0x8A (not IBM)
+    // U+2116 ('№') -> standard 0x87 0x82 (not IBM)
+    std::string roman;
+    Check(artc::Utf8ToShiftJis("\xE2\x85\xA0", roman) && roman.size() == 2 &&
+              static_cast<unsigned char>(roman[0]) == 0x87 &&
+              static_cast<unsigned char>(roman[1]) == 0x54,
+          "Utf8ToShiftJis picks standard Windows CP932 0x8754 over IBM 0xFA4A for U+2160");
+    std::string numero;
+    Check(artc::Utf8ToShiftJis("\xE2\x84\x96", numero) && numero.size() == 2 &&
+              static_cast<unsigned char>(numero[0]) == 0x87 &&
+              static_cast<unsigned char>(numero[1]) == 0x82,
+          "Utf8ToShiftJis picks standard Windows CP932 0x8782 for U+2116");
+}
+
+void TestPf8HardeningAndSha1Empty() {
+    // Zero-length SHA-1 with nullptr input must not trigger UB memcpy(tail, nullptr, 0).
+    uint8_t digest[20]{};
+    artc::Sha1(nullptr, 0, digest);
+    const std::string empty_hex = artc::Sha1Hex(nullptr, 0);
+    Check(empty_hex == "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+          "Sha1(nullptr, 0) matches empty SHA-1 digest");
+
+    // Malformed index_size exceeding actual file size must be rejected cleanly.
+    {
+        std::vector<uint8_t> bad = {'p', 'f', '8'};
+        Put32(bad, 0x7FFFFFFFu); // huge index_size
+        Put32(bad, 1u);
+        const std::string p = WriteTemp(bad, "artc_bad_idx.pfs");
+        artc::Pf8Reader r;
+        Check(!r.Open(p), "reject pf8 with index_size > file size");
+        std::filesystem::remove(p);
+    }
+    // Malformed file_count exceeding table_bytes / 16 must be rejected cleanly.
+    {
+        std::vector<uint8_t> bad = {'p', 'f', '2'};
+        Put32(bad, 20u);         // index_size = 20 -> table_bytes = 16 (max 1 entry)
+        Put32(bad, 0x10000000u); // bogus huge file_count
+        bad.resize(7 + 20, 0);
+        const std::string p = WriteTemp(bad, "artc_bad_count.pfs");
+        artc::Pf8Reader r;
+        Check(!r.Open(p), "reject pf8 with file_count > table_bytes/16");
+        std::filesystem::remove(p);
+    }
+    // Malformed name_len = 0xFFFFFFF8 (pos + name_len + 12 wraparound on 32-bit).
+    {
+        std::vector<uint8_t> bad = {'p', 'f', '2'};
+        Put32(bad, 20u); // table_bytes = 16
+        Put32(bad, 1u);  // file_count = 1
+        Put32(bad, 0xFFFFFFF8u); // wrap-around name_len
+        Put32(bad, 0u);
+        Put32(bad, 0u);
+        Put32(bad, 0u);
+        const std::string p = WriteTemp(bad, "artc_bad_namelen.pfs");
+        artc::Pf8Reader r;
+        Check(!r.Open(p), "reject pf8 with wrap-around name_len");
+        std::filesystem::remove(p);
+    }
+}
+
+void TestNonContiguousWindowsPatchesAndLooseOverride() {
+    const auto dir = std::filesystem::temp_directory_path() / "artc_win_patches_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    auto write_pack = [&](const std::string &fname, const std::vector<FileSpec> &files) {
+        const auto bytes = BuildPack('6', files);
+        std::ofstream out(dir / fname, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    };
+    write_pack("HENPRI.pfs", {{"v.txt", {'0'}}, {"base.txt", {'B'}}});
+    write_pack("HENPRI.pfs.000", {{"v.txt", {'1'}}});
+    write_pack("HENPRI.pfs.010", {{"v.txt", {'2'}}});
+    write_pack("HENPRI.pfs.014", {{"v.txt", {'3'}}});
+    write_pack("HENPRI.pfs.020", {{"v.txt", {'4'}}});
+    write_pack("HENPRI.pfs.060", {{"v.txt", {'5'}}});
+    write_pack("HENPRI.pfs.061", {{"v.txt", {'6'}}});
+    write_pack("HENPRI.pfs.120", {{"v.txt", {'7'}}}); // > 63!
+
+    artc::PackManager packs;
+    Check(packs.OpenChain((dir / "HENPRI.pfs").string(), {}),
+          "open non-contiguous Windows .000/.010..061/.120 patch chain");
+    Check(packs.Packs().size() == 8, "all 8 non-contiguous volumes loaded in sorted order");
+    std::vector<uint8_t> out;
+    Check(packs.Read("v.txt", out) && out == std::vector<uint8_t>({'7'}),
+          "highest patch suffix (.120) wins over earlier volumes");
+    Check(packs.Read("base.txt", out) && out == std::vector<uint8_t>({'B'}),
+          "base pack entry still visible through patch chain");
+
+    // Loose file on disk takes precedence over packed entries (Windows CPackFile parity).
+    {
+        std::ofstream loose(dir / "v.txt", std::ios::binary | std::ios::trunc);
+        loose << "L";
+    }
+    Check(packs.Read("v.txt", out) && out == std::vector<uint8_t>({'L'}),
+          "loose file on disk overrides packed entry");
+
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
     TestEncryptedCaseAndRange();
     TestClearTextPf2();
@@ -231,6 +362,9 @@ int main() {
     TestDecodeToUtf8();
     TestPackChainGap();
     TestDescriptorProvider();
+    TestCp932TrailBytesAndReverseTable();
+    TestPf8HardeningAndSha1Empty();
+    TestNonContiguousWindowsPatchesAndLooseOverride();
     if (g_failures == 0) std::cout << "pf8_regressions: ok\n";
     return g_failures == 0 ? 0 : 1;
 }

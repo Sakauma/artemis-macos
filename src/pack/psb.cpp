@@ -254,7 +254,10 @@ struct Reader {
             if(keys.size()!=offsets.size())Fail("PSB dictionary counts differ");
             for(size_t i=0;i<keys.size();++i) {
                 if(keys[i]>=names.size())Fail("invalid PSB dictionary key");
-                if(!v.object.emplace(names[keys[i]],Value(Offset(p,offsets[i]),depth+1)).second)Fail("duplicate PSB key");
+                const std::string& key=names[keys[i]];
+                if(key.size()>MaxBytes-text)Fail("PSB expanded text limit exceeded");
+                text+=key.size();
+                if(!v.object.emplace(key,Value(Offset(p,offsets[i]),depth+1)).second)Fail("duplicate PSB key");
             }return v;
         }
         Fail("unsupported PSB value type");

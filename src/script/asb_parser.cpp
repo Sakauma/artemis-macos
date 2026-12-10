@@ -134,6 +134,11 @@ void AsbRunner::RunLoadTimeLuaChunks() {
     }
 }
 
+AsbRunner::AsbRunner()
+    : asb_trace_(std::getenv("ARTC_ASB_TRACE") != nullptr),
+      jump_trace_(std::getenv("ARTC_JUMP_TRACE") != nullptr),
+      stack_trace_(std::getenv("ARTC_STACK_TRACE") != nullptr) {}
+
 bool AsbRunner::Jump(const std::string &file, const std::string &label) {
     if (!packs_) {
         Log(kLogError, "asb: no pack source for jump");
@@ -160,7 +165,7 @@ bool AsbRunner::Jump(const std::string &file, const std::string &label) {
         Log(kLogWarn, "asb: ignoring unresolved bare jump (label=" + label + ")");
         return true;
     }
-    if (std::getenv("ARTC_JUMP_TRACE"))
+    if (jump_trace_)
         Log(kLogInfo, "asb-jump: " + file + ":" + label);
     // The framework re-jumps to the same script every frame (click-wait poll);
     // reuse the parsed script when the file is unchanged.
@@ -168,7 +173,7 @@ bool AsbRunner::Jump(const std::string &file, const std::string &label) {
         JumpTo(label);
         return true;
     }
-    if (std::getenv("ARTC_STACK_TRACE"))
+    if (stack_trace_)
         Log(kLogInfo, "stack: jump " + file + ":" + label + " from " + current_file_ +
                           " pc=" + std::to_string(pc_) + " depth=" +
                           std::to_string(callstack_.size()));
@@ -279,7 +284,7 @@ bool AsbRunner::Call(const std::string &file, const std::string &label) {
     const bool push = have_caller && resume < script_.lines.size();
     const uint64_t revision = flow_revision_;
     const size_t depth = callstack_.size();
-    if (std::getenv("ARTC_STACK_TRACE"))
+    if (stack_trace_)
         Log(kLogInfo, "stack: call " + file + ":" + label + " from " + current_file_ +
                           " pc=" + std::to_string(pc_) + " depth=" + std::to_string(depth) +
                           (push ? " push" : " nopush"));
@@ -326,7 +331,7 @@ bool AsbRunner::Return() {
         ++flow_revision_;
         return true;
     }
-    if (std::getenv("ARTC_STACK_TRACE")) {
+    if (stack_trace_) {
         const auto &t = callstack_.back();
         Log(kLogInfo, "stack: return from " + current_file_ + " to " + t.file +
                           " pc=" + std::to_string(t.pc) + " depth=" +
@@ -614,15 +619,12 @@ bool AsbRunner::BuildFlowFromNativeVm(const NativeVmState& vm,
         if (!script_for(caret.file, &script)) return false;
         size_t command = 0;
         if (!MapNativeCaret(*script, caret, &command, error)) return false;
-        // A stack frame is a return address: resume on the instruction after
-        // the call/command that pushed it.
-        if (command + 1 >= script->lines.size()) {
-            error = "native caret resume line out of range: " + caret.file;
-            return false;
-        }
+        // Native BOWS stack carets already store the resume instruction
+        // ordinal (HENPRI.exe increments current_caret.line before executing
+        // each command and pops caret_stack verbatim on [return]).
         CheckpointFrame frame;
         frame.file = caret.file;
-        frame.pc = command + 1;
+        frame.pc = command;
         frame.halted = false;
         frame.macro_scope = false;
         frame.wait = {};
@@ -781,7 +783,7 @@ void AsbRunner::JumpTo(const std::string &label) {
         pc_ = 0;
         return;
     }
-    if (std::getenv("ARTC_JUMP_TRACE"))
+    if (jump_trace_)
         Log(kLogInfo, "asb-jumpto: " + label + " pc=" + std::to_string(pc_));
     size_t pc = 0;
     if (FindLabel(label, &pc)) pc_ = pc;
@@ -894,19 +896,19 @@ bool AsbRunner::ExecuteLine(LuaEngine& lua) {
 }
 
 bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
-    if (std::getenv("ARTC_ASB_TRACE") && loaded_) {
-        const AsbLine &peek = Current();
-        Log(kLogInfo, "asb-trace: " + current_file_ + ":" + std::to_string(pc_) +
-                          " " + (peek.is_label ? "*" : peek.command));
-    }
     if (!loaded_ || halted_ || pc_ >= script_.lines.size()) {
-        if (std::getenv("ARTC_ASB_TRACE"))
+        if (asb_trace_)
             Log(kLogInfo, "asb-trace: halt file=" + current_file_ + " pc=" +
                               std::to_string(pc_) + " loaded=" + std::to_string(loaded_ ? 1 : 0) +
                               " halted=" + std::to_string(halted_ ? 1 : 0) +
                               " size=" + std::to_string(script_.lines.size()));
         halted_ = true;
         return false;
+    }
+    if (asb_trace_) {
+        const AsbLine &peek = Current();
+        Log(kLogInfo, "asb-trace: " + current_file_ + ":" + std::to_string(pc_) +
+                          " " + (peek.is_label ? "*" : peek.command));
     }
     FlagGuard exec_guard(executing_);
     pc_pending_ = false;

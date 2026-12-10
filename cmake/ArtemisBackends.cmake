@@ -55,12 +55,16 @@ else()
     message(FATAL_ERROR "Unknown ARTC_GRAPHICS_BACKEND: ${ARTC_GRAPHICS_BACKEND}")
 endif()
 
+set(_artc_audio_defs "")
+set(_artc_audio_libs "")
 if(_artc_audio STREQUAL "OPENSL")
     if(NOT ANDROID)
         message(FATAL_ERROR "OPENSL requires an Android toolchain")
     endif()
-    target_compile_definitions(artemis_platform INTERFACE ARTC_AUDIO_OPENSL=1)
-    target_link_libraries(artemis_platform INTERFACE OpenSLES)
+    set(_artc_audio_defs ARTC_AUDIO_OPENSL=1)
+    set(_artc_audio_libs OpenSLES)
+    target_compile_definitions(artemis_platform INTERFACE ${_artc_audio_defs})
+    target_link_libraries(artemis_platform INTERFACE ${_artc_audio_libs})
 elseif(_artc_audio STREQUAL "APPLE")
     # Apple AudioUnit output (iOS AURemoteIO / macOS AUHAL). Explicit selection
     # is allowed on any Darwin toolchain so the backend stays regression-testable
@@ -68,10 +72,12 @@ elseif(_artc_audio STREQUAL "APPLE")
     if(NOT APPLE)
         message(FATAL_ERROR "APPLE requires a Darwin toolchain (macOS or iOS)")
     endif()
-    target_compile_definitions(artemis_platform INTERFACE ARTC_AUDIO_APPLE=1)
-    target_link_libraries(artemis_platform INTERFACE
+    set(_artc_audio_defs ARTC_AUDIO_APPLE=1)
+    set(_artc_audio_libs
         "-framework AVFoundation" "-framework CoreAudio"
         "-framework AudioToolbox" "-framework Foundation")
+    target_compile_definitions(artemis_platform INTERFACE ${_artc_audio_defs})
+    target_link_libraries(artemis_platform INTERFACE ${_artc_audio_libs})
 elseif(NOT _artc_audio STREQUAL "NULL")
     message(FATAL_ERROR "Unknown ARTC_AUDIO_BACKEND: ${ARTC_AUDIO_BACKEND}")
 endif()

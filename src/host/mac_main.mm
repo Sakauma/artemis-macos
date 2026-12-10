@@ -82,8 +82,8 @@ static NSString *AppNameString() {
 // and version.
 NSWindow *g_main_window = nil;
 bool g_cursor_hidden = false;
-constexpr int kKeyWheelUp = 33;    // PageUp   → backlog / scroll up
-constexpr int kKeyWheelDown = 34;  // PageDown → scroll down
+constexpr int kKeyWheelUp = 136;    // Artemis HUP (mouse wheel up)
+constexpr int kKeyWheelDown = 137;  // Artemis HDW (mouse wheel down)
 
 // Dev-only scripted taps: `artemis-mac <game> --tap x,y@frame ...` injects a
 // stage-space click at the given 60 fps frame, mirroring `artc drive --tap`
@@ -320,14 +320,23 @@ struct Engine {
                     r.data = message;
                     done(r);
                 };
-                if (!url) { fail(-1, "ドメインが見つからないか、不正なURLです (0,0)"); return; }
+                NSString *scheme = [[url scheme] lowercaseString];
+                if (!url || !url.host.length ||
+                    !([scheme isEqualToString:@"http"] ||
+                      [scheme isEqualToString:@"https"])) {
+                    artc::Log(artc::kLogWarn, "mac host: http refused non-http(s) url");
+                    fail(-1, "ドメインが見つからないか、不正なURLです (0,0)");
+                    return;
+                }
                 NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:url];
                 rq.HTTPMethod = req.post ? @"POST" : @"GET";
                 // The original has no timeout (sock+0x34 is only cleared).
                 rq.timeoutInterval = 86400.0 * 7.0;
-                for (const auto &h : req.headers)
-                    [rq setValue:[NSString stringWithUTF8String:h.second.c_str()]
-                        forHTTPHeaderField:[NSString stringWithUTF8String:h.first.c_str()]];
+                for (const auto &h : req.headers) {
+                    NSString *hk = [NSString stringWithUTF8String:h.first.c_str()];
+                    NSString *hv = [NSString stringWithUTF8String:h.second.c_str()];
+                    if (hk && hv) [rq setValue:hv forHTTPHeaderField:hk];
+                }
                 if (req.post) {
                     // Original bytes: key=value joined by '&', no URL encoding.
                     NSMutableData *body = [NSMutableData data];
@@ -393,6 +402,9 @@ struct Engine {
                               out.data = lookup
                                   ? "ドメインが見つからないか、不正なURLです (0,0)"
                                   : "サーバとの通信に失敗しました (0,0)";
+                          } else if (![resp isKindOfClass:[NSHTTPURLResponse class]]) {
+                              out.code = -3;
+                              out.data = "サーバとの通信に失敗しました (0,0)";
                           } else {
                               out.code = (int)[(NSHTTPURLResponse *)resp statusCode];
                               if (data && data.length)
@@ -415,6 +427,86 @@ struct Engine {
                 HttpForgetTask(task);
                 [task cancel];
             }
+        });
+        // [callnative] — bridge iarsys64.dll desktop window-size/position
+        // queries (system/image/boot.lua) onto NSWindow so Config window-size
+        // presets resize the macOS window. Headless acceptance/benchmark runs
+        // keep their fixed geometry.
+        ctx->lua().SetNativeCallHandler([](const std::string &module,
+                                           const std::string &method,
+                                           const std::string &param) -> std::string {
+            std::string mod = module;
+            for (char &c : mod) c = (char)std::tolower((unsigned char)c);
+            if (mod.find("iarsys") == std::string::npos) return "";
+            if (method == "GetDllVersion") return "Ver.22.2.1623";
+            if (method == "GetExecName") return "";
+            auto visible_frame = []() -> NSRect {
+                NSScreen *screen = (g_main_window && g_main_window.screen)
+                                       ? g_main_window.screen
+                                       : [NSScreen mainScreen];
+                return screen ? [screen visibleFrame] : NSMakeRect(0, 0, 1280, 720);
+            };
+            auto primary_height = []() -> CGFloat {
+                NSArray<NSScreen *> *screens = [NSScreen screens];
+                if (screens && [screens count] > 0) return [screens objectAtIndex:0].frame.size.height;
+                NSScreen *main = [NSScreen mainScreen];
+                return main ? main.frame.size.height : 720.0;
+            };
+            if (method == "GetDesktopSize") {
+                const NSRect vis = visible_frame();
+                return "0,0," + std::to_string((int)std::lround(vis.size.width)) + "," +
+                       std::to_string((int)std::lround(vis.size.height));
+            }
+            if (method == "GetWindowPosition") {
+                if (!g_main_window) return "";
+                const NSRect c = [g_main_window contentRectForFrameRect:[g_main_window frame]];
+                const CGFloat sh = primary_height();
+                const int left = (int)std::lround(c.origin.x);
+                const int top = (int)std::lround(sh - (c.origin.y + c.size.height));
+                const int w = (int)std::lround(c.size.width);
+                const int h = (int)std::lround(c.size.height);
+                return std::to_string(left) + "," + std::to_string(top) + "," +
+                       std::to_string(w) + "," + std::to_string(h);
+            }
+            static const bool no_present = std::getenv("ARTC_NO_PRESENT") != nullptr;
+            if (method == "SetWindowSize" || method == "SetWindowPosition") {
+                if (!g_main_window || g_exit_at_frame > 0 || no_present) return "1";
+                if (([g_main_window styleMask] & NSWindowStyleMaskFullScreen) != 0) return "1";
+                const NSRect vis = visible_frame();
+                int x = 0, y = 0, w = 0, h = 0;
+                bool has_pos = false;
+                if (method == "SetWindowSize") {
+                    if (std::sscanf(param.c_str(), "%d%*1[xX]%d", &w, &h) != 2) return "";
+                } else {
+                    if (std::sscanf(param.c_str(), "%d,%d,%d,%d", &x, &y, &w, &h) != 4) return "";
+                    has_pos = true;
+                }
+                const int max_w = std::max(320, (int)std::lround(vis.size.width));
+                const int max_h = std::max(180, (int)std::lround(vis.size.height));
+                w = std::clamp(w, 320, max_w);
+                h = std::clamp(h, 180, max_h);
+                const NSRect cur_frame = [g_main_window frame];
+                const NSRect cur_content = [g_main_window contentRectForFrameRect:cur_frame];
+                NSRect target_content;
+                if (has_pos) {
+                    const CGFloat sh = primary_height();
+                    target_content = NSMakeRect(x, sh - (y + h), w, h);
+                } else {
+                    // Keep the window's top-left corner anchored while resizing.
+                    const CGFloat top_edge = cur_content.origin.y + cur_content.size.height;
+                    target_content = NSMakeRect(cur_content.origin.x, top_edge - h, w, h);
+                }
+                NSRect frame = [g_main_window frameRectForContentRect:target_content];
+                if (frame.origin.x < vis.origin.x) frame.origin.x = vis.origin.x;
+                if (frame.origin.x + frame.size.width > vis.origin.x + vis.size.width)
+                    frame.origin.x = std::max(vis.origin.x, vis.origin.x + vis.size.width - frame.size.width);
+                if (frame.origin.y < vis.origin.y) frame.origin.y = vis.origin.y;
+                if (frame.origin.y + frame.size.height > vis.origin.y + vis.size.height)
+                    frame.origin.y = std::max(vis.origin.y, vis.origin.y + vis.size.height - frame.size.height);
+                [g_main_window setFrame:frame display:YES];
+                return "1";
+            }
+            return "";
         });
         // [exec command=fullscreen|minimize] — window commands. The original
         // toggles fullscreen and minimizes/restores the window; on macOS those
@@ -455,15 +547,24 @@ struct Engine {
             bool accepted = false;
             @autoreleasepool {
                 NSAlert *alert = [[NSAlert alloc] init];
-                alert.messageText = [NSString
+#if !__has_feature(objc_arc)
+                [alert autorelease];
+#endif
+                NSString *title = [NSString
                     stringWithUTF8String:req.title.empty() ? "Notice" : req.title.c_str()];
-                if (!req.message.empty())
-                    alert.informativeText = [NSString stringWithUTF8String:req.message.c_str()];
+                alert.messageText = title ?: @"Notice";
+                if (!req.message.empty()) {
+                    NSString *info = [NSString stringWithUTF8String:req.message.c_str()];
+                    alert.informativeText = info ?: @"";
+                }
                 if (req.has_input) {
                     [alert addButtonWithTitle:@"OK"];
                     [alert addButtonWithTitle:@"Cancel"];
                     NSTextField *field = [[NSTextField alloc]
                         initWithFrame:NSMakeRect(0, 0, 280, 24)];
+#if !__has_feature(objc_arc)
+                    [field autorelease];
+#endif
                     [alert setAccessoryView:field];
                     [alert.window setInitialFirstResponder:field];
                     const NSModalResponse r = [alert runModal];
@@ -646,12 +747,12 @@ struct Engine {
         const float s = (fb_w >= 64 && fb_h >= 64 && stage_w > 0 && stage_h > 0)
                             ? std::min(fb_w / stage_w, fb_h / stage_h)
                             : 1.0f;
-        // Automatic supersampling is opt-in until the presentation path is
-        // proven stable on a live window: ARTC_AUTO_SUPERSAMPLE=1 enables it,
-        // ARTC_RENDER_SCALE=1.8 forces a fixed multiple.
+        // Supersample automatically on HiDPI/Retina displays so text and art
+        // stay crisp; set ARTC_AUTO_SUPERSAMPLE=0 to opt out, or
+        // ARTC_RENDER_SCALE=1.8 to force a fixed multiple.
         static const bool auto_supersample = [] {
             const char *v = std::getenv("ARTC_AUTO_SUPERSAMPLE");
-            return v && *v == '1';
+            return !(v && *v == '0');
         }();
         if (auto_supersample &&
             std::abs(std::clamp(s, 1.0f, 2.5f) - ctx->compositor().DisplayScale()) > 0.05f)
@@ -866,8 +967,12 @@ struct Engine {
                 ctx->compositor().PendingAnimationMs(now) > 0 ||
                 ctx->compositor().TransitionActive() ||
                 ctx->compositor().PendingTextMs(now) > 0;
+            static const bool log_render_state = [] {
+                const char *v = std::getenv("ARTC_LOG_RENDER_STATE");
+                return v && *v == '1';
+            }();
             static int host_diag = 0;
-            if (++host_diag % 300 == 1) LogRenderState();
+            if (log_render_state && ++host_diag % 300 == 1) LogRenderState();
             if (drawn_rev != ctx->compositor().Revision() || animating) {
                 Present();
                 presented = true;
@@ -1093,7 +1198,11 @@ void HttpForgetTask(NSURLSessionTask *task) {
         const NSInteger count = hops ? [hops integerValue] : 0;
         // GET: gate +0x110 = 1, never follow (0x140171177). POST: follows one
         // hop and re-issues it as GET (0x140170d4a / 0x1401716ee-0x140171c30).
-        if ([method isEqualToString:@"POST"] && count < 1) {
+        // Never follow redirects to non-http(s) schemes (e.g. file://).
+        NSString *scheme = [[request.URL scheme] lowercaseString];
+        const BOOL allowed_scheme = request.URL.host.length > 0 &&
+            ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]);
+        if (allowed_scheme && [method isEqualToString:@"POST"] && count < 1) {
             g_http_hops[@(task.taskIdentifier)] = @(count + 1);
             follow = YES;
         }
@@ -1276,7 +1385,9 @@ void InstallMacTextInput(artc::LuaEngine &lua) {
 @interface ArctView : NSOpenGLView {
     CGFloat wheel_accum_;
     int wheel_dir_;
+    NSEventModifierFlags mod_flags_;
 }
+- (void)releaseModifiers;
 @end
 
 @implementation ArctView
@@ -1298,10 +1409,12 @@ void InstallMacTextInput(artc::LuaEngine &lua) {
     [[self openGLContext] makeCurrentContext];
     const NSRect bounds = [self bounds];
     const NSRect backing = [self convertRectToBacking:bounds];
-    const auto tick_start = std::chrono::steady_clock::now();
+    static const bool frame_trace = std::getenv("ARTC_FRAME_TRACE") != nullptr;
+    const auto tick_start = frame_trace ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
     g_engine->Tick((float)backing.size.width, (float)backing.size.height,
                    (float)bounds.size.width, (float)bounds.size.height);
-    if (std::getenv("ARTC_FRAME_TRACE")) {
+    if (frame_trace) {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - tick_start).count();
         if (ms >= 40) Log(kLogInfo, "slow-tick: " + std::to_string((long long)ms) + " ms");
@@ -1434,10 +1547,14 @@ static bool SaveFrameSnapshot() {
     // F11 toggles full screen (the framework does not bind VK_F11, F12 is its
     // own minimize key), so a galgame-style full-screen toggle is free here.
     if (event.keyCode == 103) { [self.window toggleFullScreen:nil]; return; }
-    // F12: capture the current frame to /tmp so a rendering defect can be
-    // inspected exactly as it appeared on screen (the framework binds F12 to
-    // its own action, so this is opt-in and never reaches the game).
-    if (event.keyCode == 111) {
+    // F12 is HENPRI's MINIMIZE key (VK 123); forward it to the game by default
+    // and use Cmd+Shift+S for snapshots (opt in to F12 snapshot via
+    // ARTC_F12_SNAPSHOT=1).
+    static const bool f12_snapshot = [] {
+        const char *v = std::getenv("ARTC_F12_SNAPSHOT");
+        return v && *v == '1';
+    }();
+    if (f12_snapshot && event.keyCode == 111) {
         if (!SaveFrameSnapshot()) Log(kLogError, "mac host: F12 snapshot failed");
         return;
     }
@@ -1448,6 +1565,38 @@ static bool SaveFrameSnapshot() {
     if (event.modifierFlags & NSEventModifierFlagCommand) return;
     const int key = KeyCodeForEvent(event);
     if (key > 0 && g_engine) g_engine->Key(key, false);
+}
+
+// Forward Shift/Ctrl/Alt modifier transitions to Windows VK codes (16/17/18)
+// so holding Ctrl activates role-14 control-skip just like Windows. Suppress
+// while Cmd is held so macOS menu shortcuts (Ctrl+Cmd+F, Cmd+Shift+S) do not
+// trigger in-game fast-forward.
+- (void)flagsChanged:(NSEvent *)event {
+    if (!g_engine) return;
+    constexpr NSEventModifierFlags kTrackedMask =
+        NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption;
+    const NSEventModifierFlags raw = [event modifierFlags];
+    const NSEventModifierFlags effective =
+        (raw & NSEventModifierFlagCommand) ? 0 : (raw & kTrackedMask);
+    static const struct { NSEventModifierFlags mask; int vk; } kMods[] = {
+        {NSEventModifierFlagShift, 16},   // VK_SHIFT
+        {NSEventModifierFlagControl, 17}, // VK_CONTROL
+        {NSEventModifierFlagOption, 18},  // VK_MENU (Alt)
+    };
+    for (const auto &m : kMods) {
+        const bool was = (mod_flags_ & m.mask) != 0;
+        const bool now = (effective & m.mask) != 0;
+        if (was != now) g_engine->Key(m.vk, now);
+    }
+    mod_flags_ = effective;
+}
+
+- (void)releaseModifiers {
+    if (!g_engine || !mod_flags_) return;
+    if (mod_flags_ & NSEventModifierFlagShift) g_engine->Key(16, false);
+    if (mod_flags_ & NSEventModifierFlagControl) g_engine->Key(17, false);
+    if (mod_flags_ & NSEventModifierFlagOption) g_engine->Key(18, false);
+    mod_flags_ = 0;
 }
 
 @end
@@ -1503,6 +1652,8 @@ static bool SaveFrameSnapshot() {
 // and the s.status.avoid variable; a title that never sends [avoid] has an
 // empty file and these calls are no-ops.
 - (void)windowDidResignKey:(NSNotification *)notification {
+    if (g_main_window && [[g_main_window contentView] isKindOfClass:[ArctView class]])
+        [(ArctView *)[g_main_window contentView] releaseModifiers];
     if (g_engine && g_engine->ctx && g_engine->ctx->has_lua())
         g_engine->ctx->lua().SetAvoid(true);
 }
@@ -1758,20 +1909,33 @@ int main(int argc, char **argv) {
                                      std::max(180.0, std::floor(h)));
             }
         }
+        const auto ini_flag = [&](const char *key, int fallback) {
+            const auto &ini = engine->ctx->ini();
+            const char *primary = (os == "windows") ? "WINDOWS" : "ANDROID";
+            const char *secondary = (os == "windows") ? "ANDROID" : "WINDOWS";
+            const std::string v = !ini.Get(primary, key).empty()
+                                      ? ini.Get(primary, key)
+                                      : ini.Get(secondary, key);
+            return v.empty() ? fallback : std::atoi(v.c_str());
+        };
+        const bool resizable = ini_flag("RESIZABLE", 1) != 0;
+        const bool fixed_aspect = ini_flag("FIXED_ASPECT_RATIO", 1) != 0;
+        NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                  NSWindowStyleMaskMiniaturizable;
+        if (resizable) style |= NSWindowStyleMaskResizable;
         const NSRect frame = NSMakeRect(0, 0, content.width, content.height);
         NSWindow *window = [[NSWindow alloc]
             initWithContentRect:frame
-                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                 NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
+                      styleMask:style
                         backing:NSBackingStoreBuffered
                           defer:NO];
         [window setTitle:AppNameString()];
         g_main_window = window;
         [window setDelegate:delegate];
-        // Keep the content at the stage aspect so the SIDECUT viewport never
-        // shows black bars on a normal resize (full screen still letterboxes a
-        // non-matching display, which is the correct behaviour there).
-        [window setContentAspectRatio:NSMakeSize(engine->stage_w, engine->stage_h)];
+        // Honor system.ini FIXED_ASPECT_RATIO (default 1) so live resizing
+        // keeps the stage aspect without black bars unless disabled by config.
+        if (fixed_aspect)
+            [window setContentAspectRatio:NSMakeSize(engine->stage_w, engine->stage_h)];
         [window setContentMinSize:NSMakeSize(
             320.0, std::max(180.0, 320.0 * engine->stage_h / engine->stage_w))];
 

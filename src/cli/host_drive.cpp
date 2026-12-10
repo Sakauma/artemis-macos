@@ -61,8 +61,12 @@ int RunDrive(const std::string &pack, const std::string &osName, int frames,
              const std::vector<std::string> &tapSpecs,
              const std::vector<std::string> &asserts) {
     // Capture engine output so the run can be asserted deterministically.
+    // RAII guard ensures early returns never leave g_sink referencing `captured`.
     std::vector<std::string> captured;
     SetLogSink([&captured](int, const std::string &msg) { captured.push_back(msg); });
+    struct LogSinkGuard {
+        ~LogSinkGuard() { SetLogSink(nullptr); }
+    } log_sink_guard;
     std::vector<DriveTap> taps;
     for (const std::string &t : tapSpecs) {
         DriveTap tap;
@@ -158,7 +162,10 @@ int RunDrive(const std::string &pack, const std::string &osName, int frames,
         // 0) [reset] tag → engine reboot (re-run the boot chain)
         if (lua && lua->ConsumeResetRequest()) {
             Log(kLogInfo, "drive: reset requested; re-running boot chain");
-            boot();
+            ctx->ResetSession();
+            lua = nullptr;
+            runner = nullptr;
+            if (!boot()) return 1;
             refresh_session();
             waited = false;
         }

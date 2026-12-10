@@ -1,31 +1,41 @@
 #include "util/text.h"
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 
 namespace artc {
 
+namespace {
+size_t Utf8Step(const std::string &s, size_t i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    size_t step = 1;
+    if (c < 0x80 || c < 0xC0) step = 1;
+    else if (c < 0xE0) step = 2;
+    else if (c < 0xF0) step = 3;
+    else if (c < 0xF8) step = 4;
+    else step = 1;
+    return std::min(step, s.size() - i);
+}
+} // namespace
+
 int Utf8Length(const std::string &s) {
     int n = 0;
     for (size_t i = 0; i < s.size();) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        i += c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+        i += Utf8Step(s, i);
         ++n;
     }
     return n;
 }
 
 std::string Utf8Substr(const std::string &s, size_t position, size_t length) {
-    size_t i = 0, start = s.size();
-    for (size_t cp = 0; cp < position && i < s.size(); ++cp) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        i += c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
-    }
-    start = i;
-    for (size_t cp = 0; cp < length && i < s.size(); ++cp) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        i += c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
-    }
-    return start <= i ? s.substr(start, i - start) : std::string();
+    size_t i = 0;
+    for (size_t cp = 0; cp < position && i < s.size(); ++cp)
+        i += Utf8Step(s, i);
+    const size_t start = i;
+    for (size_t cp = 0; cp < length && i < s.size(); ++cp)
+        i += Utf8Step(s, i);
+    if (start >= s.size() || start > i) return std::string();
+    return s.substr(start, i - start);
 }
 
 std::string Base64Encode(const std::string &in) {

@@ -434,12 +434,14 @@ int main() {
     // ---- 5d) native BOWS caret/stack -> CheckpointFlow ----------------------
     {
         // Native save format counts only executable lines (labels excluded),
-        // and stack frames are return addresses. flow_sub.iet:
+        // and native stack carets already point at the resume ordinal
+        // (HENPRI.exe increments current_caret.line before executing each
+        // command and pops caret_stack verbatim on [return]). flow_sub.iet:
         //   *sub / [stepFS1] / [stepFS2] / [return]
         // flow_main.iet:
         //   *start / [stepFM0] / [call ...] / [stepFM2] / [return]
-        // The captured native VM points at stepFS2 with one return frame that
-        // sits on the call, so restoring it must resume at stepFS2 and then
+        // The captured native VM points at stepFS2 with one return frame at
+        // stepFM2 (ordinal 2), so restoring it must resume at stepFS2 and then
         // return to stepFM2.
         Trace trace;
         artc::SetLogSink([&trace](int, const std::string &m) { trace.lines.push_back(m); });
@@ -456,8 +458,8 @@ int main() {
         vm.has_stack = true;
         artc::NativeCaret caller;
         caller.file = "flow_main.iet";
-        caller.line = 1;                      // the [call] command
-        caller.command.name = "call";
+        caller.line = 2;                      // stepFM2 (resume instruction)
+        caller.command.name = "stepFM2";
         vm.stack.push_back(caller);
         vm.has_macros = true;
         vm.macros = {"macro_x.iet"};
@@ -467,10 +469,21 @@ int main() {
         Check(flow.current_file == "flow_sub.iet" && flow.frames.size() == 1,
               "native VM builds current cursor and one return frame");
         Check(flow.frames[0].file == "flow_main.iet" && flow.frames[0].pc == 3,
-              "native return frame resumes after the call command");
+              "native return frame resumes at the recorded resume instruction without +1 drift");
         Check(!flow.wait.waiting && !flow.wait.timed,
               "native VM mapping never restores a transient wait");
         Check(runner.RestoreFlow(flow, error), error);
+        // Round-trip CaptureNativeVm -> BuildFlowFromNativeVm must not drift +1.
+        artc::NativeVmState captured_vm;
+        Check(runner.CaptureNativeVm(&captured_vm, error), "capture native VM: " + error);
+        Check(captured_vm.stack.size() == 1 && captured_vm.stack[0].line == 2 &&
+                  captured_vm.stack[0].command.name == "stepFM2",
+              "captured native VM preserves exact resume ordinal");
+        artc::CheckpointFlow roundtrip_flow;
+        Check(runner.BuildFlowFromNativeVm(captured_vm, &roundtrip_flow, error),
+              "rebuild flow from captured native VM: " + error);
+        Check(roundtrip_flow.frames.size() == 1 && roundtrip_flow.frames[0].pc == 3,
+              "native VM round-trip has zero +1 callstack drift");
         Run(runner, lua);
         Check(trace.count("stepFS2") == 1 && trace.count("stepFM2") == 1,
               "native VM flow resumes the saved command and returns to its caller");
@@ -896,6 +909,24 @@ int main() {
                   runner.CurrentFile() == file && runner.CurrentIndex() == pc &&
                   runner.Size() == size,
               "failed synchronous call preserves the caller cursor, stack and wait");
+    }
+
+    // ---- 16) ARTC_ASB_TRACE checks bounds before Current() on halted/EOF ----
+    {
+        const char *prev_env = std::getenv("ARTC_ASB_TRACE");
+        const bool had_env = prev_env != nullptr;
+        const std::string saved_env = had_env ? prev_env : "";
+        ::setenv("ARTC_ASB_TRACE", "1", 1);
+        artc::LuaEngine lua;
+        Check(lua.Init(&packs, ini, "android", 1280, 720), "lua init (asb trace bounds)");
+        artc::AsbRunner runner;
+        runner.SetPackSource(&packs);
+        runner.SetLuaEngine(&lua);
+        Check(runner.Jump("emain.iet", "start"), "load emain.iet for trace bounds");
+        runner.GotoIndex(runner.Size()); // pc_ == lines.size() while loaded_ == true
+        Check(!runner.ExecuteLine(lua), "ARTC_ASB_TRACE at EOF returns false without OOB Current()");
+        if (had_env) ::setenv("ARTC_ASB_TRACE", saved_env.c_str(), 1);
+        else ::unsetenv("ARTC_ASB_TRACE");
     }
 
     fs::remove_all(dir);

@@ -47,14 +47,16 @@ bool LuaEngine::TagExecAutoMode(const std::string &tag, TagAttrs &m) {
     }
     if (cmd->second == "skip") {
         // 0x1400d557d: mode's single byte is compared with '0'; a missing
-        // mode toggles the current state (0x1400d55b8 reads ctx+0x49).
+        // mode toggles the current command-skip state (0x1400d55b8 reads
+        // ctx+0x49). ctx+0x48 (skip_allowed_) is controlled solely by
+        // [skip allow=...] and gates turning command skip on.
         const auto mode = m.find("mode");
-        const bool allow = mode == m.end()
-                               ? !skip_allowed_
-                               : !(mode->second.size() == 1 && mode->second[0] == '0');
-        skip_allowed_ = allow;
-        skip_mode_ = allow;
-        SetCommandSkip(allow);
+        const bool want = mode == m.end()
+                              ? !skip_mode_
+                              : !(mode->second.size() == 1 && mode->second[0] == '0');
+        if (want && !skip_allowed_) return true;
+        skip_mode_ = want;
+        SetCommandSkip(want);
         return true;
     }
     // Window/system commands (fullscreen/hide/minimize/rclick/backlog) are
@@ -335,17 +337,19 @@ bool LuaEngine::NotifyWindowButton(int button) {
         if (avoid_windowbutton_ == 0) return true;
         if (avoid_windowbutton_ == 2) SetAvoid(false);
     }
-    // Per-button map first, then the default slot (0x1400c278b).
-    const std::vector<std::pair<std::string, std::string>> *attrs = nullptr;
+    // Per-button map first, then the default slot (0x1400c278b). Copy attrs
+    // before calling into Lua so a filter that re-registers or removes the
+    // handler cannot invalidate the vector before DispatchSetonAttrs runs.
+    std::vector<std::pair<std::string, std::string>> attrs;
     const auto it = windowbutton_events_.find(button);
-    if (it != windowbutton_events_.end()) attrs = &it->second;
-    else if (windowbutton_has_default_) attrs = &windowbutton_default_;
-    if (!attrs) return false;
+    if (it != windowbutton_events_.end()) attrs = it->second;
+    else if (windowbutton_has_default_) attrs = windowbutton_default_;
+    else return false;
     // s.status.windowbutton is only published when a handler exists
     // (0x1400c23f1/0x1400c23fb live inside the dispatch helper).
     sysvals_["status.windowbutton"] = std::to_string(button);
-    const int code = FilterEvent("setonwindowbutton", *attrs);
-    if (code == 0) DispatchSetonAttrs(*attrs);
+    const int code = FilterEvent("setonwindowbutton", attrs);
+    if (code == 0) DispatchSetonAttrs(attrs);
     // Only filter code 1 ("pretend dispatched") consumes the window button.
     // A handler that merely ran leaves the default close/minimize/restore to
     // the host — boot.lua's close handler itself calls tag{"exit"}, so the

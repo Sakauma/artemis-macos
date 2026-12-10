@@ -43,6 +43,11 @@ extern "C" {
 namespace artc {
 
 namespace {
+const char *LuaErrorText(lua_State *L, int idx = -1) {
+    const char *msg = lua_tostring(L, idx);
+    return msg ? msg : "(non-string error)";
+}
+
 // KrKr2-Next: lua_pcall message handler that appends debug.traceback so
 // framework errors surfaced through the bridge (calllua / lyevent / e:tag)
 // show the Lua call chain instead of just the failing line.
@@ -339,9 +344,10 @@ int m_fadeInTimeline(lua_State *L) {
     EmotePlayer *e = Emote(L);
     if (!e) return 2;
     const char *label = luaL_checkstring(L, 2);
+    const double fade_ms = luaL_optnumber(L, 3, 0) * kEmoteFrameMs;
+    const double ease = luaL_optnumber(L, 4, 0);
     std::string error;
-    if (!e->FadeInTimeline(label, luaL_optnumber(L, 3, 0) * kEmoteFrameMs,
-                           luaL_optnumber(L, 4, 0), error))
+    if (!e->FadeInTimeline(label, fade_ms, ease, error))
         return EmoteError(L, error);
     lua_pushboolean(L, true);
     return 1;
@@ -350,9 +356,10 @@ int m_fadeOutTimeline(lua_State *L) {
     EmotePlayer *e = Emote(L);
     if (!e) return 2;
     const char *label = luaL_checkstring(L, 2);
+    const double fade_ms = luaL_optnumber(L, 3, 0) * kEmoteFrameMs;
+    const double ease = luaL_optnumber(L, 4, 0);
     std::string error;
-    if (!e->FadeOutTimeline(label, luaL_optnumber(L, 3, 0) * kEmoteFrameMs,
-                            luaL_optnumber(L, 4, 0), error))
+    if (!e->FadeOutTimeline(label, fade_ms, ease, error))
         return EmoteError(L, error);
     lua_pushboolean(L, true);
     return 1;
@@ -412,8 +419,8 @@ int m_countMainTimelines(lua_State *L) {
 int m_getMainTimelineLabelAt(lua_State *L) {
     EmotePlayer *e = Emote(L);
     if (!e) return 2;
-    lua_pushstring(L, e->MainTimelineLabelAt(
-                         static_cast<int>(luaL_optinteger(L, 2, -1))).c_str());
+    const int idx = static_cast<int>(luaL_optinteger(L, 2, -1));
+    lua_pushstring(L, e->MainTimelineLabelAt(idx).c_str());
     return 1;
 }
 int m_countDiffTimelines(lua_State *L) {
@@ -425,8 +432,8 @@ int m_countDiffTimelines(lua_State *L) {
 int m_getDiffTimelineLabelAt(lua_State *L) {
     EmotePlayer *e = Emote(L);
     if (!e) return 2;
-    lua_pushstring(L, e->DiffTimelineLabelAt(
-                         static_cast<int>(luaL_optinteger(L, 2, -1))).c_str());
+    const int idx = static_cast<int>(luaL_optinteger(L, 2, -1));
+    lua_pushstring(L, e->DiffTimelineLabelAt(idx).c_str());
     return 1;
 }
 int m_countPlayingTimelines(lua_State *L) {
@@ -438,8 +445,8 @@ int m_countPlayingTimelines(lua_State *L) {
 int m_getPlayingTimelineLabelAt(lua_State *L) {
     EmotePlayer *e = Emote(L);
     if (!e) return 2;
-    lua_pushstring(L, e->PlayingTimelineLabelAt(
-                         static_cast<int>(luaL_optinteger(L, 2, -1))).c_str());
+    const int idx = static_cast<int>(luaL_optinteger(L, 2, -1));
+    lua_pushstring(L, e->PlayingTimelineLabelAt(idx).c_str());
     return 1;
 }
 int m_getPlayingTimelineFlagsAt(lua_State *L) {
@@ -458,18 +465,19 @@ int m_countVariables(lua_State *L) {
 int m_getVariableLabelAt(lua_State *L) {
     EmotePlayer *e = Emote(L);
     if (!e) return 2;
-    lua_pushstring(L, e->VariableLabelAt(
-                         static_cast<int>(luaL_optinteger(L, 2, -1))).c_str());
+    const int idx = static_cast<int>(luaL_optinteger(L, 2, -1));
+    lua_pushstring(L, e->VariableLabelAt(idx).c_str());
     return 1;
 }
 int m_setVariable(lua_State *L) {
     EmotePlayer *e = Emote(L);
     if (!e) return 2;
     const char *label = luaL_checkstring(L, 2);
+    const double val = luaL_checknumber(L, 3);
+    const double time_ms = luaL_optnumber(L, 4, 0) * kEmoteFrameMs;
+    const double ease = luaL_optnumber(L, 5, 0);
     std::string error;
-    if (!e->SetVariable(label, luaL_checknumber(L, 3),
-                        luaL_optnumber(L, 4, 0) * kEmoteFrameMs, luaL_optnumber(L, 5, 0),
-                        error))
+    if (!e->SetVariable(label, val, time_ms, ease, error))
         return EmoteError(L, error);
     lua_pushboolean(L, true);
     return 1;
@@ -477,20 +485,23 @@ int m_setVariable(lua_State *L) {
 int m_getVariable(lua_State *L) {
     EmotePlayer *e = Emote(L);
     if (!e) return 2;
+    const char *label = luaL_checkstring(L, 2);
     bool found = false;
-    const double value = e->GetVariable(luaL_checkstring(L, 2), &found);
-    if (!found) return EmoteError(L, std::string("unknown E-mote variable: ") +
-                                         luaL_checkstring(L, 2));
+    const double value = e->GetVariable(label, &found);
+    if (!found) return EmoteError(L, std::string("unknown E-mote variable: ") + label);
     lua_pushnumber(L, value);
     return 1;
 }
 int m_setVariableDiff(lua_State *L) {
     EmotePlayer *e = Emote(L);
     if (!e) return 2;
+    const char *module = luaL_checkstring(L, 2);
+    const char *label = luaL_checkstring(L, 3);
+    const double val = luaL_checknumber(L, 4);
+    const double time_ms = luaL_optnumber(L, 5, 0) * kEmoteFrameMs;
+    const double ease = luaL_optnumber(L, 6, 0);
     std::string error;
-    if (!e->SetVariableDiff(luaL_checkstring(L, 2), luaL_checkstring(L, 3),
-                            luaL_checknumber(L, 4), luaL_optnumber(L, 5, 0) * kEmoteFrameMs,
-                            luaL_optnumber(L, 6, 0), error))
+    if (!e->SetVariableDiff(module, label, val, time_ms, ease, error))
         return EmoteError(L, error);
     lua_pushboolean(L, true);
     return 1;
@@ -547,9 +558,10 @@ int EmoteHitTestImpl(lua_State *L) {
     if (!e) return 2;
     EmoteProxy *proxy = CheckEmoteProxy(L);
     const bool has_label = lua_gettop(L) >= 4 && lua_type(L, 2) == LUA_TSTRING;
-    const std::string label = has_label ? lua_tostring(L, 2) : std::string();
+    const char *label_c = has_label ? lua_tostring(L, 2) : nullptr;
     const double x = luaL_checknumber(L, has_label ? 3 : 2);
     const double y = luaL_checknumber(L, has_label ? 4 : 3);
+    const std::string label = label_c ? label_c : std::string();
     lua_pushboolean(L, proxy && proxy->engine->EmoteHitTest(proxy->id, label, x, y) ? 1 : 0);
     return 1;
 }
@@ -690,6 +702,21 @@ LuaEngine *LuaEngine::Self(lua_State *L) {
 }
 
 LuaEngine::~LuaEngine() {
+    // Mark the shared HTTP mailbox cancelled first so any in-flight host
+    // callback running on another thread drops its result without touching
+    // this instance, then ask the host to cancel the active task.
+    if (http_mailbox_) {
+        std::lock_guard<std::mutex> lock(http_mailbox_->mutex);
+        http_mailbox_->cancelled = true;
+        http_mailbox_->ready.clear();
+    }
+    if (http_inflight_) {
+        const uint64_t id = http_inflight_;
+        http_inflight_ = 0;
+        if (http_cancel_handler_) http_cancel_handler_(id);
+    }
+    http_handler_ = {};
+    http_cancel_handler_ = {};
     // EngineContext retires the runner before closing Lua. Finalizers may
     // still query the live bridge, but must not reach that destroyed runner
     // through either the wait poll or a captured native flow callback.
@@ -699,7 +726,9 @@ LuaEngine::~LuaEngine() {
     stop_handler_ = {};
     videos_.clear(); // players release their output before Audio is destroyed
     emotes_.clear();
-    // Audio / AudioChannels are non-owning (EngineContext owns them).
+    // Audio / AudioChannels are non-owning (EngineContext owns them). Clear
+    // the scale callback that captured `this` before detaching.
+    if (sounds_) sounds_->SetScaleProvider({});
     sounds_ = nullptr;
     audio_ = nullptr;
     if (L_) lua_close(L_);
@@ -828,8 +857,9 @@ bool LuaEngine::RunEnterFrame() {
     const auto it = event_handlers_.find("onEnterFrame");
     bool ok=true;
     if (it != event_handlers_.end() && !it->second.empty()) {
+        const std::string fn = it->second;
         const bool quiet=enterframe_failures_>0 && enterframe_failures_%600!=0;
-        ok=CallGlobalInternal(it->second,quiet);
+        ok=CallGlobalInternal(fn,quiet);
         if (ok) enterframe_failures_=0;
         else ++enterframe_failures_;
     }
@@ -921,7 +951,7 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
     ApplyLuaStdlibBlockList(L_);
     // register the pluto serializer (save/load data format)
     if (luaL_dostring(L_, PLUTO_LUA_SRC) != 0) {
-        Log(kLogError, std::string("pluto registration failed: ") + lua_tostring(L_, -1));
+        Log(kLogError, std::string("pluto registration failed: ") + LuaErrorText(L_));
         lua_pop(L_, 1);
     }
 
@@ -948,6 +978,9 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
     sysvals_["status.controlskip"] = "0";
     sysvals_["status.alreadyread"] = "0";
     sysvals_["status.avoid"] = "0";
+    sysvals_["bgmvol"] = "1000";
+    sysvals_["sevol"] = "1000";
+    sysvals_["videovol"] = "1000";
     if (osName == "windows") {
         sysvals_["windowsversion"] = "6.2";
         sysvals_["windowsfeaturelevel"] = "10.0";
@@ -1005,6 +1038,7 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
         // getfgfilepos → "pos,x,y[,w,h,frames,com]").
         {"unbindSurface", l_noop},
         {"loadPngComments", l_loadPngComments},
+        {"convertEncoding", l_convertEncoding},
         {"createEmoteLayer", l_createEmoteLayer},
         {"getEmoteLayer", l_getEmoteLayer},
         {"getEmoteVersion", l_getEmoteVersion},
@@ -1189,7 +1223,8 @@ int LuaEngine::l_isFileExists(lua_State *L) {
         save_path=SavePath(self->save_dir_,path);std::error_code error;
         exists=!save_path.empty() && std::filesystem::is_regular_file(save_path,error);
     }
-    if (getenv("ARTC_SAVE_DEBUG")) {
+    static const bool save_debug = std::getenv("ARTC_SAVE_DEBUG") != nullptr;
+    if (save_debug) {
         static int logged=0;
         if(logged++<60) Log(kLogInfo,"save-dbg isFileExists '"+std::string(path)+"' -> "+
             (exists?"yes":"no")+(save_path.empty()?"":" save='"+save_path+"'"));
@@ -1435,29 +1470,31 @@ bool LuaEngine::EmoteHitTest(const std::string &id, const std::string &label, do
 // empty path unregisters; the magic word may only appear at the path start).
 int LuaEngine::l_setMagicPath(lua_State *L) {
     LuaEngine *self = Self(L);
-    const char *word = nullptr;
-    const char *target = nullptr;
+    if (!self) return 0;
+    bool has_word = false;
+    std::string word;
+    std::string target;
     if (lua_istable(L, 2)) {
         lua_rawgeti(L, 2, 1);
-        word = lua_tostring(L, -1);
+        if (const char *w = lua_tostring(L, -1)) { word = w; has_word = true; }
         lua_rawgeti(L, 2, 2);
-        target = lua_tostring(L, -1);
+        if (const char *t = lua_tostring(L, -1)) target = t;
         lua_pop(L, 2);
     } else if (lua_isstring(L, 2) && lua_isstring(L, 3)) {
         // tolerate the (word, path) two-argument form
-        word = lua_tostring(L, 2);
-        target = lua_tostring(L, 3);
+        if (const char *w = lua_tostring(L, 2)) { word = w; has_word = true; }
+        if (const char *t = lua_tostring(L, 3)) target = t;
     }
-    if (!word) {
+    if (!has_word) {
         Log(kLogWarn, "setMagicPath: missing magic word");
         return 0;
     }
-    if (target && target[0] != '\0') {
+    if (!target.empty()) {
         self->magic_paths_[word] = target;
-        Log(kLogDebug, std::string("setMagicPath: ") + word + " -> " + target);
+        Log(kLogDebug, "setMagicPath: " + word + " -> " + target);
     } else {
         self->magic_paths_.erase(word);
-        Log(kLogDebug, std::string("setMagicPath: unregistered ") + word);
+        Log(kLogDebug, "setMagicPath: unregistered " + word);
     }
     return 0;
 }
@@ -1565,9 +1602,10 @@ int LuaEngine::l_lyevent(lua_State *L) {
     LuaEngine *self = Self(L);
     if (!self || !lua_istable(L, 2)) return 0;
     lua_getfield(L, 2, "id");
-    const char *id = lua_tostring(L, -1);
+    const char *id_c = lua_tostring(L, -1);
+    if (!id_c) { lua_pop(L, 1); return 0; }
+    std::string id(id_c);
     lua_pop(L, 1);
-    if (!id) return 0;
     std::vector<std::pair<std::string, std::string>> attrs;
     lua_pushnil(L);
     while (lua_next(L, 2) != 0) {
@@ -2042,6 +2080,13 @@ void LuaEngine::HoverMove(float x, float y) {
         if (!penetrate) break;
     }
     if (next == hover_layers_) return;
+    // Snapshot old hover layers and commit the new hover state BEFORE running
+    // Lua callbacks: a rollout/rollover handler may warp the pointer ([mouse])
+    // and re-enter HoverMove, which would invalidate references into
+    // hover_layers_ or be clobbered when this outer frame returns.
+    const std::vector<std::string> prev = hover_layers_;
+    hover_layers_ = next;
+    hover_id_ = next.empty() ? std::string() : next.front();
     auto fire = [&](const std::string &layer, const char *type, const char *alias) {
         std::vector<std::pair<std::string, std::string>> attrs;
         std::string tag_name = "lyevent";
@@ -2054,14 +2099,12 @@ void LuaEngine::HoverMove(float x, float y) {
                 break;
             }
     };
-    for (const auto &old : hover_layers_)
+    for (const auto &old : prev)
         if (std::find(next.begin(), next.end(), old) == next.end())
             fire(old, "rollout", "out");
     for (const auto &now : next)
-        if (std::find(hover_layers_.begin(), hover_layers_.end(), now) == hover_layers_.end())
+        if (std::find(prev.begin(), prev.end(), now) == prev.end())
             fire(now, "rollover", "over");
-    hover_layers_ = next;
-    hover_id_ = next.empty() ? std::string() : next.front();
 }
 
 // key-1 down over a draggable layer: record the grab and fire dragin.
@@ -2263,7 +2306,7 @@ int LuaEngine::FilterEvent(const std::string& kind,
     if (PCallTraceback(L_, 3, 1) != 0) {
         // The original logs "[Lua] EventFilter …" and still dispatches the
         // handler (code stays 0), so an error must not swallow the event.
-        Log(kLogError, "event filter: " + std::string(lua_tostring(L_, -1)));
+        Log(kLogError, std::string("event filter: ") + LuaErrorText(L_));
         lua_pop(L_, 1);
         return 0;
     }
@@ -2278,7 +2321,7 @@ bool LuaEngine::CallIntFunction(const std::string &fn, int value, bool quiet) {
     if (!PushGlobalFn(fn, quiet)) return false;
     lua_pushinteger(L_, value);
     if (PCallTraceback(L_, 1, 0) != 0) {
-        if (!quiet) Log(kLogError, "callback " + fn + ": " + lua_tostring(L_, -1));
+        if (!quiet) Log(kLogError, "callback " + fn + ": " + LuaErrorText(L_));
         lua_pop(L_, 1);
         return false;
     }
@@ -2289,7 +2332,8 @@ bool LuaEngine::CallEvent(const std::string &fn,
                           const std::vector<std::pair<std::string, std::string>> &param,
                           bool quiet) {
     if (!L_) return false;
-    if (std::getenv("ARTC_LUA_TRACE"))
+    static const bool lua_trace = std::getenv("ARTC_LUA_TRACE") != nullptr;
+    if (lua_trace)
         Log(kLogInfo, "lua: call " + fn + " (params=" + std::to_string(param.size()) + ")");
     if (!PushGlobalFn(fn, quiet)) return false;
     lua_getglobal(L_, kBridgeTable);
@@ -2301,7 +2345,7 @@ bool LuaEngine::CallEvent(const std::string &fn,
     }
     if (PCallTraceback(L_, 2, 0) != 0) {
         if (!quiet)
-            Log(kLogError, "event " + fn + ": " + lua_tostring(L_, -1));
+            Log(kLogError, "event " + fn + ": " + LuaErrorText(L_));
         lua_pop(L_, 1);
         return false;
     }
@@ -2311,8 +2355,9 @@ bool LuaEngine::CallEvent(const std::string &fn,
 void LuaEngine::NotifyDebugSkipOut() {
     const auto it = event_handlers_.find("onDebugSkipOut");
     if (it == event_handlers_.end() || it->second.empty()) return;
+    const std::string fn = it->second;
     const uint64_t token = script_runner_ ? script_runner_->BeginEvent(*this) : 0;
-    CallEvent(it->second, {}, false);
+    CallEvent(fn, {}, false);
     if (script_runner_) script_runner_->EndEvent(token);
 }
 
@@ -2324,10 +2369,13 @@ void LuaEngine::SetAutoMode(bool enabled) {
     auto_timer_.Reset();
     const auto it = auto_events_.find(enabled ? "onautomodein" : "onautomodeout");
     if (it == auto_events_.end()) return;
+    // Copy attrs before invoking Lua: the filter or callback may unregister
+    // or overwrite the entry in auto_events_.
+    const auto attrs = it->second;
     // The original always runs this through 0x1400c6640, so the framework's
     // event filter sees setonautomodein/out before the handler (audit-seton
     // §4.8 difference 1).
-    FireTagEvent(enabled ? "setonautomodein" : "setonautomodeout", it->second);
+    FireTagEvent(enabled ? "setonautomodein" : "setonautomodeout", attrs);
 }
 
 // One registered seton* event, after the filter: `function` → calllua
@@ -2355,11 +2403,14 @@ bool LuaEngine::DispatchSetonAttrs(
 void LuaEngine::FireTagEvent(
     const char *kind,
     const std::vector<std::pair<std::string, std::string>> &attrs) {
+    // Snapshot attrs so FilterEvent mutating an event map cannot invalidate
+    // the reference before DispatchSetonAttrs runs.
+    const auto copy = attrs;
     // The framework's event filter may claim the event (its
     // setoncontrolskipin handler sets flg.skip and returns 1); otherwise the
     // handler registered by [seton…] runs.
-    if (FilterEvent(kind, attrs) != 0) return;
-    DispatchSetonAttrs(attrs);
+    if (FilterEvent(kind, copy) != 0) return;
+    DispatchSetonAttrs(copy);
 }
 
 void LuaEngine::SetCommandSkip(bool on) {
@@ -2371,9 +2422,11 @@ void LuaEngine::SetCommandSkip(bool on) {
     if (was == on) return;
     const std::string key = on ? "oncommandskipin" : "oncommandskipout";
     const auto it = named_events_.find(key);
-    static const std::vector<std::pair<std::string, std::string>> kEmpty;
-    FireTagEvent(on ? "setoncommandskipin" : "setoncommandskipout",
-                 it == named_events_.end() ? kEmpty : it->second);
+    const std::vector<std::pair<std::string, std::string>> attrs =
+        it == named_events_.end()
+            ? std::vector<std::pair<std::string, std::string>>{}
+            : it->second;
+    FireTagEvent(on ? "setoncommandskipin" : "setoncommandskipout", attrs);
 }
 
 void LuaEngine::PollControlSkip() {
@@ -2393,9 +2446,11 @@ void LuaEngine::PollControlSkip() {
     // (0x14012ba96). audit-seton §4.10 difference 1.
     const std::string key = held ? "oncontrolskipin" : "oncontrolskipout";
     const auto it = named_events_.find(key);
-    static const std::vector<std::pair<std::string, std::string>> kEmpty;
-    FireTagEvent(held ? "setoncontrolskipin" : "setoncontrolskipout",
-                 it == named_events_.end() ? kEmpty : it->second);
+    const std::vector<std::pair<std::string, std::string>> attrs =
+        it == named_events_.end()
+            ? std::vector<std::pair<std::string, std::string>>{}
+            : it->second;
+    FireTagEvent(held ? "setoncontrolskipin" : "setoncontrolskipout", attrs);
 }
 
 bool LuaEngine::NotifySetonEvent(const std::string &tag_name) {
@@ -2435,7 +2490,10 @@ void LuaEngine::SetWaiting(bool w) {
     // later click was consumed as a dummy exclick (title buttons dead).
     if (waiting_ && !w) AnnounceWaitState(false);
     if (!w) { se_wait_ = false; timed_wait_ = false; }
-    else if (!timed_wait_ && !se_wait_) wait_accept_input_ = true;
+    else if (!timed_wait_ && !se_wait_ && !text_input_active_ &&
+             video_wait_.empty() && !http_inflight_) {
+        wait_accept_input_ = true;
+    }
     waiting_ = w;
     if (w) AnnounceWaitState(true);
 }
@@ -2445,6 +2503,7 @@ void LuaEngine::AnnounceWaitState(bool in_wait) {
     click_wait_announced_ = in_wait;
     const auto it = event_handlers_.find(in_wait ? "onClickWaitIn" : "onClickWaitOut");
     if (it != event_handlers_.end() && !it->second.empty()) {
+        const std::string fn = it->second;
         // The handler calls e:getScriptWaitReason() to decide whether to drop
         // flg.waitflag. That call must observe the pre-transition reason, so
         // its lazy IsWaiting() poll (l_getScriptWaitReason line 1) is
@@ -2453,7 +2512,7 @@ void LuaEngine::AnnounceWaitState(bool in_wait) {
         // an empty reason and the stale flg.waitflag this protocol exists to
         // clear. The poll's caller (the outer IsWaiting) already runs it.
         announcing_ = true;
-        CallGlobalInternal(it->second, true);
+        CallGlobalInternal(fn, true);
         announcing_ = false;
     }
 }
@@ -2464,9 +2523,13 @@ LuaEngine::WaitState LuaEngine::SuspendWait() {
     waiting_ = timed_wait_ = se_wait_ = transition_wait_ = click_wait_announced_ = false;
     video_wait_.clear();
     if (http_inflight_) {
+        const uint64_t id = http_inflight_;
         http_inflight_ = 0;
-        std::lock_guard<std::mutex> lock(http_mutex_);
-        http_ready_.clear();
+        if (http_mailbox_) {
+            std::lock_guard<std::mutex> lock(http_mailbox_->mutex);
+            http_mailbox_->ready.clear();
+        }
+        if (http_cancel_handler_) http_cancel_handler_(id);
     }
     auto_timer_.Reset();
     return state;
@@ -2518,7 +2581,7 @@ bool LuaEngine::IsWaiting() {
         // Same ordering: announce OUT with the {sound} reason intact.
         SetWaiting(false);
     }
-    if (waiting_ && !timed_wait_ && !se_wait_ && auto_enabled_) {
+    if (waiting_ && !timed_wait_ && !se_wait_ && !text_input_active_ && auto_enabled_) {
         bool blocked = compositor_ && compositor_->PendingTextMs(NowMs()) > 0;
         for (const auto& key : auto_sync_se_)
             if (sounds_ && sounds_->IsPlaying(key)) { blocked = true; break; }
@@ -2546,20 +2609,43 @@ bool LuaEngine::IsWaiting() {
 }
 
 void LuaEngine::UpdateVideos() {
-    for(auto it=videos_.begin();it!=videos_.end();) {
-        it->second->Update(NowMs());
-        if(it->second->Active()) { ++it; continue; }
+    // Snapshot keys and remove finished videos BEFORE invoking Lua callbacks:
+    // setonvideofinish may start a replacement video with the same id, call
+    // lydel, or trigger a save load that clears videos_.
+    std::vector<std::string> ids;
+    ids.reserve(videos_.size());
+    for (const auto &kv : videos_) ids.push_back(kv.first);
+
+    struct FinishedVideo {
+        std::string id;
+        std::vector<std::pair<std::string, std::string>> attrs;
+        bool has_event = false;
+    };
+    std::vector<FinishedVideo> finished;
+    const double now = NowMs();
+    for (const auto &id : ids) {
+        const auto it = videos_.find(id);
+        if (it == videos_.end()) continue;
+        it->second->Update(now);
+        if (it->second->Active()) continue;
+        FinishedVideo fv;
+        fv.id = id;
         // Natural EOF reaches the finish callback the original attaches to
         // the layer's video sub-object (setonvideofinish, 0x1400dfd16); the
         // event is dropped with the instance, like the sub-object is.
-        const auto fin = videofinish_events_.find(it->first);
+        const auto fin = videofinish_events_.find(id);
         if (fin != videofinish_events_.end()) {
-            const auto attrs = fin->second;
+            fv.attrs = fin->second;
+            fv.has_event = true;
             videofinish_events_.erase(fin);
-            Log(kLogInfo, "video: finished; firing setonvideofinish id='" + it->first + "'");
-            if (FilterEvent("setonvideofinish", attrs) == 0) DispatchSetonAttrs(attrs);
         }
-        it=videos_.erase(it);
+        videos_.erase(it);
+        finished.push_back(std::move(fv));
+    }
+    for (const auto &fv : finished) {
+        if (!fv.has_event) continue;
+        Log(kLogInfo, "video: finished; firing setonvideofinish id='" + fv.id + "'");
+        if (FilterEvent("setonvideofinish", fv.attrs) == 0) DispatchSetonAttrs(fv.attrs);
     }
     // A finished (or skipped) full-screen movie must release the script wait.
     // Leaving video_wait_ set made DispatchClick swallow every later click as
@@ -2631,7 +2717,11 @@ void LuaEngine::SetSaveDir(const std::string &dir) {
     if (compositor_) compositor_->SetSaveDirectory(dir);
 }
 bool LuaEngine::SaveSystemData() {
-    VariableBank items;for(const auto& kv:vars_)if(kv.first.rfind("t.",0)!=0)items.insert(kv);
+    VariableBank items;
+    for (const auto &kv : vars_) {
+        if (kv.first.rfind("g.", 0) == 0 || kv.first.rfind("s.", 0) == 0)
+            items.insert(kv);
+    }
     std::vector<uint8_t> bytes;const auto path=SavePath(save_dir_,"system.dat");
     if(!EncodeVariableBank(items,false,bytes) || !WriteSaveFile(path,bytes)) {
         Log(kLogError,"save: cannot write system bank "+path);return false;
@@ -2743,7 +2833,8 @@ bool LuaEngine::SaveSnapshot(const std::string& file) {
        saving_ || handler==event_handlers_.end() || handler->second.empty()) {
         Log(kLogError,"save: checkpoint needs a valid slot and onSave callback");return false;
     }
-    saving_=true;const bool ready=CallEvent(handler->second,{{"file",file}},false);saving_=false;
+    const std::string onsave_fn=handler->second;
+    saving_=true;const bool ready=CallEvent(onsave_fn,{{"file",file}},false);saving_=false;
     if(!ready)return false;
 
     CheckpointV2 checkpoint;
@@ -2791,7 +2882,7 @@ bool LuaEngine::SaveSnapshot(const std::string& file) {
         Log(kLogError,"save: checkpoint encode failed "+file+": "+error);return false;
     }
     NativeSave native;
-    native.variables = vars_;
+    native.variables = checkpoint.variables;
     for(const auto& command : checkpoint.scene) {
         const auto id = command.attrs.find("id");
         if(id == command.attrs.end() || id->second.empty()) continue;
@@ -2944,6 +3035,7 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
     if(handler==event_handlers_.end() || handler->second.empty()) {
         Log(kLogError,"load: native snapshot requires the game's onLoad restorer");return false;
     }
+    const std::string onload_fn=handler->second;
     const auto path=SavePath(save_dir_,file);
     std::vector<uint8_t> bytes;
     if(path.empty() || !ReadSaveFile(path,bytes)) {Log(kLogError,"load: cannot read slot "+file);return false;}
@@ -2957,7 +3049,7 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
         if(!DecodeCheckpointV2(bytes,checkpoint,error)) {
             Log(kLogError,"load: invalid checkpoint "+file+": "+error);return false;
         }
-        return RestoreCheckpointV2(checkpoint,file,handler->second);
+        return RestoreCheckpointV2(checkpoint,file,onload_fn);
     }
 
     NativeSave snapshot;std::string error;
@@ -2971,7 +3063,7 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
     if(native && snapshot.has_sidecar) {
         CheckpointV2 checkpoint;std::string sidecar_error;
         if(DecodeCheckpointV2(snapshot.sidecar,checkpoint,sidecar_error))
-            return RestoreCheckpointV2(checkpoint,file,handler->second);
+            return RestoreCheckpointV2(checkpoint,file,onload_fn);
         Log(kLogWarn,"load: native sidecar ignored: "+sidecar_error);
     }
     if(!ValidateBankGraphs(L_,snapshot.variables,error)) {Log(kLogError,"load: "+error);return false;}
@@ -3023,7 +3115,7 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
         else
             Log(kLogWarn,"load: native VM cursor ignored: "+vm_error);
     }
-    if(!CallEvent(handler->second,{{"file",file}},false)) return false;
+    if(!CallEvent(onload_fn,{{"file",file}},false)) return false;
     Log(kLogInfo,std::string("load: ")+(native?"native snapshot":"legacy checkpoint")+
         " restored via onLoad: "+file+" layers="+std::to_string(snapshot.layers.size()));
     return true;
@@ -3071,6 +3163,55 @@ int LuaEngine::l_random(lua_State *L) {
     // `t[ch]` in sysvo.lua was nil and START on the title screen aborted with
     // "attempt to index field '?'".
     lua_pushinteger(L, static_cast<lua_Integer>(rand()));
+    return 1;
+}
+
+// e:convertEncoding{from=..., to=..., source=...} — UTF-8 <-> Shift-JIS/CP932
+// conversion (HENPRI.exe 0x140129aef; system/adv/func.lua code_sjis/code_utf8).
+int LuaEngine::l_convertEncoding(lua_State *L) {
+    if (!lua_istable(L, 2)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    auto get_str = [&](const char *field) -> std::pair<bool, std::string> {
+        lua_getfield(L, 2, field);
+        size_t len = 0;
+        const char *s = lua_tolstring(L, -1, &len);
+        std::string out = s ? std::string(s, len) : std::string();
+        const bool ok = s != nullptr;
+        lua_pop(L, 1);
+        return {ok, std::move(out)};
+    };
+    const auto [has_src, source] = get_str("source");
+    if (!has_src) {
+        lua_pushnil(L);
+        return 1;
+    }
+    auto norm = [](std::string s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            if (c == '-' || c == '_' || c == ' ') continue;
+            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        return out;
+    };
+    const std::string from = norm(get_str("from").second);
+    const std::string to = norm(get_str("to").second);
+    auto is_utf8 = [](const std::string &e) { return e == "utf8"; };
+    auto is_sjis = [](const std::string &e) {
+        return e == "sjis" || e == "shiftjis" || e == "cp932" ||
+               e == "ms932" || e == "windows31j";
+    };
+    std::string converted;
+    if (is_utf8(from) && is_sjis(to)) {
+        if (!Utf8ToShiftJis(source, converted)) converted = source;
+    } else if (is_sjis(from) && is_utf8(to)) {
+        if (!ShiftJisToUtf8(source, converted)) converted = source;
+    } else {
+        converted = source;
+    }
+    lua_pushlstring(L, converted.data(), converted.size());
     return 1;
 }
 
@@ -3143,14 +3284,34 @@ int LuaEngine::l_getScriptStack(lua_State *L) {
     lua_newtable(L);
     LuaEngine* self = Self(L);
     if (self && self->script_runner_) {
-        int i = 1;
-        for (const auto& entry : self->script_runner_->StackEntries()) {
+        const auto entries = self->script_runner_->StackEntries();
+        for (size_t idx = 0; idx < entries.size(); ++idx) {
+            const auto &entry = entries[idx];
             lua_newtable(L);
             lua_pushlstring(L, entry.file.data(), entry.file.size());
             lua_setfield(L, -2, "file");
             lua_pushinteger(L, static_cast<lua_Integer>(entry.index));
             lua_setfield(L, -2, "index");
-            lua_rawseti(L, -2, i++);
+            // HENPRI.exe 0x14013093c exposes reservedCommands on each stack
+            // frame (used by system/adv/func.lua releaseStack()).
+            lua_newtable(L);
+            if (idx + 1 == entries.size()) {
+                int r = 1;
+                for (const auto &queued : self->tag_queue_) {
+                    lua_newtable(L);
+                    lua_pushlstring(L, queued.first.data(), queued.first.size());
+                    lua_rawseti(L, -2, 1);
+                    lua_newtable(L);
+                    for (const auto &kv : queued.second) {
+                        lua_pushlstring(L, kv.second.data(), kv.second.size());
+                        lua_setfield(L, -2, kv.first.c_str());
+                    }
+                    lua_setfield(L, -2, "parameter");
+                    lua_rawseti(L, -2, r++);
+                }
+            }
+            lua_setfield(L, -2, "reservedCommands");
+            lua_rawseti(L, -2, static_cast<int>(idx + 1));
         }
     }
     return 1;
@@ -3161,9 +3322,10 @@ int LuaEngine::l_enqueueTag(lua_State *L) {
     LuaEngine *self = Self(L);
     if (!self || !lua_istable(L, 2)) return 0;
     lua_rawgeti(L, 2, 1);
-    const char *name = lua_tostring(L, -1);
+    const char *name_c = lua_tostring(L, -1);
+    if (!name_c) { lua_pop(L, 1); return 0; }
+    std::string name(name_c);
     lua_pop(L, 1);
-    if (!name) return 0;
     std::vector<std::pair<std::string, std::string>> attrs;
     lua_pushnil(L);
     while (lua_next(L, 2) != 0) {
@@ -3174,8 +3336,8 @@ int LuaEngine::l_enqueueTag(lua_State *L) {
         }
         lua_pop(L, 1);
     }
-    self->tag_queue_.emplace_back(name, std::move(attrs));
-    Log(kLogDebug, std::string("enqueueTag: ") + name);
+    Log(kLogDebug, "enqueueTag: " + name);
+    self->tag_queue_.emplace_back(std::move(name), std::move(attrs));
     return 0;
 }
 
@@ -3203,10 +3365,10 @@ int LuaEngine::l_include(lua_State *L) {
     PackManager *packs = static_cast<PackManager *>(lua_touserdata(L, -1));
     lua_pop(L, 1);
     const char *path = luaL_checkstring(L, 2);
-    const std::string resolved = self->ResolvePackPath(path);
+    const std::string resolved = self ? self->ResolvePackPath(path) : std::string(path);
 
     std::vector<uint8_t> bytes;
-    if (!packs->Read(resolved, bytes)) {
+    if (!packs || !packs->Read(resolved, bytes)) {
         Log(kLogWarn, "include: not found in packs: " + resolved);
         lua_pushnil(L);
         return 1;
@@ -3214,12 +3376,12 @@ int LuaEngine::l_include(lua_State *L) {
     const int top = lua_gettop(L);
     if (luaL_loadbuffer(L, reinterpret_cast<const char *>(bytes.data()), bytes.size(),
                         resolved.c_str()) != 0) {
-        Log(kLogError, std::string("include load error: ") + lua_tostring(L, -1));
+        Log(kLogError, std::string("include load error: ") + LuaErrorText(L));
         lua_pop(L, 1);
         return 0;
     }
     if (lua_pcall(L, 0, 0, 0) != 0) {
-        Log(kLogError, std::string("include run error: ") + lua_tostring(L, -1));
+        Log(kLogError, std::string("include run error: ") + LuaErrorText(L));
         lua_pop(L, 1);
     }
     lua_settop(L, top);
@@ -3277,17 +3439,19 @@ int LuaEngine::l_allkeyoff(lua_State *L) {
 
 bool LuaEngine::RunPackScript(const std::string &path, std::string *errorOut) {
     std::vector<uint8_t> bytes;
-    if (!packs_->Read(path, bytes)) {
+    if (!packs_ || !packs_->Read(path, bytes)) {
         if (errorOut) *errorOut = "not found: " + path;
         return false;
     }
     if (luaL_loadbuffer(L_, reinterpret_cast<const char *>(bytes.data()), bytes.size(),
                         path.c_str()) != 0) {
-        if (errorOut) *errorOut = lua_tostring(L_, -1);
+        if (errorOut) *errorOut = LuaErrorText(L_);
+        lua_pop(L_, 1);
         return false;
     }
     if (lua_pcall(L_, 0, 0, 0) != 0) {
-        if (errorOut) *errorOut = lua_tostring(L_, -1);
+        if (errorOut) *errorOut = LuaErrorText(L_);
+        lua_pop(L_, 1);
         return false;
     }
     return true;
@@ -3295,12 +3459,12 @@ bool LuaEngine::RunPackScript(const std::string &path, std::string *errorOut) {
 
 bool LuaEngine::DoString(const std::string &code, const std::string &chunk) {
     if (luaL_loadbuffer(L_, code.c_str(), code.size(), chunk.c_str()) != 0) {
-        Log(kLogError, std::string("lua load: ") + lua_tostring(L_, -1));
+        Log(kLogError, std::string("lua load: ") + LuaErrorText(L_));
         lua_pop(L_, 1);
         return false;
     }
     if (PCallTraceback(L_, 0, 0) != 0) {
-        Log(kLogError, std::string("lua exec: ") + lua_tostring(L_, -1));
+        Log(kLogError, std::string("lua exec: ") + LuaErrorText(L_));
         lua_pop(L_, 1);
         return false;
     }
@@ -3318,7 +3482,7 @@ bool LuaEngine::CallGlobalInternal(const std::string &fn, bool quiet) {
     lua_getglobal(L_, kBridgeTable);   // engine bridge passed as arg 1
     if (PCallTraceback(L_, 1, 0) != 0) {
         if (!quiet)
-            Log(kLogError, "calllua " + fn + ": " + lua_tostring(L_, -1));
+            Log(kLogError, "calllua " + fn + ": " + LuaErrorText(L_));
         lua_pop(L_, 1);
         return false;
     }
@@ -3357,7 +3521,7 @@ int LuaEngine::FilterTag(const std::string &tag,
         return 0;
     }
     if (PCallTraceback(L_, nargs, 1) != 0) {
-        Log(kLogError, "tag filter " + tag + ": " + std::string(lua_tostring(L_, -1)));
+        Log(kLogError, "tag filter " + tag + ": " + std::string(LuaErrorText(L_)));
         lua_pop(L_, 1);
         return 0; // allow on error
     }
@@ -3420,8 +3584,8 @@ bool LuaEngine::DispatchTag(const std::string &tag,
         lua_settable(L_, -3);
     }
     if (PCallTraceback(L_, 2, 0) != 0) {
-        Log(kLogError, "tag dispatch " + tag + ": " + lua_tostring(L_, -1));
-        lua_pop(L_, 1);
+        Log(kLogError, "tag dispatch " + tag + ": " + LuaErrorText(L_));
+        lua_pop(L_, 2); // pop error message and the e table
         return false;
     }
     lua_pop(L_, 1);                    // pop the e table

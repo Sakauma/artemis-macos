@@ -118,6 +118,7 @@ private:
     std::string ResolvePack(const std::string &data_dir,
                             const PackManager::FileProvider *provider = nullptr) const;
     int StageInt(const char *key, int fallback) const;
+    std::string StageString(const char *key, const char *fallback) const;
 
     std::unique_ptr<PackManager> packs_;
     Ini ini_;

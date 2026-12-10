@@ -50,6 +50,7 @@ bool ParseIetScript(const std::string &text, AsbScript *out);
 // Loaded-script cursor; the host (native_activity) executes each line.
 class AsbRunner {
 public:
+    AsbRunner();
     void SetPackSource(PackManager *packs) { packs_ = packs; }
     // Text .iet [lua] chunks are file initialization and run when the script
     // is loaded, before entry-label execution.
@@ -201,6 +202,9 @@ private:
     uint64_t event_entry_ = 0;
     uint64_t event_revision_ = 0;
     uint64_t flow_revision_ = 0;
+    bool asb_trace_ = false;
+    bool jump_trace_ = false;
+    bool stack_trace_ = false;
 };
 
 } // namespace artc

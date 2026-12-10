@@ -1,5 +1,7 @@
 #include "audio/audio_channels.h"
 #include "config/ini.h"
+#include "input/auto_read.h"
+#include "input/input_state.h"
 #include "pack/pack_manager.h"
 #include "script/lua_engine.h"
 #include "script/asb_parser.h"
@@ -1945,7 +1947,20 @@ int main(int argc, char** argv) {
           "unknown methods and unknown-signature startWind preserve once-only discovery; E15 remains unregistered");
     Check(emote.FindEmote("physics")->BaseFrame()==physics_frame,
           "frozen Lua skipToSync stub does not move the base clock");
-    Check(emote.DoString(R"(
+        Check(emote.DoString(R"(
+            local bad_calls = {
+                function() physics:fadeInTimeline(1, {}) end,
+                function() physics:fadeOutTimeline(1, {}) end,
+                function() physics:setVariable(1, 'not-a-num') end,
+                function() physics:setVariableDiff(1, 'not-a-num') end,
+                function() physics:contains('bad', 0) end,
+            }
+            for i, fn in ipairs(bad_calls) do
+                local ok = pcall(fn)
+                assert(not ok, 'expected arg error at #' .. i)
+            end
+        )", "emote longjmp pod safety"), "Emote C-mode luaL_check errors unwind cleanly without leaking C++ locals");
+        Check(emote.DoString(R"(
         physics:progress(30)
         assert(math.abs(physics:getVariable('partner')-5)<1e-9)
         assert(math.abs(physics:getTimelineBlendRatio('once')-0.625)<1e-9)
@@ -2252,6 +2267,81 @@ int main(int argc, char** argv) {
               "unsupported save preserves old slot bytes");
         scene.DeleteLayer("video");
         std::filesystem::remove_all(slot_dir);
+    }
+
+    // AutoReadTimer explicit active flag (elapsed > now on restore must not reset)
+    {
+        artc::AutoReadTimer t;
+        Check(t.Elapsed(100.0) < 0.0, "AutoReadTimer starts inactive");
+        t.Restore(100.0, 500.0); // elapsed 500ms > now 100ms (e.g. restored save)
+        Check(t.Elapsed(100.0) >= 499.0 && t.Elapsed(100.0) <= 501.0,
+              "AutoReadTimer stays active when elapsed > now");
+        Check(!t.Ready(150.0, 600.0, false), "AutoReadTimer waits until elapsed >= delay");
+        Check(t.Ready(200.0, 600.0, false), "AutoReadTimer fires once remaining delay elapses");
+        Check(t.Elapsed(150.0) >= 549.0 && t.Elapsed(150.0) <= 551.0,
+              "AutoReadTimer preserves restored elapsed across negative since_");
+    }
+
+    // InputState touch key 138 release-edge Decide & Override(1, 0) precedence
+    {
+        artc::InputState inp;
+        inp.Press(138);
+        Check(!inp.Query(1, artc::InputState::Decide),
+              "touch key 138 press does not fire Decide on down edge");
+        inp.EndFrame();
+        inp.Release(138);
+        Check(inp.Query(1, artc::InputState::Decide),
+              "touch key 138 fires Decide on release edge");
+        inp.Override(1, 0);
+        Check(!inp.Query(1, artc::InputState::Decide),
+              "Override(1, 0) blocks touch key 138 aliasing on key 1");
+    }
+
+    // TagPrint UTF-8 multi-byte overflow binary search + ruby preservation +
+    // inline [font] preserving existing layer size over fontdefault
+    {
+        artc::Compositor ov_comp;
+        artc::LuaEngine ov;
+        Check(ov.Init(&packs, ini, "windows", 1280, 720, &ov_comp), "lua init for print overflow");
+        // Inline [font color=...] must preserve active layer size over fontdefault.
+        Check(ov.DoString(R"(
+            e:tag{'fontdefault', face='font.ttf', size='20', width='400'}
+            e:tag{'chgmsg', id='inline_test'}
+            e:tag{'font', size='36', width='600'}
+            e:tag{'print', data='Normal '}
+            e:tag{'font', color='ff0000'}
+            e:tag{'var', name='t.ft', system='get_message_tags', id='inline_test', allfont='1'}
+            e:tag{'print', data='Red'}
+            e:tag{'/font'}
+            e:tag{'/chgmsg'}
+            assert(e:var('t.ft.0'):find('size,36', 1, true), 'inline font clobbered size: ' .. e:var('t.ft.0'))
+        )", "inline-font-preserves-size"),
+              "inline [font color=...] preserves layer size instead of reverting to fontdefault");
+        // Multi-byte UTF-8 overflow probe: headless mock height is 1.5*size (60),
+        // so height=40 exercises UTF-8 codepoint boundary binary search + clean
+        // overflow drop without splitting multi-byte chars or leaking ruby/spans.
+        Check(ov.DoString(R"(
+            e:tag{'chgmsg', id='ov'}
+            e:tag{'font', size='40', width='240', height='40', overflow='0'}
+            e:tag{'print', data='ああ'}
+            e:tag{'ruby', text='かんじ'}
+            e:tag{'print', data='漢字'}
+            e:tag{'/ruby'}
+            assert(e:var('s.overflowed') == '1')
+            e:tag{'/chgmsg'}
+        )", "utf8-ruby-overflow"),
+              "multi-byte UTF-8 print with ruby exercises overflow boundary search safely");
+        Check(ov.DoString(R"(
+            e:tag{'chgmsg', id='ov_ok'}
+            e:tag{'font', size='40', width='240', height='70', overflow='0'}
+            e:tag{'ruby', text='かんじ'}
+            e:tag{'print', data='漢字'}
+            e:tag{'/ruby'}
+            e:tag{'/chgmsg'}
+        )", "utf8-ruby-fits"),
+              "multi-byte UTF-8 print with ruby fits cleanly when height allows");
+        const auto ov_ok = ov_comp.GetLayerInfo("ov_ok");
+        Check(ov_ok.found && ov_ok.height <= 70.0f, "fitting ruby layer preserved");
     }
     Check(e3_private_pass,"Pass private nonloop fades exactly 20 frames once, without finishing globals or loops");
     std::cout << "audio channels and wait regressions passed\n";

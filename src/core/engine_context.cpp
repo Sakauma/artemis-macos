@@ -71,12 +71,23 @@ std::string EngineContext::ResolvePack(const std::string &data_dir,
     return packs.front();
 }
 
-// Stage size lives in the ANDROID section on every tested title; WINDOWS is
-// the historical fallback.
+// Match the target OS section first (unmodified Windows system.ini defines
+// [WINDOWS] 1600x900 alongside [ANDROID] 1280x720), falling back to the
+// sibling section when only one is present.
 int EngineContext::StageInt(const char *key, int fallback) const {
-    int v = ini_.GetInt("ANDROID", key, 0);
-    if (v <= 0) v = ini_.GetInt("WINDOWS", key, 0);
+    const char *primary = (os_id_ == "windows") ? "WINDOWS" : "ANDROID";
+    const char *secondary = (os_id_ == "windows") ? "ANDROID" : "WINDOWS";
+    int v = ini_.GetInt(primary, key, 0);
+    if (v <= 0) v = ini_.GetInt(secondary, key, 0);
     return v > 0 ? v : fallback;
+}
+
+std::string EngineContext::StageString(const char *key, const char *fallback) const {
+    const char *primary = (os_id_ == "windows") ? "WINDOWS" : "ANDROID";
+    const char *secondary = (os_id_ == "windows") ? "ANDROID" : "WINDOWS";
+    std::string v = ini_.Get(primary, key);
+    if (v.empty()) v = ini_.Get(secondary, key);
+    return v.empty() ? std::string(fallback ? fallback : "") : v;
 }
 
 bool EngineContext::Open(const std::string &data_dir, const std::string &os_id,
@@ -118,6 +129,24 @@ bool EngineContext::Open(const std::string &data_dir, const std::string &os_id,
     std::vector<uint8_t> ini_bytes;
     if (packs_->Read("system.ini", ini_bytes))
         ini_.Parse(std::string(ini_bytes.begin(), ini_bytes.end()));
+    if (save_dir.empty()) {
+        // Honor system.ini SAVEPATH (HENPRI.exe 0x14009a169) only when the host
+        // did not supply an explicit save directory, and reject absolute or
+        // parent-traversal values so a pack cannot redirect writes outside the
+        // game folder.
+        std::string sp = StageString("SAVEPATH", "");
+        for (char &c : sp) if (c == '\\') c = '/';
+        if (!sp.empty() && sp[0] != '/' && sp.find(':') == std::string::npos &&
+            sp.find('\0') == std::string::npos) {
+            fs::path rel(sp);
+            bool safe = !rel.is_absolute();
+            for (const auto &part : rel) {
+                if (part == "..") { safe = false; break; }
+            }
+            if (safe)
+                save_dir_ = (fs::path(pack).parent_path() / rel).lexically_normal().string();
+        }
+    }
     audio_ = audio_factory_ ? audio_factory_() : std::make_unique<Audio>();
     audio_->Init(packs_.get());
     sounds_ = std::make_unique<AudioChannels>(*audio_);
@@ -179,15 +208,20 @@ bool EngineContext::BootFramework(bool drain_boot_queue) {
         if (!boot_runner->Return()) boot_runner->Halt();
     });
 
+    std::string boot_script = StageString("BOOT", "system/first.iet");
+    for (char &c : boot_script) if (c == '\\') c = '/';
+    while (!boot_script.empty() && boot_script.front() == '/') boot_script.erase(boot_script.begin());
+    if (boot_script.empty()) boot_script = "system/first.iet";
+
     IetRunner iet(packs_.get(), lua_.get());
-    if (!iet.Run("system/first.iet")) {
-        Log(kLogError, "engine: system/first.iet missing; boot aborted");
+    if (!iet.Run(boot_script)) {
+        Log(kLogError, "engine: " + boot_script + " missing; boot aborted");
         return false;
     }
     // Park the script runner on the boot script so bare-label tags queued by
-    // the boot chain resolve in first.iet (see AsbRunner::LoadBootAnchor). A
+    // the boot chain resolve in the boot script (see AsbRunner::LoadBootAnchor). A
     // queued transfer may already have loaded another script — keep that one.
-    if (!runner_->Loaded()) runner_->LoadBootAnchor("system/first.iet");
+    if (!runner_->Loaded()) runner_->LoadBootAnchor(boot_script);
     // CLI harness order: drain the boot jumps before the frame-loop handlers
     // exist (the estag03 "call" is user-triggered and is not queued here).
     if (drain_boot_queue) {

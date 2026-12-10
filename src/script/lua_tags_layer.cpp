@@ -401,7 +401,8 @@ void LuaEngine::SliderDragTo(const std::string &id, float x, float y) {
     st.value = value;
     PositionSliderKnob(st);
     // The widget does not write the variable: the script's onslide(int) does.
-    if (!st.onslide.empty()) CallIntFunction(st.onslide, value, true);
+    const std::string onslide = st.onslide;
+    if (!onslide.empty()) CallIntFunction(onslide, value, true);
 }
 
 bool LuaEngine::SliderHit(float x, float y, std::string *id) const {
@@ -508,8 +509,11 @@ bool LuaEngine::TagHide(const std::string &tag, TagAttrs &m) {
     hidden_ = true;
     hide_waiting_ = true;
     const auto it = named_events_.find("onhidein");
-    static const std::vector<std::pair<std::string, std::string>> kEmpty;
-    FireTagEvent("setonhidein", it == named_events_.end() ? kEmpty : it->second);
+    const std::vector<std::pair<std::string, std::string>> attrs =
+        it == named_events_.end()
+            ? std::vector<std::pair<std::string, std::string>>{}
+            : it->second;
+    FireTagEvent("setonhidein", attrs);
     return true;
 }
 
@@ -523,8 +527,11 @@ bool LuaEngine::NotifyHideToggle() {
     hidden_ = false;
     hide_waiting_ = false;
     const auto it = named_events_.find("onhideout");
-    static const std::vector<std::pair<std::string, std::string>> kEmpty;
-    FireTagEvent("setonhideout", it == named_events_.end() ? kEmpty : it->second);
+    const std::vector<std::pair<std::string, std::string>> attrs =
+        it == named_events_.end()
+            ? std::vector<std::pair<std::string, std::string>>{}
+            : it->second;
+    FireTagEvent("setonhideout", attrs);
     return true;
 }
 

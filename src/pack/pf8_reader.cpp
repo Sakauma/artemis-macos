@@ -1,11 +1,18 @@
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
 #include "pack/pf8_reader.h"
 #include "pack/sha1.h"
 #include "util/byteutil.h"
 #include "util/encoding.h"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace artc {
@@ -17,6 +24,7 @@ void Pf8Reader::Close() {
         ::close(fd_);
         fd_ = -1;
     }
+    file_size_ = 0;
     entries_.clear();
     index_.clear();
 }
@@ -27,11 +35,14 @@ void Pf8Reader::Close() {
 bool Pf8Reader::ReadAt(uint64_t offset, void *buf, size_t len) const {
     if (len == 0) return true;
     if (fd_ < 0) return false;
+    const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (offset > max_off || static_cast<uint64_t>(len) > max_off - offset) return false;
     auto *p = static_cast<uint8_t *>(buf);
     size_t done = 0;
     while (done < len) {
         const ssize_t n = ::pread(fd_, p + done, len - done,
                                   static_cast<off_t>(offset + done));
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         done += static_cast<size_t>(n);
     }
@@ -52,6 +63,13 @@ bool Pf8Reader::OpenFd(const std::string &path, int fd,
     encrypted_ = true;
 
     fd_ = fd;
+
+    struct stat st{};
+    if (::fstat(fd_, &st) != 0 || st.st_size < 11) {
+        Close();
+        return false;
+    }
+    file_size_ = static_cast<uint64_t>(st.st_size);
 
     uint8_t header[11];
     if (!ReadAt(0, header, sizeof(header)) ||
@@ -75,9 +93,19 @@ bool Pf8Reader::OpenFd(const std::string &path, int fd,
     const uint32_t index_size = rd32(header + 3);
     const uint32_t file_count = rd32(header + 7);
 
+    // Cap index_size against both the actual file size and a 256 MiB ceiling
+    // so a malformed header cannot trigger multi-GB allocation.
+    constexpr uint64_t kMaxIndexBytes = 256ull * 1024ull * 1024ull;
+    if (index_size <= 4u ||
+        static_cast<uint64_t>(index_size) > file_size_ - 7u ||
+        static_cast<uint64_t>(index_size) > kMaxIndexBytes) {
+        Close();
+        return false;
+    }
+
     // Auto key derivation: SHA1 over the hashed region [7, 7 + index_size).
     if (encrypted_ && key_.empty()) {
-        std::vector<uint8_t> hashed(index_size);
+        std::vector<uint8_t> hashed(static_cast<size_t>(index_size));
         if (!ReadAt(7, hashed.data(), hashed.size())) {
             Close();
             return false;
@@ -86,18 +114,20 @@ bool Pf8Reader::OpenFd(const std::string &path, int fd,
         Sha1(hashed.data(), hashed.size(), key_.data());
     }
 
-    // Record table: [11, 7 + index_size)
-    const long table_bytes = static_cast<long>(index_size) - 4;
-    if (table_bytes <= 0) {
-        Close();
-        return false;
-    }
+    // Record table: [11, 7 + index_size). Each record is at least 16 bytes
+    // (name_len + pad + offset + size), bounding real entry counts.
+    const size_t table_bytes = static_cast<size_t>(index_size - 4u);
     std::vector<uint8_t> table(table_bytes);
     if (!ReadAt(11, table.data(), table.size())) {
         Close();
         return false;
     }
 
+    const size_t max_entries = table_bytes / 16u;
+    if (file_count > max_entries) {
+        Close();
+        return false;
+    }
     entries_.reserve(file_count);
     index_.reserve(file_count);
     size_t pos = 0;
@@ -107,7 +137,7 @@ bool Pf8Reader::OpenFd(const std::string &path, int fd,
                                  (static_cast<uint32_t>(table[pos + 2]) << 16) |
                                  (static_cast<uint32_t>(table[pos + 3]) << 24);
         pos += 4;
-        if (pos + name_len + 12 > table.size()) break;
+        if (table.size() - pos < 12 || name_len > table.size() - pos - 12) break;
         Pf8Entry e;
         e.name.assign(reinterpret_cast<const char *>(table.data()) + pos, name_len);
         pos += name_len;
@@ -138,7 +168,7 @@ bool Pf8Reader::Find(const std::string &name, Pf8Entry &out) const {
     // Shift_JIS fallback: a UTF-8 query against a CP932-named container.
     std::string cp932;
     if (Utf8ToShiftJis(name, cp932)) {
-        const std::string want2 = NormalizeLookupKey(cp932);
+        const std::string want2 = NormalizeLookupKeyCp932(cp932);
         if (want2 != want) {
             const auto it2 = index_.find(want2);
             if (it2 != index_.end()) { out = entries_[it2->second]; return true; }
@@ -159,6 +189,10 @@ void Pf8Reader::DecryptRange(uint8_t *data, size_t len, uint64_t offset) const {
 
 bool Pf8Reader::Read(const Pf8Entry &e, std::vector<uint8_t> &out) const {
     if (e.offset == 0 || e.size == 0) { out.clear(); return true; } // empty entry
+    if (e.offset > file_size_ || e.size > file_size_ - e.offset) {
+        out.clear();
+        return false;
+    }
     out.resize(e.size);
     if (!ReadAt(e.offset, out.data(), out.size())) {
         out.clear();
@@ -173,6 +207,7 @@ bool Pf8Reader::ReadRange(const Pf8Entry &e, uint64_t offset, size_t len,
     out.clear();
     if (e.offset == 0 || e.size == 0 || len == 0) return true;
     if (offset >= e.size) return false;
+    if (e.offset > file_size_ || e.size > file_size_ - e.offset) return false;
     const size_t avail = static_cast<size_t>(e.size - offset);
     const size_t want = len < avail ? len : avail;
     out.resize(want);
