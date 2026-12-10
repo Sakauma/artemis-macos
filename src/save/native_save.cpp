@@ -19,12 +19,17 @@ struct Reader {
         return data[pos++];
     }
     uint32_t Count() {auto n=U32();if(n>kMaxCount)throw std::runtime_error("native save count too large");return n;}
+    void RequireItems(uint32_t count, size_t min_bytes, const char* msg) const {
+        if (min_bytes > 0 && count > (end - pos) / min_bytes)
+            throw std::runtime_error(msg);
+    }
     std::string String() {
         const auto n=U32();if(n>end-pos)throw std::runtime_error("truncated native save string");
         std::string s(reinterpret_cast<const char*>(data.data()+pos),n);pos+=n;return s;
     }
     std::map<std::string,std::string> Strings() {
         std::map<std::string,std::string> r;const auto n=Count();
+        RequireItems(n, 8, "truncated native save string map");
         for(uint32_t i=0;i<n;++i){auto key=String();auto value=String();
             if(!r.emplace(std::move(key),std::move(value)).second)throw std::runtime_error("duplicate native save key");}
         return r;
@@ -63,8 +68,10 @@ struct Archive {
         Reader tail{data,data.size()-4,data.size()};directory=tail.U32();
         if(directory>data.size()-8)throw std::runtime_error("invalid BOWS directory offset");
         Reader r{data,directory,data.size()-4};const auto count=r.Count();
+        r.RequireItems(count,8,"truncated BOWS directory");
         for(uint32_t i=0;i<count;++i) {
             const auto start=r.U32(),nfields=r.Count();
+            r.RequireItems(nfields,8,"truncated BOWS object directory");
             if(start>directory || objects.count(start))throw std::runtime_error("invalid BOWS object offset");
             auto& fields=objects[start];
             for(uint32_t j=0;j<nfields;++j) {
@@ -95,10 +102,13 @@ struct Archive {
     std::map<std::string,std::vector<SavedCommand>> Commands(uint32_t field) const {
         auto r=Field(0,field,directory);std::map<std::string,std::vector<SavedCommand>> result;
         const auto n=r.Count();size_t total=0;
+        r.RequireItems(n,8,"truncated saved command sets");
         for(uint32_t i=0;i<n;++i) {
             auto id=r.String();if(result.count(id))throw std::runtime_error("duplicate saved layer");
             auto& commands=result[id];auto count=r.Count();total+=count;
             if(total>kMaxCount)throw std::runtime_error("too many saved commands");
+            r.RequireItems(count,12,"truncated saved commands");
+            commands.reserve(count);
             for(uint32_t j=0;j<count;++j)commands.push_back(r.Command());
         }
         r.End();return result;
@@ -107,11 +117,17 @@ struct Archive {
 
 // CCaret / Command readers shared by root fields 3 (current caret) and 4
 // (return stack). Layouts: notes/bows-vm-fields.md §6/§7/§8.
+// Minimum wire size of one serialized NativeCaret:
+//   state(4) + prev_state(4) + file_len(4) + line(4) + children_count(4) +
+//   cmd.line(4) + cmd.name_len(4) + cmd.attrs_count(4) = 32 bytes.
+constexpr size_t kMinCaretBytes = 32;
+
 NativeCommand ReadNativeCommand(Reader& r) {
     NativeCommand command;
     command.line=r.U32();
     command.name=r.String();
     const auto n=r.Count();
+    r.RequireItems(n,8,"truncated native command attributes");
     for(uint32_t i=0;i<n;++i) {
         auto key=r.String();
         auto value=r.String();
@@ -121,36 +137,41 @@ NativeCommand ReadNativeCommand(Reader& r) {
     return command;
 }
 
-NativeCaret ReadNativeCaret(Reader& r,unsigned depth) {
+NativeCaret ReadNativeCaret(Reader& r,unsigned depth,size_t& total_carets) {
     if(depth>16)throw std::runtime_error("native caret nesting too deep");
+    if(++total_carets>kMaxCount)throw std::runtime_error("too many native carets");
     NativeCaret caret;
     caret.state=r.U32();
     caret.prev_state=r.U32();
     caret.file=r.String();
     caret.line=r.U32();
     const auto children=r.Count();
+    r.RequireItems(children,kMinCaretBytes,"truncated native caret children");
     caret.children.reserve(children);
-    for(uint32_t i=0;i<children;++i)caret.children.push_back(ReadNativeCaret(r,depth+1));
+    for(uint32_t i=0;i<children;++i)caret.children.push_back(ReadNativeCaret(r,depth+1,total_carets));
     caret.command=ReadNativeCommand(r);
     return caret;
 }
 
 void DecodeNativeVm(Archive& a,NativeVmState& out) {
     std::optional<Reader> field;
+    size_t total_carets=0;
     if(a.TryField(0,3,a.directory,field)) {
-        out.current=ReadNativeCaret(*field,0);
+        out.current=ReadNativeCaret(*field,0,total_carets);
         field->End();
         out.has_current=true;
     }
     if(a.TryField(0,4,a.directory,field)) {
         const auto n=field->Count();
+        field->RequireItems(n,kMinCaretBytes,"truncated native caret stack");
         out.stack.reserve(n);
-        for(uint32_t i=0;i<n;++i)out.stack.push_back(ReadNativeCaret(*field,0));
+        for(uint32_t i=0;i<n;++i)out.stack.push_back(ReadNativeCaret(*field,0,total_carets));
         field->End();
         out.has_stack=true;
     }
     if(a.TryField(0,36,a.directory,field)) {
         const auto n=field->Count();
+        field->RequireItems(n,4,"truncated native macro stack");
         out.macros.reserve(n);
         for(uint32_t i=0;i<n;++i)out.macros.push_back(field->String());
         field->End();
@@ -161,14 +182,15 @@ void DecodeNativeVm(Archive& a,NativeVmState& out) {
         field->End();
         out.has_rclick=true;
     }
-    if(a.TryField(0,1,a.directory,field))out.automode=field->U8();
-    if(a.TryField(0,2,a.directory,field))out.skip=field->U8();
-    if(a.TryField(0,6,a.directory,field))out.rclick_allow=field->U8();
-    if(a.TryField(0,5,a.directory,field))out.autosave_mode=field->U32();
+    if(a.TryField(0,1,a.directory,field)){out.automode=field->U8();field->End();}
+    if(a.TryField(0,2,a.directory,field)){out.skip=field->U8();field->End();}
+    if(a.TryField(0,6,a.directory,field)){out.rclick_allow=field->U8();field->End();}
+    if(a.TryField(0,5,a.directory,field)){out.autosave_mode=field->U32();field->End();}
 }
 }
 namespace {
 // ---- native writer -------------------------------------------------------
+using DirObject = std::pair<size_t, std::vector<std::pair<uint32_t, size_t>>>;
 struct Writer {
     std::vector<uint8_t> data;
     void U32(uint32_t n) { for (int i = 0; i < 4; ++i) { data.push_back(uint8_t(n & 255)); n >>= 8; } }
@@ -183,34 +205,57 @@ struct Writer {
     size_t size() const { return data.size(); }
 };
 
-void PutCommands(Writer &w, const std::map<std::string, std::vector<SavedCommand>> &sets) {
+void PutSavedCommand(Writer &w, const SavedCommand &c, std::vector<DirObject> &objs) {
+    const size_t start = w.size();
+    const size_t f2 = start;
+    w.U32(0xFFFFFFFFu); // source line (HENPRI.exe uses -1 for synthesized commands)
+    const size_t f3 = w.size();
+    w.Str(c.name);
+    const size_t f4 = w.size();
+    w.Strings(c.attrs);
+    objs.push_back({start, {{2, f2}, {3, f3}, {4, f4}}});
+}
+
+void PutCommands(Writer &w, const std::map<std::string, std::vector<SavedCommand>> &sets,
+                 std::vector<DirObject> &objs) {
     w.U32(uint32_t(sets.size()));
     for (const auto &kv : sets) {
         w.Str(kv.first);
         w.U32(uint32_t(kv.second.size()));
-        for (const auto &c : kv.second) {
-            w.U32(0);            // source line (the decoder ignores it)
-            w.Str(c.name);
-            w.Strings(c.attrs);
-        }
+        for (const auto &c : kv.second) PutSavedCommand(w, c, objs);
     }
 }
 
-void PutNativeCommand(Writer &w, const NativeCommand &command) {
+void PutNativeCommand(Writer &w, const NativeCommand &command, std::vector<DirObject> &objs) {
+    const size_t start = w.size();
+    const size_t f2 = start;
     w.U32(command.line);
+    const size_t f3 = w.size();
     w.Str(command.name);
+    const size_t f4 = w.size();
     w.U32(uint32_t(command.attrs.size()));
     for (const auto &kv : command.attrs) { w.Str(kv.first); w.Str(kv.second); }
+    objs.push_back({start, {{2, f2}, {3, f3}, {4, f4}}});
 }
 
-void PutNativeCaret(Writer &w, const NativeCaret &caret) {
+void PutNativeCaret(Writer &w, const NativeCaret &caret, std::vector<DirObject> &objs) {
+    const size_t start = w.size();
+    const size_t obj_idx = objs.size();
+    objs.push_back({start, {}});
+    const size_t f1 = w.size();
     w.U32(caret.state);
+    const size_t f2 = w.size();
     w.U32(caret.prev_state);
+    const size_t f3 = w.size();
     w.Str(caret.file);
+    const size_t f4 = w.size();
     w.U32(caret.line);
+    const size_t f6 = w.size();
     w.U32(uint32_t(caret.children.size()));
-    for (const auto &child : caret.children) PutNativeCaret(w, child);
-    PutNativeCommand(w, caret.command);
+    for (const auto &child : caret.children) PutNativeCaret(w, child, objs);
+    const size_t f8 = w.size();
+    PutNativeCommand(w, caret.command, objs);
+    objs[obj_idx].second = {{1, f1}, {2, f2}, {3, f3}, {4, f4}, {6, f6}, {8, f8}};
 }
 
 void PutDirectory(Writer &w,
@@ -264,61 +309,74 @@ bool EncodeNativeSave(const NativeSave &save, std::vector<uint8_t> &out,
             layer_sets[id == c.attrs.end() ? "0" : id->second].push_back(c);
         }
     }
-    Writer text, layers, bank;
-    PutCommands(text, save.text);
-    PutCommands(layers, layer_sets);
-    bank.Strings(save.variables);
-    const size_t text_off = 0;
-    const size_t layers_off = text.size();
-    const size_t bank_off = layers_off + layers.size();
+    // Emit root fields and sub-object directory entries in HENPRI.exe
+    // 0x1401403f0's exact ascending deserialization order so its FIFO
+    // CSerializer sub-object deque matches every BeginReadField(..., 1) call:
+    //   [1, 2, 36, 3, 4, 6, 51, 5], 24, 26, 30, [200]
     Writer body;
-    body.data.insert(body.data.end(), text.data.begin(), text.data.end());
-    body.data.insert(body.data.end(), layers.data.begin(), layers.data.end());
-    body.data.insert(body.data.end(), bank.data.begin(), bank.data.end());
-    // Script-VM fields (root ids 1/2/3/4/5/6/36/51). They are only emitted
-    // when the caller supplied VM state, so existing native-save callers keep
-    // the exact previous byte layout.
-    std::vector<std::pair<uint32_t, size_t>> vm_fields;
+    std::vector<DirObject> objects;
+    objects.push_back({0, {}});
+    std::vector<std::pair<uint32_t, size_t>> root_fields;
+
     const NativeVmState &vm = save.vm;
     if (vm.has_current || vm.has_stack || vm.has_macros || vm.has_rclick) {
-        if (vm.has_current) {
-            vm_fields.push_back({3, body.size()});
-            PutNativeCaret(body, vm.current);
-        }
-        if (vm.has_stack) {
-            vm_fields.push_back({4, body.size()});
-            body.U32(uint32_t(vm.stack.size()));
-            for (const auto &caret : vm.stack) PutNativeCaret(body, caret);
-        }
+        root_fields.push_back({1, body.size()});
+        body.data.push_back(vm.automode);
+        root_fields.push_back({2, body.size()});
+        body.data.push_back(vm.skip);
         if (vm.has_macros) {
-            vm_fields.push_back({36, body.size()});
+            root_fields.push_back({36, body.size()});
             body.U32(uint32_t(vm.macros.size()));
             for (const auto &macro : vm.macros) body.Str(macro);
         }
+        if (vm.has_current) {
+            root_fields.push_back({3, body.size()});
+            PutNativeCaret(body, vm.current, objects);
+        }
+        if (vm.has_stack) {
+            root_fields.push_back({4, body.size()});
+            body.U32(uint32_t(vm.stack.size()));
+            for (const auto &caret : vm.stack) PutNativeCaret(body, caret, objects);
+        }
+        root_fields.push_back({6, body.size()});
+        body.data.push_back(vm.rclick_allow);
         if (vm.has_rclick) {
-            vm_fields.push_back({51, body.size()});
+            root_fields.push_back({51, body.size()});
             body.Str(vm.rclick_script);
         }
-        vm_fields.push_back({1, body.size()});
-        body.data.push_back(vm.automode);
-        vm_fields.push_back({2, body.size()});
-        body.data.push_back(vm.skip);
-        vm_fields.push_back({6, body.size()});
-        body.data.push_back(vm.rclick_allow);
-        vm_fields.push_back({5, body.size()});
+        root_fields.push_back({5, body.size()});
         body.U32(vm.autosave_mode);
     }
+
+    root_fields.push_back({24, body.size()});
+    PutCommands(body, save.text, objects);
+    root_fields.push_back({26, body.size()});
+    PutCommands(body, layer_sets, objects);
+
+    // Variable bank (root field 30): sub-object {1: prefix flags, 2: vars, 3: scopes}.
+    const size_t bank_off = body.size();
+    root_fields.push_back({30, bank_off});
+    const size_t bank_f1 = body.size();
+    body.U32(1);
+    body.data.push_back(0x27);
+    const size_t bank_f2 = body.size();
+    body.Strings(save.variables);
+    const size_t bank_f3 = body.size();
+    body.U32(1);
+    const size_t scope_off = body.size();
+    body.U32(0);
+    body.U32(0);
+    body.U32(0);
+    objects.push_back({bank_off, {{1, bank_f1}, {2, bank_f2}, {3, bank_f3}}});
+    objects.push_back({scope_off, {{1, scope_off}, {2, scope_off + 4}, {3, scope_off + 8}}});
+
     if (save.has_sidecar) {
-        vm_fields.push_back({kNativeSidecarField, body.size()});
+        root_fields.push_back({kNativeSidecarField, body.size()});
         body.data.insert(body.data.end(), save.sidecar.begin(), save.sidecar.end());
     }
+
+    objects[0].second = std::move(root_fields);
     const size_t directory = body.size();
-    std::vector<std::pair<uint32_t, size_t>> root_fields{
-        {24, text_off}, {26, layers_off}, {30, bank_off}};
-    root_fields.insert(root_fields.end(), vm_fields.begin(), vm_fields.end());
-    std::vector<std::pair<size_t, std::vector<std::pair<uint32_t, size_t>>>> objects{
-        {0, root_fields},
-        {bank_off, {{2, bank_off}}}};
     PutDirectory(body, objects);
     body.U32(uint32_t(directory));
     return WrapNative("BOWS", body, out, error);
@@ -384,9 +442,11 @@ bool DecodeNativeGlobals(const std::vector<uint8_t>& file,NativeGlobals& out,std
         for(const auto& v:next.variables)
             if(v.first.rfind("g.",0)!=0)throw std::runtime_error("non-global variable in BOWG bank");
         auto lines=a.Field(0,1,a.directory);const auto count=lines.Count();size_t total=0;
+        lines.RequireItems(count,8,"truncated BOWG read-line index");
         for(uint32_t i=0;i<count;++i) {
             auto file=lines.String();const auto n=lines.Count();total+=n;
             if(total>kMaxCount || next.read_lines.count(file))throw std::runtime_error("invalid BOWG read-line set");
+            lines.RequireItems(n,4,"truncated BOWG read-line set");
             auto& entries=next.read_lines[file];entries.reserve(n);
             for(uint32_t j=0;j<n;++j)entries.push_back(lines.U32());
         }

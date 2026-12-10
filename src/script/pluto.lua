@@ -51,7 +51,13 @@ function pluto.persist(perm, value)
       emitted[id] = true
       stmts[#stmts + 1] = id .. " = {}"
       for k, vv in pairs(v) do
-        stmts[#stmts + 1] = id .. "[" .. emit(k) .. "] = " .. emit(vv)
+        -- evaluate children FIRST: emit() appends their definition lines.
+        -- Appending the parent assignment with a precomputed #stmts index
+        -- would overwrite the just-appended child definition (the bug that
+        -- dropped empty nested tables such as conf.keys from saves).
+        local ek = emit(k)
+        local ev = emit(vv)
+        stmts[#stmts + 1] = id .. "[" .. ek .. "] = " .. ev
       end
       return id
     end
@@ -64,8 +70,10 @@ end
 
 function pluto.unpersist(perm, str)
   if type(str) ~= "string" or str == "" then return nil end
+  if str:byte(1) == 27 then return nil, "binary bytecode forbidden" end
   local chunk, err = loadstring(str)
   if not chunk then return nil, err end
+  setfenv(chunk, {})
   return chunk()
 end
 
