@@ -237,6 +237,124 @@ int main() {
     }
 
     ctx.Shutdown();
+
+    // Multi-.pfs pack resolution priority:
+    //   1) root.pfs
+    //   2) <dirname>.pfs (case-insensitive, even with trailing slash)
+    //   3) .pfs containing system.ini
+    //   4) loose-files-only directory with system.ini (no .pfs)
+    auto write_named = [](const fs::path &dir, const std::string &name,
+                          const std::vector<FileSpec> &files) {
+        const auto bytes = BuildPack(files);
+        std::ofstream out(dir / name, std::ios::binary);
+        out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    };
+    {
+        const auto dir_match = root / "MyGame";
+        fs::create_directories(dir_match);
+        write_named(dir_match, "a_voice.pfs", {{"voice/v1.ogg", "dummy"}});
+        write_named(dir_match, "b_other.pfs",
+                    {{"system.ini", "[WINDOWS]\nWIDTH=800\nHEIGHT=600\n"},
+                     {"system/first.iet", "*top\n[stop]\n"}});
+        write_named(dir_match, "mygame.pfs",
+                    {{"system.ini", "[WINDOWS]\nWIDTH=1280\nHEIGHT=800\nTITLE=DirMatch\n"},
+                     {"system/first.iet", "*top\n[stop]\n"}});
+        // Trailing slash must still extract basename "MyGame" -> mygame.pfs.
+        Check(ctx.Open(dir_match.string() + "/", "windows"),
+              "open multi-pfs directory with <dirname>.pfs");
+        Check(ctx.stageW() == 1280 && ctx.stageH() == 800,
+              "<dirname>.pfs beats alphabetically earlier packs");
+        Check(ctx.title() == "DirMatch", "read ASCII TITLE from system.ini");
+        ctx.Shutdown();
+        Check(ctx.title().empty(), "shutdown clears cached title");
+
+        // Adding root.pfs overrides <dirname>.pfs.
+        write_named(dir_match, "root.pfs",
+                    {{"system.ini", "[WINDOWS]\nWIDTH=1024\nHEIGHT=768\n"},
+                     {"system/first.iet", "*top\n[stop]\n"}});
+        Check(ctx.Open(dir_match.string(), "windows"), "open dir with both root.pfs and <dirname>.pfs");
+        Check(ctx.stageW() == 1024 && ctx.stageH() == 768, "root.pfs beats <dirname>.pfs");
+        ctx.Shutdown();
+    }
+    {
+        const auto ini_pick = root / "ReleaseBundle";
+        fs::create_directories(ini_pick);
+        write_named(ini_pick, "a_audio.pfs", {{"bgm/track.ogg", "dummy"}});
+        write_named(ini_pick, "z_main.pfs",
+                    {{"system.ini", "[WINDOWS]\nWIDTH=1440\nHEIGHT=810\n"},
+                     {"system/first.iet", "*top\n[stop]\n"}});
+        Check(ctx.Open(ini_pick.string(), "windows"),
+              "open multi-pfs directory without root.pfs or <dirname>.pfs");
+        Check(ctx.stageW() == 1440 && ctx.stageH() == 810,
+              "pack containing system.ini beats earlier asset-only pack");
+        ctx.Shutdown();
+    }
+    {
+        // Loose-files-only directory (no .pfs): mounts cleanly when system.ini exists.
+        const auto loose = root / "loose-game";
+        fs::create_directories(loose / "system");
+        {
+            std::ofstream secret(root / "outside.txt", std::ios::binary);
+            secret << "nope";
+        }
+        {
+            std::ofstream ini_out(loose / "system.ini", std::ios::binary);
+            // UTF-8 BOM + UTF-8 Japanese title.
+            ini_out << "\xEF\xBB\xBF[WINDOWS]\nWIDTH=960\nHEIGHT=540\n"
+                    << "SAVEPATH=savedata\nTITLE=\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88\xE4\xBD\x9C\xE5\x93\x81\n";
+        }
+        {
+            std::ofstream iet_out(loose / "system" / "first.iet", std::ios::binary);
+            iet_out << "[lua]\nloose_boot_marker=91\n[/lua]\n";
+        }
+        Check(ctx.Open(loose.string() + "/", "windows"),
+              "open loose-files-only directory with system.ini");
+        Check(ctx.packs().Packs().empty(), "loose directory mounts zero .pfs packs");
+        Check(ctx.stageW() == 960 && ctx.stageH() == 540, "loose directory reads system.ini dimensions");
+        Check(ctx.title() == "\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88\xE4\xBD\x9C\xE5\x93\x81",
+              "UTF-8 BOM system.ini TITLE parsed as UTF-8");
+        Check(ctx.saveDir() == (loose / "savedata").lexically_normal().string(),
+              "loose directory resolves relative SAVEPATH");
+        std::vector<uint8_t> escaped;
+        Check(!ctx.packs().Read("../outside.txt", escaped),
+              "loose directory rejects parent path traversal");
+        Check(ctx.Start(false) && ctx.BootFramework(), "boot loose-files-only directory");
+        Check(ctx.lua().DoString("assert(loose_boot_marker==91)", "loose-boot"),
+              "loose directory executes system/first.iet");
+        ctx.Shutdown();
+
+        // Empty directory with neither .pfs nor system.ini is rejected.
+        const auto empty_dir = root / "empty-dir";
+        fs::create_directories(empty_dir);
+        Check(!ctx.Open(empty_dir.string(), "windows"),
+              "empty directory without .pfs or system.ini fails to open");
+        Check(!ctx.Opened(), "failed loose open leaves context closed");
+    }
+    {
+        // Shift-JIS / CP932 system.ini TITLE conversion (both auto-detected and explicit CHARSET).
+        const auto sjis_auto = root / "sjis-title-auto";
+        fs::create_directories(sjis_auto);
+        // CP932 bytes for "テスト": 83 65 83 58 83 67
+        write(sjis_auto, {{"system.ini", "[WINDOWS]\nTITLE=\x83\x65\x83\x58\x83\x67\n"},
+                          {"system/first.iet", "*top\n[stop]\n"}});
+        Check(ctx.Open(sjis_auto.string(), "windows"), "open pack with CP932 TITLE (no CHARSET)");
+        Check(ctx.title() == "\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88",
+              "CP932 TITLE converts to UTF-8 automatically");
+        ctx.Shutdown();
+
+        const auto sjis_explicit = root / "sjis-title-explicit";
+        fs::create_directories(sjis_explicit);
+        write(sjis_explicit,
+              {{"system.ini", "[WINDOWS]\nCHARSET=Shift_JIS\nTITLE=\x83\x65\x83\x58\x83\x67\n"},
+               {"system/first.iet", "*top\n[stop]\n"}});
+        Check(ctx.Open(sjis_explicit.string(), "windows"),
+              "open pack with explicit Shift_JIS CHARSET");
+        Check(ctx.title() == "\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88",
+              "explicit Shift_JIS TITLE converts to UTF-8");
+        ctx.Shutdown();
+    }
+
+    ctx.Shutdown();
     fs::remove_all(root);
     return failures ? 1 : 0;
 }

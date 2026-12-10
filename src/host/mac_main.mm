@@ -71,8 +71,9 @@ constexpr int kKeyTap = 1;
 // "advance the text") is not bound to an action by this title's script, but
 // PgUp/PgDn are — the backlog opens on PgUp — so the wheel drives those.
 // The engine is a library, so the host must not hardcode a title: the name is
-// taken from ARTC_APP_NAME, else the game directory's basename, else "Artemis".
-// [caption] overrides the window title at runtime.
+// taken from --app-name, else ARTC_APP_NAME, else system.ini TITLE, else the
+// game directory's basename, else "Artemis". [caption] overrides the window
+// title at runtime.
 std::string g_app_name = "Artemis";
 static NSString *AppNameString() {
     return [NSString stringWithUTF8String:g_app_name.c_str()] ?: @"Artemis";
@@ -1109,8 +1110,13 @@ int KeyCodeForEvent(NSEvent *event) {
 // fixed; only the window size changes).
 std::string WindowPrefPath() {
     const char *home = std::getenv("HOME");
+    std::string folder = g_app_name;
+    for (char &c : folder) {
+        if (c == '/' || c == '\\' || c == ':' || c == '\0') c = '_';
+    }
+    if (folder.empty() || folder == "." || folder == "..") folder = "Artemis";
     return std::string(home ? home : ".") +
-           ("/Library/Application Support/" + g_app_name + "/window.txt").c_str();
+           "/Library/Application Support/" + folder + "/window.txt";
 }
 
 bool ReadWindowPref(int *w, int *h) {
@@ -1671,7 +1677,8 @@ int main(int argc, char **argv) {
         if (argc < 2 || std::strcmp(argv[1], "--help") == 0) {
             std::fprintf(stderr,
                          "usage: artemis-mac <game-dir|pack.pfs> [--os windows|android]\n"
-                         "  [--save-dir path] [--window WxH] [--frames N | --exit-at-frame N]\n"
+                         "  [--app-name name] [--save-dir path] [--window WxH]\n"
+                         "  [--frames N | --exit-at-frame N]\n"
                          "  [--tap x,y@frame]... [--key vk@frame]... [--hover x,y@frame]...\n"
                          "  [--flick x1,y1,x2,y2@frame]... [--calllua fn@frame]...\n"
                          "  [--savetag file.dat@frame]...\n"
@@ -1685,15 +1692,7 @@ int main(int argc, char **argv) {
             return argc < 2 ? 2 : 0;
         }
         std::string game_path = argv[1];
-        // Window/menu titles and the window-size preference folder follow the
-        // title being run, not a compiled-in name (ARTC_APP_NAME overrides).
-        if (const char *app = std::getenv("ARTC_APP_NAME"); app && *app) {
-            g_app_name = app;
-        } else {
-            std::string base = fs::path(game_path).filename().string();
-            if (base.empty()) base = fs::path(game_path).parent_path().filename().string();
-            if (!base.empty() && base != "." && base != "/") g_app_name = base;
-        }
+        std::string app_name_arg;
         std::string os = "windows";
         std::string save_dir;
         auto bad = [](const std::string &message) {
@@ -1703,8 +1702,8 @@ int main(int argc, char **argv) {
         if (game_path.rfind("--", 0) == 0) return bad("expected game path, got option: " + game_path);
         for (int i = 2; i < argc; ++i) {
             const std::string option = argv[i];
-            if (option != "--os" && option != "--save-dir" && option != "--window" &&
-                option != "--tap" &&
+            if (option != "--os" && option != "--app-name" && option != "--save-dir" &&
+                option != "--window" && option != "--tap" &&
                 option != "--key" && option != "--load-slot" && option != "--movie" &&
                 option != "--dump-layers" && option != "--ui-dump" &&
                 option != "--flick" && option != "--hover" && option != "--calllua" &&
@@ -1730,6 +1729,8 @@ int main(int argc, char **argv) {
             } else if (option == "--os") {
                 if (value != "windows" && value != "android") return bad("invalid --os: " + value);
                 os = value;
+            } else if (option == "--app-name") {
+                app_name_arg = value;
             } else if (option == "--save-dir") {
                 if (!save_dir.empty()) return bad("--save-dir may only be specified once");
                 save_dir = value;
@@ -1856,6 +1857,26 @@ int main(int argc, char **argv) {
             return 1;
         }
         g_engine = engine.get();
+
+        // Window/menu titles and window-size preference folder follow the title
+        // being run: --app-name > ARTC_APP_NAME > system.ini TITLE > dir name.
+        if (!app_name_arg.empty()) {
+            g_app_name = app_name_arg;
+        } else if (const char *app = std::getenv("ARTC_APP_NAME"); app && *app) {
+            g_app_name = app;
+        } else if (!engine->ctx->title().empty()) {
+            g_app_name = engine->ctx->title();
+        } else {
+            const fs::path gp(game_path);
+            std::string base = gp.filename().string();
+            if (base.empty()) base = gp.parent_path().filename().string();
+            if (base.size() > 4) {
+                std::string ext = base.substr(base.size() - 4);
+                for (char &c : ext) c = (char)std::tolower((unsigned char)c);
+                if (ext == ".pfs") base.resize(base.size() - 4);
+            }
+            if (!base.empty() && base != "." && base != "/") g_app_name = base;
+        }
 
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];

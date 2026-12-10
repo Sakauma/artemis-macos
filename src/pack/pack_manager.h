@@ -31,6 +31,11 @@ public:
     bool OpenChain(const std::string &base_path, const std::vector<uint8_t> &key,
                    const FileProvider &provider);
 
+    // Mount a loose-files-only directory containing `system.ini` (no .pfs
+    // archive). Preserves the same path-traversal checks as loose overrides.
+    bool OpenLooseDir(const std::string &dir);
+    bool OpenLooseDir(const std::string &dir, const FileProvider &provider);
+
     // Resolve a name across the chain (patch packs win). Returns the content.
     bool Read(const std::string &name, std::vector<uint8_t> &out) const;
     bool Exists(const std::string &name) const;

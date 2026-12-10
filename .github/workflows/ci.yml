@@ -65,6 +65,9 @@ jobs:
         run: |
           set -euo pipefail
           ctest --test-dir build --output-on-failure
+          ctest --test-dir build -N | grep -q 'artemis_doctor_regressions'
+          ctest --test-dir build -N | grep -q 'artemis_packager_regressions'
+          ctest --test-dir build -N | grep -q 'save_converter_regressions'
           if [ "${{ runner.os }}" = "macOS" ]; then
             # Ensure macOS CI never silently skips Apple audio or FFmpeg tests.
             ctest --test-dir build -N | grep -q 'apple_audio_regressions'
@@ -74,8 +77,13 @@ jobs:
       - name: Test emote validation harness
         run: PYTHONDONTWRITEBYTECODE=1 python3 tools/test_emote_validation.py -v
 
-      - name: Test Win <-> Mac save converter
-        run: PYTHONDONTWRITEBYTECODE=1 python3 tools/test_save_converter.py
+      - name: Test Artemis macOS toolkit (doctor, packager, save converter)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_artemis_doctor.py
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_artemis_packager.py
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_save_converter.py
 
       - name: Build and test embedded consumer (add_subdirectory)
         shell: bash
@@ -107,13 +115,15 @@ jobs:
           set -e
           test "$code" -eq 2
 
-      - name: Build the HENPRI player configuration (Apple Silicon, no game assets)
+      - name: Build the macOS player (Apple Silicon, universal & legacy wrappers, no game assets)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          bash tools/build-henpri-macos.sh
-          lipo build-henpri/artemis-mac -verify_arch arm64
+          bash tools/build-macos.sh --with-cli
+          lipo build-macos/artemis-mac -verify_arch arm64
+          lipo build-macos/artc -verify_arch arm64
+          bash tools/build-henpri-macos.sh --build-dir build-macos
 
   sanitizers:
     name: asan+ubsan (linux)
