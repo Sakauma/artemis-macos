@@ -103,7 +103,10 @@ std::string ReplaceCall(const std::string &src, const std::string &name,
             else if (src[j] == ')') { --depth; if (depth == 0) break; }
         }
         if (j >= src.size()) { out += src.substr(at + name.size()); return out; }
-        out += src.substr(i, j - i); // "(...args" without the closing paren
+        // Recursively translate nested calls inside the argument list (e.g.
+        // lerp(a, lerp(b, c, t), u) or saturate(saturate(x) + y)).
+        out += '(';
+        out += ReplaceCall(src.substr(i + 1, j - i - 1), name, replacement, extraArgs);
         if (!extraArgs.empty()) out += extraArgs;
         out += ')';
         pos = j + 1;
@@ -163,25 +166,74 @@ ParamInfo ParseParam(const std::string &text) {
     return p;
 }
 
+// Rewrite `return` statements ONLY inside the pixel-shader entry point body
+// (never touching helper functions).
+// - When `returns_color` is true (non-void `ps`), `return expr;` becomes
+//   `{ gl_FragColor = expr; return; }` so early returns actually exit main().
+// - When `returns_color` is false (`void ps` with an `out ... : COLOR` param),
+//   bare `return;` becomes `{ gl_FragColor = <out_var>; return; }`.
+std::string RewriteMainReturns(const std::string &body, bool returns_color,
+                               const std::string &out_color_var) {
+    auto is_ident = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    };
+    std::string out;
+    out.reserve(body.size() + 32);
+    size_t pos = 0;
+    while (pos < body.size()) {
+        const size_t at = body.find("return", pos);
+        if (at == std::string::npos) { out += body.substr(pos); break; }
+        const bool prev_ok = (at == 0) || !is_ident(body[at - 1]);
+        const size_t after = at + 6;
+        const bool next_ok = (after >= body.size()) || !is_ident(body[after]);
+        if (!prev_ok || !next_ok) {
+            out += body.substr(pos, after - pos);
+            pos = after;
+            continue;
+        }
+        const size_t semi = body.find(';', after);
+        if (semi == std::string::npos) { out += body.substr(pos); break; }
+        const std::string expr = Trim(body.substr(after, semi - after));
+        out += body.substr(pos, at - pos);
+        if (returns_color && !expr.empty()) {
+            out += "{ gl_FragColor = " + expr + "; return; }";
+        } else if (!returns_color && expr.empty() && !out_color_var.empty()) {
+            out += "{ gl_FragColor = " + out_color_var + "; return; }";
+        } else {
+            out += body.substr(at, semi - at + 1);
+        }
+        pos = semi + 1;
+    }
+    return out;
+}
+
 // Global parameter declarations become uniforms so the host can feed them from
 // lyprop attributes (`float width;` -> `uniform float width;`).
+// Track brace depth so local variable declarations inside helper functions
+// defined before `main()` are never mistakenly promoted to `uniform`.
 std::string PromoteGlobalsToUniforms(const std::string &globals) {
     static const std::regex scalar(
         R"(^\s*(vec[234]|float|int|bool|mat[234])\s+([A-Za-z_][A-Za-z0-9_]*\s*(\[[0-9]+\])?)\s*;\s*$)");
     std::string out;
     size_t pos = 0;
+    int brace_depth = 0;
     while (pos <= globals.size()) {
         const size_t eol = globals.find('\n', pos);
         const std::string line = globals.substr(pos, eol == std::string::npos
                                                           ? std::string::npos : eol - pos);
         const std::string trimmed = Trim(line);
         std::smatch m;
-        const bool is_uniform_decl = std::regex_match(trimmed, m, scalar) &&
+        const bool is_uniform_decl = brace_depth == 0 &&
+                                     std::regex_match(trimmed, m, scalar) &&
                                      trimmed.rfind("const ", 0) != 0 &&
                                      trimmed.rfind("uniform ", 0) != 0 &&
                                      trimmed.rfind("attribute ", 0) != 0 &&
                                      trimmed.rfind("varying ", 0) != 0;
         out += is_uniform_decl ? ("uniform " + trimmed + "\n") : (line + (eol == std::string::npos ? "" : "\n"));
+        for (char c : line) {
+            if (c == '{') ++brace_depth;
+            else if (c == '}' && brace_depth > 0) --brace_depth;
+        }
         if (eol == std::string::npos) break;
         pos = eol + 1;
     }
@@ -242,12 +294,14 @@ std::string TranslateHlslToGlsl(const std::string &source) {
     s = ReplaceWord(s, "fixed", "float");
 
     // 6) Entry point: `void ps(float2 uv0 : TEXCOORD0, ..., out vec4 result : COLOR0)`
-    //    becomes `void main()` with the varyings rebound and the colour output
-    //    written to gl_FragColor.
+    //    or `vec4 ps(...) : COLOR` becomes `void main()` with the varyings
+    //    rebound and returns inside `ps` rewritten to write `gl_FragColor`
+    //    (without disturbing `return` statements in helper functions).
     {
-        static const std::regex head(R"(\b(?:void|vec4)\s+ps\s*\()");
+        static const std::regex head(R"(\b(void|vec4)\s+ps\s*\()");
         std::smatch m;
         if (std::regex_search(s, m, head)) {
+            const bool returns_color = m[1].str() != "void";
             const size_t start = static_cast<size_t>(m.position());
             const size_t open = s.find('(', start);
             const size_t close = open == std::string::npos ? std::string::npos
@@ -258,6 +312,7 @@ std::string TranslateHlslToGlsl(const std::string &source) {
             if (close != std::string::npos && end != std::string::npos) {
                 const auto params = SplitParams(s.substr(open + 1, close - open - 1));
                 std::string prologue;
+                std::string out_color_var;
                 std::string epilogue;
                 for (const auto &text : params) {
                     const ParamInfo p = ParseParam(text);
@@ -265,6 +320,7 @@ std::string TranslateHlslToGlsl(const std::string &source) {
                     if (p.out) {
                         prologue += "    vec4 " + p.name + " = vec4(0.0);\n";
                         if (p.semantic.rfind("COLOR", 0) == 0 && epilogue.empty()) {
+                            out_color_var = p.name;
                             epilogue = "    gl_FragColor = " + p.name + ";\n";
                         }
                         continue;
@@ -277,7 +333,8 @@ std::string TranslateHlslToGlsl(const std::string &source) {
                         prologue += "    " + p.type + " " + p.name + " = " + p.type + "(0.0);\n";
                     }
                 }
-                std::string body = s.substr(brace + 1, end - brace - 1);
+                std::string body = RewriteMainReturns(
+                    s.substr(brace + 1, end - brace - 1), returns_color, out_color_var);
                 std::string replacement = "void main() {\n" + prologue + body;
                 if (!epilogue.empty()) replacement += epilogue;
                 replacement += "}\n";
@@ -308,10 +365,7 @@ std::string TranslateHlslToGlsl(const std::string &source) {
     s = ReplaceCall(s, "fmod", "mod", "");
     s = ReplaceCall(s, "atan2", "atan", "");
 
-    // 10) `return expr;` -> `gl_FragColor = expr;` (ps had a vec4 return).
-    s = std::regex_replace(s, std::regex(R"(\breturn\b)"), "gl_FragColor =");
-
-    // 11) The compositor's vertex stage publishes the two texture coordinates
+    // 10) The compositor's vertex stage publishes the two texture coordinates
     //     the Artemis pixel shaders expect.
     if (s.find("resultCoord0") != std::string::npos && s.find("varying vec2 resultCoord0") == std::string::npos)
         s = "varying vec2 resultCoord0;\n" + s;

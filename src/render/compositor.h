@@ -179,6 +179,8 @@ public:
     std::condition_variable decode_barrier_cv_;
     int decode_outstanding_ = 0;   // queued + running jobs (decode_mutex_)
     bool parallel_decode_ = false;
+    bool decode_mode_ready_ = false;
+    void EnsureDecodeMode();
     void EnsureDecodePool();
     void DecodeWorkerLoop();
     void WaitForDecodeBatch();
@@ -204,7 +206,8 @@ public:
     void SetDisplayScale(float s) { display_scale_ = s; }
     float DisplayScale() const { return display_scale_; }
     float RenderScale() const;
-    // Glyph raster multiple (ARTC_TEXT_SCALE overrides the display scale).
+    // Glyph raster multiple (ARTC_GLYPH_SCALE overrides the display scale;
+    // separate from ARTC_TEXT_SCALE which calibrates layout font sizing).
     float GlyphScale() const;
 
     // Debug: log every layer's geometry/visibility (host --dump-layers hook).
@@ -262,11 +265,24 @@ public:
     // equal keys share, and overwrite, one texture.
     uint32_t RenderStageMask(const std::string &key, const std::vector<std::string> &ids);
     uint32_t RenderStageMask(int key, const std::vector<std::string> &ids);
+    // Free the single stage-mask texture with exact `key` (no-op without GL).
+    void ReleaseStageMask(const std::string &key);
     // Free the mask textures whose key starts with `prefix` (no-op without GL).
     // Layers still pointing at them must be re-attached or cleared first.
     void ReleaseStageMasks(const std::string &prefix);
     // Attach (texture != 0) or clear (texture == 0) the stage mask of a layer.
     void SetLayerStageMask(const std::string &id, uint32_t texture);
+    // Allocation-free typed property setters for E-mote hot paths (only bump
+    // revision_ when a stored field actually changes).
+    void SetEmoteNodeProps(const std::string &id, bool visible);
+    void SetEmoteShapeProps(const std::string &id, float alpha_01, bool visible);
+    void SetEmotePartProps(const std::string &id, bool visible, float alpha_01,
+                           float grayscale, const std::string &blend, uint32_t multiply);
+    void SetEmoteContainerProps(const std::string &id, float left, float top,
+                                float rotate, float xscale_pct, float yscale_pct,
+                                float alpha_01, bool visible, bool reverse_x);
+    // O(1) indexed lookup for internal render subsystems (valid until next layer mutation).
+    const Layer *FindLayerById(std::string_view id) const;
     // Explicit same-Z owner-local extension (smaller = earlier/behind). Never
     // changes ordinary order or crosses an owner/ancestor effect group.
     void SetLayerPaint(const std::string &id, int paint);
@@ -289,6 +305,22 @@ public:
     // Load a TTF/OTF from the pack chain (font/xxx.ttf in game data).
     bool LoadFont(const std::string &file);
     bool FontReady() const { return font_ready_; }
+    // Per-span inline font overrides (UTF-8 byte range in base text).
+    struct TextSpan {
+        size_t start = 0, length = 0; // UTF-8 byte range [start, start+length) in base text
+        std::string face;             // empty = inherit layer face
+        float size = 0;               // <= 0 = inherit layer size
+        bool has_color = false;
+        uint32_t color = 0xFFFFFF;
+        int outline = -1;             // < 0 = inherit layer outline
+        bool has_outline_color = false;
+        uint32_t outline_color = 0;
+        int shadow = -1;              // < 0 = inherit layer shadow
+        bool has_shadow_color = false;
+        uint32_t shadow_color = 0;
+        bool has_kerning = false;
+        float kerning = 0;
+    };
     // Rasterize a UTF-8 string into a single RGBA texture and put it on a
     // layer (message-layer style). color = 0xRRGGBB. Returns false when no
     // font is loaded. An empty string clears the existing text texture.
@@ -296,6 +328,11 @@ public:
                  uint32_t color, float wrapWidth = 0,
                  const std::map<std::string, std::string>& style = {},
                  const std::vector<TextRuby>& ruby = {});
+    bool SetText(const std::string &id, const std::string &text, float size,
+                 uint32_t color, float wrapWidth,
+                 const std::map<std::string, std::string>& style,
+                 const std::vector<TextRuby>& ruby,
+                 const std::vector<TextSpan>& spans);
     void SetTextTween(const std::string& id, const std::map<std::string, std::string>& attrs);
     void SetMessageLayered(const std::string& id, bool layered);
     // [glyph homing=1] — move the glyph layer so its origin sits at the
@@ -503,7 +540,7 @@ private:
     // Index() also self-checks data pointer and size as a safety net.
     static constexpr uint32_t kNoLayer = ~0u;
     struct LayerIndex {
-        bool valid = false, owners_valid = false;
+        bool id_valid = false, parents_valid = false, owners_valid = false;
         const Layer* data = nullptr;
         size_t size = 0;
         uint32_t mask = 0;
@@ -518,8 +555,15 @@ private:
         uint32_t stamp = 0;
     };
     const LayerIndex& Index() const;
+    const LayerIndex& IdIndex() const;
     void RebuildLayerIndex() const;
-    void InvalidateLayerIndex() { layer_index_.valid = false; layer_index_.owners_valid = false; }
+    void RebuildLayerParents() const;
+    uint32_t PushLayer(Layer&& layer);
+    void InvalidateLayerIndex() {
+        layer_index_.id_valid = false;
+        layer_index_.parents_valid = false;
+        layer_index_.owners_valid = false;
+    }
     void InvalidateEmoteOwners() { layer_index_.owners_valid = false; }
     static uint32_t LookupIn(const LayerIndex& ix, const std::vector<Layer>& layers,
                              std::string_view id);
@@ -547,7 +591,7 @@ private:
     struct TransProgram {
         uint32_t program = 0;
         int a_pos = -1, a_uv = -1;
-        int u_screen = -1, u_tex = -1, u_rule = -1, u_t = -1, u_vague = -1, u_use_rule = -1;
+        int u_screen = -1, u_top_down = -1, u_tex = -1, u_rule = -1, u_t = -1, u_vague = -1, u_use_rule = -1;
     };
     struct Tween {
         std::string id;
@@ -648,11 +692,20 @@ private:
     std::function<void()> present_cb_;
     std::set<std::string> dumped_;   // one-shot rect dump
 
-    // font state (stbtt_fontinfo is heap-pimpl'd to keep this header lean)
-    std::vector<uint8_t> font_data_;
+    // font state (stbtt_fontinfo is heap-pimpl'd to keep this header lean).
+    // Loaded faces stay resident in font_cache_ with a stable face id so
+    // switching between CJK/Latin/italic faces reuses both the parsed face
+    // and its cached GlyphAtlas cells without re-reading multi-MB fonts.
+    struct CachedFont {
+        std::vector<uint8_t> data;
+        void *info = nullptr;
+        uint32_t generation = 0;
+    };
+    const CachedFont *LoadFontCached(const std::string &file);
+    void ClearFontCache();
+    std::unordered_map<std::string, CachedFont> font_cache_;
     std::string font_path_;
-    // Increments on every real font switch; part of the glyph atlas key so
-    // cells from different faces coexist instead of invalidating each other.
+    uint32_t next_font_generation_ = 1;
     uint32_t font_generation_ = 1;
     float display_scale_ = 1.0f;
     int scene_fbo_w_ = 0, scene_fbo_h_ = 0;
@@ -672,6 +725,7 @@ private:
     std::vector<float> draw_mesh_vertices_;
     std::map<size_t, uint32_t> glyph_page_textures_;
     std::map<size_t, uint64_t> glyph_page_uploaded_;
+    std::vector<uint8_t> glyph_upload_scratch_;
 };
 
 } // namespace artc

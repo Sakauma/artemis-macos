@@ -60,14 +60,52 @@ public:
     bool End(size_t depth,const LayerEffect& effect,uint32_t parent,bool parent_top_down,
              float opacity,const std::vector<std::pair<std::string,uint32_t>>& textures,const LayerCoverage& coverage={}, int parent_w = 0, int parent_h = 0, int stage_w = 0, int stage_h = 0);
 private:
-    struct Program { uint32_t gl=0;std::string source; };
+    struct UniformInfo {
+        std::string key;
+        std::vector<std::string> array_keys;
+        int location = -1;
+        int length = 0;
+        uint32_t type = 0;
+        int width = 1;
+        bool is_sampler = false;
+        bool is_int = false;
+        bool is_bool = false;
+        bool is_fore = false;
+        bool is_back = false;
+    };
+    struct Program {
+        uint32_t gl = 0;
+        std::string source;
+        int u_top_down = -1;
+        int u_alpha = -1;
+        int u_opacity = -1;
+        int u_color_multiply = -1;
+        int u_negative = -1;
+        int u_grayscale = -1;
+        int u_flip = -1;
+        int u_texture_fore = -1;
+        int u_artc_fore = -1;
+        int u_artc_mask = -1;
+        int u_artc_stage = -1;
+        int u_artc_inverse = -1;
+        int u_artc_rect = -1;
+        int u_artc_mask_size = -1;
+        int u_artc_clip = -1;
+        int u_artc_use_mask = -1;
+        int u_artc_mask_alpha = -1;
+        std::vector<UniformInfo> uniforms;
+    };
     struct Surface { uint32_t texture=0,fbo=0; };
     struct Group { Surface raw,fore,back,capture;int width=0,height=0; };
     std::map<std::string,Program> programs_;
     std::vector<Group> groups_;
-    uint32_t copy_=0,builtin_=0,white_=0,coverage_=0;
-    uint32_t Compile(const std::string& source,bool wrap);
+    Program copy_, builtin_, coverage_;
+    uint32_t white_=0;
+    int max_texture_units_=0;
+    std::vector<float> float_scratch_;
+    std::vector<int> int_scratch_;
+    bool CompileProgram(Program& out,const std::string& source,bool wrap,bool is_builtin=false);
     bool Allocate(Group& group,int width,int height);
-    void Quad(uint32_t program,const Surface& target,int width,int height,bool top_down);
+    void Quad(const Program& program,const Surface& target,int width,int height,bool top_down);
 };
 }

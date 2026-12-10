@@ -2083,6 +2083,110 @@ int main(int argc,char** argv) {
         }
         Check(masked_ok && container_ok,"stencil mask labels propagate to descendants");
     }
+    {
+        // Regression: non-12 drawable node with stencilType != 0 must validate
+        // and load its textures (not throw uncaught std::out_of_range in Render).
+        auto st_doc=emote_fixture::Scene();
+        auto& idle=st_doc.root.object["object"].object["actor"].object["motion"].object["idle"];
+        auto mask_src=emote_fixture::Node(0,"mask_src",emote_fixture::A({
+            emote_fixture::Key(0,2,emote_fixture::O({{"src",emote_fixture::S("src/images/body")}})),
+            emote_fixture::Key(11,0)}));
+        auto drawable_st=emote_fixture::Node(0,"drawable_stencil",emote_fixture::A({
+            emote_fixture::Key(0,2,emote_fixture::O({{"src",emote_fixture::S("src/images/face")}})),
+            emote_fixture::Key(11,0)}));
+        drawable_st.object["stencilType"]=emote_fixture::N(4);
+        drawable_st.object["stencilCompositeMaskLayerList"]=
+            emote_fixture::A({emote_fixture::S("mask_src")});
+        idle.object["layer"]=emote_fixture::A({mask_src,drawable_st});
+        auto st_model=std::make_shared<artc::EmoteModel>();
+        std::string st_err;
+        Check(st_model->Load(st_doc,st_err),st_err.c_str());
+        artc::EmoteScene st_scene;
+        Check(st_scene.Load(st_model,st_err),st_err.c_str());
+        artc::Compositor st_comp;
+        st_comp.Init(64,64);
+        Check(st_scene.Render(st_comp,"st",0,{},st_err),st_err.c_str());
+        Check(st_comp.FindLayerById("st.000002.000000")!=nullptr,
+              "type==0 node with stencilType!=0 loads its texture and renders without throwing");
+    }
+    {
+        // Regression: EmotePlayer / EmoteScene redraw gating must not bump
+        // Compositor::Revision() on static, paused, or settled frames, while
+        // immediately updating on animating/variable/transform changes or layer loss.
+        auto gate_doc=emote_fixture::Scene();
+        // Make base motion non-looping so it animates [0..11) and then settles.
+        gate_doc.root.object["object"].object["actor"].object["motion"].object["idle"]
+            .object["loopTime"]=emote_fixture::N(-1);
+        auto gate_model=std::make_shared<artc::EmoteModel>();
+        std::string gate_err;
+        Check(gate_model->Load(gate_doc,gate_err),gate_err.c_str());
+        artc::EmotePlayer player;
+        Check(player.Load(gate_model,gate_err),gate_err.c_str());
+        artc::Compositor gate_c;
+        gate_c.Init(64,64);
+
+        // 1. Paused (auto_progress=false): repeated Update() keeps Revision() frozen.
+        player.SetAutoProgress(false);
+        Check(player.Update(0,&gate_c,"em"),"initial paused E-mote render");
+        const uint64_t rev_paused=gate_c.Revision();
+        for(int i=1;i<=5;++i)Check(player.Update(i*16.0,&gate_c,"em"),"repeat paused Update");
+        Check(gate_c.Revision()==rev_paused,
+              "paused E-mote Update does not bump Compositor::Revision()");
+
+        // 2. Actively animating frame DOES bump Revision(), then once past
+        // lastTime (11 frames = ~184 ms), settled ticks keep Revision() frozen.
+        player.SetAutoProgress(true);
+        Check(player.Update(100.0,&gate_c,"em"),"active animating tick");
+        Check(gate_c.Revision()>rev_paused,"active animation advances revision");
+        Check(player.Update(1000.0,&gate_c,"em"),"advance past base lastTime");
+        const uint64_t rev_settled=gate_c.Revision();
+        for(int i=1;i<=5;++i)Check(player.Update(1000.0+i*16.0,&gate_c,"em"),"settled tick");
+        Check(gate_c.Revision()==rev_settled,
+              "settled non-looping E-mote Update does not bump Compositor::Revision()");
+
+        // 3. Real mutation (coord or visibility) immediately updates and bumps Revision().
+        player.SetCoordAngle(12.0,8.0,0.0,0.0);
+        Check(player.Update(1100.0,&gate_c,"em"),"coord change render");
+        const uint64_t rev_moved=gate_c.Revision();
+        Check(rev_moved>rev_settled && gate_c.GetLayerInfo("em").left==12.0f,
+              "coord change updates container and bumps revision");
+        Check(player.Update(1116.0,&gate_c,"em"),"idle tick after move");
+        Check(gate_c.Revision()==rev_moved,"idle tick after move does not bump revision");
+
+        // 4. Unrelated compositor mutation does not trigger redundant E-mote writes.
+        gate_c.SetProps("unrelated",{{"left","5"}});
+        const uint64_t rev_unrelated=gate_c.Revision();
+        Check(player.Update(1132.0,&gate_c,"em"),"tick after unrelated layer change");
+        Check(gate_c.Revision()==rev_unrelated,
+              "unrelated compositor change leaves E-mote gated without bumping revision");
+
+        // 5. External DeleteLayer invalidates the cache so Update restores the E-mote.
+        Check(gate_c.FindLayerById("em.000001.000001.000000")!=nullptr,"body layer exists before delete");
+        gate_c.DeleteLayer("em");
+        Check(gate_c.FindLayerById("em.000001.000001.000000")==nullptr,"em deleted externally");
+        Check(player.Update(1148.0,&gate_c,"em"),"recover after external DeleteLayer");
+        Check(gate_c.FindLayerById("em.000001.000001.000000")!=nullptr,
+              "Update detects missing installed layers and restores them");
+
+        // 6. Static looping base motion (Level-2 EmoteScene pose equality gate):
+        // frame advances every tick inside [0, 11) loop, yet pose is constant.
+        auto loop_doc=emote_fixture::Scene();
+        auto& loop_idle=loop_doc.root.object["object"].object["actor"].object["motion"].object["idle"];
+        loop_idle.object["layer"].array[0].object["frameList"]=emote_fixture::A({
+            emote_fixture::Key(0,2,emote_fixture::O({{"src",emote_fixture::S("layout")},{"coord",emote_fixture::A({emote_fixture::N(8),emote_fixture::N(8),emote_fixture::N(0)})}})),
+            emote_fixture::Key(11,0)});
+        auto loop_model=std::make_shared<artc::EmoteModel>();
+        Check(loop_model->Load(loop_doc,gate_err),gate_err.c_str());
+        artc::EmotePlayer loop_player;
+        Check(loop_player.Load(loop_model,gate_err),gate_err.c_str());
+        artc::Compositor loop_c;
+        loop_c.Init(64,64);
+        Check(loop_player.Update(0,&loop_c,"lp"),"initial looping render");
+        const uint64_t rev_loop=loop_c.Revision();
+        for(int i=1;i<=5;++i)Check(loop_player.Update(i*16.0,&loop_c,"lp"),"static loop tick");
+        Check(loop_c.Revision()==rev_loop,
+              "static looping E-mote motion does not bump Compositor::Revision()");
+    }
     const auto fixture=Fixture();artc::PsbDocument doc;std::string error;
     Check(artc::DecodePsb(fixture,doc,error),error.c_str());
     const auto& a=doc.root.At("a").array;

@@ -108,10 +108,17 @@ public:
     // but does not sample texture alpha, masks or shader/effect coverage.
     bool HitTest(Compositor& compositor,const std::string& id,const std::string& label,
                  double x,double y) const;
+    // True if every layer and stage mask installed by the last successful Render
+    // is still intact in `compositor` for `id` (and container transform matches
+    // when stage masks are active). Used by EmotePlayer redraw gating.
+    bool IsInstalledIntact(const Compositor& compositor,const std::string& id) const;
     // Delete every layer this scene installed under id (the bare container id
     // itself is the caller's — the player removes it via its own RemoveLayers).
     void Remove(Compositor& compositor,const std::string& id);
 private:
+    bool EvaluateInto(double frame,const std::map<std::string,double>& variables,
+                      std::vector<EmoteSceneLayer>& output,std::string& error,
+                      int mesh_side) const;
     std::shared_ptr<const EmoteModel> model_;
     // True document node identity, NOT labels or attachment instance keys.
     // Written only by Load; Evaluate calls the typed combinator API only.
@@ -128,6 +135,22 @@ private:
     std::set<std::string> installed_layers_;
     // Owner-scoped stage-mask keys currently held in the compositor.
     std::set<std::string> mask_keys_;
+    // Reusable per-frame scratch buffers (avoid 4096-slot & per-part churn).
+    std::vector<EmoteSceneLayer> eval_scratch_;
+    std::vector<EmoteSceneLayer> last_rendered_layers_;
+    std::vector<int> draw_order_scratch_;
+    std::vector<size_t> pending_order_scratch_;
+    std::vector<float> mesh_scratch_;
+    // Last committed render state for Level-2 redraw gating.
+    bool last_render_valid_=false;
+    const Compositor* last_render_compositor_=nullptr;
+    std::string last_render_id_;
+    std::string last_render_hidden_;
+    double last_render_grayscale_=0;
+    uint32_t last_render_multiply_=0xFFFFFF;
+    uint64_t last_render_revision_=0;
+    float last_container_tf_[7]={1,0,0,1,0,0,1}; // a,b,c,d,tx,ty,alpha
+    bool last_container_visible_=true;
     // metadata.attrcomp removals, keyed "chara\nmotion\nlayer"; nodes matching
     // one are skipped by both validation and evaluation.
     std::set<std::string> removed_;

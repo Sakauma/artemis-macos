@@ -15,6 +15,15 @@ void GlyphAtlas::Invalidate() {
     pages_.clear();
 }
 
+void GlyphAtlas::ClearDirty(size_t page) {
+    if (page >= pages_.size()) return;
+    auto &p = pages_[page];
+    p.dirty_x0 = Page::kWidth;
+    p.dirty_y0 = Page::kHeight;
+    p.dirty_x1 = 0;
+    p.dirty_y1 = 0;
+}
+
 void GlyphAtlas::NewPage() {
     pages_.emplace_back();
     pages_.back().pixels.assign(
@@ -129,6 +138,10 @@ const GlyphAtlas::Entry *GlyphAtlas::Lookup(const stbtt_fontinfo *info,
                         (static_cast<size_t>(y + row) * Page::kWidth + x) * 4);
     page.cursor_x = x + cw + 2;
     page.row_h = std::max(page.row_h, ch);
+    page.dirty_x0 = std::min(page.dirty_x0, x);
+    page.dirty_y0 = std::min(page.dirty_y0, y);
+    page.dirty_x1 = std::max(page.dirty_x1, x + cw);
+    page.dirty_y1 = std::max(page.dirty_y1, y + ch);
     ++page.generation;
 
     Entry e;

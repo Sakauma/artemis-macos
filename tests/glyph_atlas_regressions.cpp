@@ -152,6 +152,37 @@ int main() {
     Check(flat && drop && drop->w == flat->w + 2 && drop->h == flat->h + 2,
           "the shadow reserves its offset in the cell");
 
+    // ---- dirty sub-rect tracking for incremental glTexSubImage2D ----
+    {
+        atlas.Invalidate();
+        const artc::GlyphAtlas::Entry *d1 =
+            atlas.Lookup(&info, {glyph_a, /*face*/0, s32, 0, 0xffffff, 0});
+        Check(d1 != nullptr, "dirty-rect first placement");
+        if (d1) {
+            const auto r1 = atlas.Pages()[d1->page].Dirty();
+            Check(!r1.Empty() && r1.w == d1->w && r1.h == d1->h,
+                  "first placement marks exact cell sub-rect dirty");
+            atlas.ClearDirty(d1->page);
+            Check(atlas.Pages()[d1->page].Dirty().Empty(),
+                  "ClearDirty resets the page dirty rect");
+            // Cache hit must not re-dirty the page.
+            atlas.Lookup(&info, {glyph_a, /*face*/0, s32, 0, 0xffffff, 0});
+            Check(atlas.Pages()[d1->page].Dirty().Empty(),
+                  "cache hit leaves dirty rect empty");
+            // Two new misses produce the union bounding box.
+            const artc::GlyphAtlas::Entry *d2 =
+                atlas.Lookup(&info, {glyph_a, /*face*/0, s32, 0, 0xff0000, 0});
+            const artc::GlyphAtlas::Entry *d3 =
+                atlas.Lookup(&info, {glyph_a, /*face*/0, s32, 0, 0x00ff00, 0});
+            Check(d2 != nullptr && d3 != nullptr, "two additional misses placed");
+            if (d2 && d3 && d2->page == d3->page) {
+                const auto r23 = atlas.Pages()[d2->page].Dirty();
+                Check(!r23.Empty() && r23.w >= d2->w + d3->w && r23.h >= std::max(d2->h, d3->h),
+                      "multiple misses expand the dirty sub-rect to their union");
+            }
+        }
+    }
+
     if (g_failures == 0) std::cout << "glyph_atlas_regressions: ok\n";
     return g_failures == 0 ? 0 : 1;
 }

@@ -32,10 +32,24 @@ bool FitsFloat(long double value) {
 std::string Num(double v) {
     return std::to_string(v);
 }
+bool EmoteDumpEnabled() {
+    static const bool enabled = std::getenv("ARTC_EMOTE_DUMP") != nullptr;
+    return enabled;
+}
+double PsbNumber(const PsbValue& v, double fallback) {
+    if (v.type == PsbValue::Number || v.type == PsbValue::Boolean) return v.number;
+    if (v.type == PsbValue::String) {
+        char* end = nullptr;
+        const double parsed = std::strtod(v.string.c_str(), &end);
+        if (end != v.string.c_str() && end == v.string.c_str() + v.string.size() && std::isfinite(parsed))
+            return parsed;
+    }
+    return fallback;
+}
 // ARTC_EMOTE_DUMP diagnostic: record driver commands so a game state can be
 // replayed through tools/emote_preview.
 void DumpCommand(const void* player, const std::string& text) {
-    if (std::getenv("ARTC_EMOTE_DUMP"))
+    if (EmoteDumpEnabled())
         Log(kLogInfo, "emote-cmd player=" + std::to_string(reinterpret_cast<uintptr_t>(player)) + " " + text);
 }
 }  // namespace
@@ -145,6 +159,12 @@ bool EmotePlayer::Load(std::shared_ptr<const EmoteModel> model, std::string& err
     // metadata.mirror is the metadata state; the user request starts false.
     next.metadata_mirror_ = next.model_->Mirrored();
     next.user_mirror_ = false;
+    const auto& base = next.model_->Document().root.At("metadata").At("base");
+    const auto& base_motion = next.model_->Document().root.At("object")
+                                  .At(base.At("chara").string).At("motion")
+                                  .At(base.At("motion").string);
+    next.base_last_time_ = PsbNumber(base_motion.At("lastTime"), 0.0);
+    next.base_loop_time_ = PsbNumber(base_motion.At("loopTime"), -1.0);
     *this = std::move(next);
     error.clear();
     return true;
@@ -1017,7 +1037,7 @@ bool EmotePlayer::Render(Compositor& compositor, const std::string& id, std::str
     }
     std::map<std::string, double> variables;
     if (!ComposeVariables(variables, error)) return false;
-    if (std::getenv("ARTC_EMOTE_DUMP")) {
+    if (EmoteDumpEnabled()) {
         // Diagnostic: log the composed state handed to the scene whenever it changes.
         std::string state = "mirror=" + std::string(EffectiveMirror() ? "1" : "0") + " playing=[";
         for (const auto& p : playing_) state += p.first + (p.second.flags & kTimelinePrivateDiff ? "(diff) " : " ");
@@ -1063,22 +1083,83 @@ bool EmotePlayer::Render(Compositor& compositor, const std::string& id, std::str
         error = "E-mote container transform exceeds finite float range";
         return false;
     }
-    std::map<std::string, std::string> props{{"left", Num(static_cast<double>(left))},
-                                             {"top", Num(static_cast<double>(top))},
-                                             {"rotate", Num(rot_.value)},
-                                             {"xscale", Num(static_cast<double>(xscale))},
-                                             {"yscale", Num(static_cast<double>(yscale))},
-                                             {"alpha", Num(std::lround(alpha_.value * 255))},
-                                             {"visible", hidden_ ? "0" : "1"},
-                                             {"reversex", EffectiveMirror() ? "1" : "0"}};
-    compositor.SetProps(id, props);
+    const float left_f = static_cast<float>(left);
+    const float top_f = static_cast<float>(top);
+    const float rot_f = static_cast<float>(rot_.value);
+    const float xscale_f = static_cast<float>(xscale);
+    const float yscale_f = static_cast<float>(yscale);
+    const float alpha_f = std::clamp(static_cast<float>(std::lround(alpha_.value * 255)) / 255.0f,
+                                     0.0f, 1.0f);
+    const bool visible = !hidden_;
+    const bool reverse_x = EffectiveMirror();
     // E-mote SetColor tints are MODULATE2X: 0x80 is the neutral channel.
     const auto doubled=[&](int shift) {
         return std::min(0xFFu,((color_rgb_>>shift)&0xFFu)*2u);
     };
     const uint32_t multiply=(doubled(16)<<16)|(doubled(8)<<8)|doubled(0);
-    return scene_.Render(compositor, id, base_frame_, variables, error,
-                         grayscale_.value, multiply, mesh_division_ratio_);
+    // Compute effective clamped base frame (matching Evaluator::Motion) so
+    // settled non-looping frames and paused frames skip evaluation & revision
+    // bumps completely.
+    double effective_frame = base_frame_;
+    const bool frame_valid = std::isfinite(base_frame_) && base_frame_ >= 0 && base_frame_ <= 1e9;
+    if (frame_valid && base_last_time_ > 0 && effective_frame >= base_last_time_) {
+        effective_frame = (base_loop_time_ >= 0 && base_loop_time_ < base_last_time_)
+            ? base_loop_time_ + std::fmod(effective_frame - base_loop_time_, base_last_time_ - base_loop_time_)
+            : std::nextafter(base_last_time_, 0.0);
+    }
+    const char* hidden_env = std::getenv("ARTC_EMOTE_HIDE");
+    const std::string hidden_str = hidden_env ? std::string(hidden_env) : std::string();
+    const bool pixel_probe = std::getenv("ARTC_EMOTE_PIXEL") != nullptr;
+    if (!pixel_probe && frame_valid && last_render_.valid &&
+        last_render_.compositor == &compositor && last_render_.id == id &&
+        last_render_.effective_frame == effective_frame &&
+        last_render_.variables == variables &&
+        last_render_.grayscale == grayscale_.value &&
+        last_render_.multiply == multiply &&
+        last_render_.mesh_division == mesh_division_ratio_ &&
+        last_render_.left == left_f && last_render_.top == top_f &&
+        last_render_.rot == rot_f && last_render_.xscale == xscale_f &&
+        last_render_.yscale == yscale_f && last_render_.alpha == alpha_f &&
+        last_render_.visible == visible && last_render_.reverse_x == reverse_x &&
+        last_render_.hidden_icons == hidden_str) {
+        if (compositor.Revision() == last_render_.revision) return true;
+        const Layer* cl = compositor.FindLayerById(id);
+        const bool container_intact = cl && cl->x == left_f && cl->y == top_f &&
+            cl->own_pos && cl->rotate == rot_f &&
+            cl->sx == xscale_f / 100.0f && cl->sy == yscale_f / 100.0f &&
+            cl->alpha == alpha_f && cl->visible == visible &&
+            cl->reverse_x == reverse_x && !cl->affine;
+        if (container_intact && scene_.IsInstalledIntact(compositor, id)) {
+            last_render_.revision = compositor.Revision();
+            return true;
+        }
+    }
+    compositor.SetEmoteContainerProps(id, left_f, top_f, rot_f, xscale_f, yscale_f,
+                                      alpha_f, visible, reverse_x);
+    if (!scene_.Render(compositor, id, base_frame_, variables, error,
+                       grayscale_.value, multiply, mesh_division_ratio_)) {
+        last_render_.valid = false;
+        return false;
+    }
+    last_render_.valid = true;
+    last_render_.compositor = &compositor;
+    last_render_.id = id;
+    last_render_.hidden_icons = hidden_str;
+    last_render_.effective_frame = effective_frame;
+    last_render_.variables = std::move(variables);
+    last_render_.grayscale = grayscale_.value;
+    last_render_.multiply = multiply;
+    last_render_.mesh_division = mesh_division_ratio_;
+    last_render_.left = left_f;
+    last_render_.top = top_f;
+    last_render_.rot = rot_f;
+    last_render_.xscale = xscale_f;
+    last_render_.yscale = yscale_f;
+    last_render_.alpha = alpha_f;
+    last_render_.visible = visible;
+    last_render_.reverse_x = reverse_x;
+    last_render_.revision = compositor.Revision();
+    return true;
 }
 
 bool EmotePlayer::Update(double now_ms, Compositor* compositor, const std::string& id) {
@@ -1102,6 +1183,7 @@ bool EmotePlayer::Contains(Compositor& compositor, const std::string& id,
 }
 
 void EmotePlayer::RemoveLayers(Compositor& compositor, const std::string& id) {
+    last_render_.valid = false;
     scene_.Remove(compositor, id);
 }
 }

@@ -40,6 +40,52 @@ EmoteSceneLayer::Shape ParseShape(const std::string& src) {
 std::string Child(const std::string& key,size_t index) {
     char suffix[24];std::snprintf(suffix,sizeof(suffix),".%06zu",index+1);return key+suffix;
 }
+bool EmoteDumpEnabled() {
+    static const bool enabled = std::getenv("ARTC_EMOTE_DUMP") != nullptr;
+    return enabled;
+}
+bool DeformerEqual(const EmoteSceneLayer::Deformer& a,const EmoteSceneLayer::Deformer& b) {
+    return a.side==b.side && a.m11==b.m11 && a.m12==b.m12 && a.m21==b.m21 && a.m22==b.m22 &&
+           a.tx==b.tx && a.ty==b.ty && a.width==b.width && a.height==b.height &&
+           a.origin_x==b.origin_x && a.origin_y==b.origin_y &&
+           a.off_x==b.off_x && a.off_y==b.off_y &&
+           a.source==b.source && a.icon==b.icon && a.points==b.points;
+}
+bool LayerRenderEqual(const EmoteSceneLayer& a,const EmoteSceneLayer& b) {
+    if(a.visible!=b.visible || a.shape!=b.shape || a.color!=b.color ||
+       a.abs_m11!=b.abs_m11 || a.abs_m12!=b.abs_m12 || a.abs_m21!=b.abs_m21 || a.abs_m22!=b.abs_m22 ||
+       a.abs_tx!=b.abs_tx || a.abs_ty!=b.abs_ty || a.abs_opa!=b.abs_opa ||
+       a.effective_z!=b.effective_z || a.origin_x!=b.origin_x || a.origin_y!=b.origin_y ||
+       a.key!=b.key || a.source!=b.source || a.icon!=b.icon || a.label!=b.label ||
+       a.blend!=b.blend || a.masks!=b.masks || a.mesh!=b.mesh ||
+       a.deformers.size()!=b.deformers.size()) return false;
+    for(size_t i=0;i<a.deformers.size();++i)
+        if(!DeformerEqual(a.deformers[i],b.deformers[i]))return false;
+    return true;
+}
+bool LayersRenderEqual(const std::vector<EmoteSceneLayer>& a,const std::vector<EmoteSceneLayer>& b) {
+    if(a.size()!=b.size())return false;
+    for(size_t i=0;i<a.size();++i)
+        if(!LayerRenderEqual(a[i],b[i]))return false;
+    return true;
+}
+Compositor::Transform ContainerTransform(const Compositor& c,const std::string& id) {
+    if(const Layer* l=c.FindLayerById(id))return c.EffectiveTransform(*l);
+    for(size_t dot=id.rfind('.');dot!=std::string::npos;dot=id.rfind('.',dot-1)) {
+        if(const Layer* p=c.FindLayerById(std::string_view(id.data(),dot)))
+            return c.EffectiveTransform(*p);
+        if(dot==0)break;
+    }
+    return {};
+}
+bool SameTransform(const Compositor::Transform& t,const float arr[7],bool vis) {
+    return t.visible==vis && t.a==arr[0] && t.b==arr[1] && t.c==arr[2] &&
+           t.d==arr[3] && t.tx==arr[4] && t.ty==arr[5] && t.alpha==arr[6];
+}
+void StoreTransform(const Compositor::Transform& t,float arr[7],bool& vis) {
+    arr[0]=t.a;arr[1]=t.b;arr[2]=t.c;arr[3]=t.d;arr[4]=t.tx;arr[5]=t.ty;arr[6]=t.alpha;
+    vis=t.visible;
+}
 // Diagnostic selectors are complete icon or source/icon tokens, never substrings.
 bool HideIcon(const char* selectors,const std::string& source,const std::string& icon) {
     if(!selectors)return false;
@@ -324,15 +370,17 @@ struct Evaluator {
               const std::set<std::string>& r,
               const std::map<const PsbValue*,EmoteMeshCombinator>& c,
               const std::map<std::pair<std::string,std::string>,EmoteImage>& i,
-              const std::set<const PsbValue*>& disabled,int side)
-        :model(m),variables(v),removed(r),combinators(c),images(i),combine_disabled(disabled),mesh_side(side) {}
+              const std::set<const PsbValue*>& disabled,int side,
+              std::vector<EmoteSceneLayer>& out_layers)
+        :model(m),variables(v),removed(r),combinators(c),images(i),
+         combine_disabled(disabled),mesh_side(side),layers(out_layers) {}
     size_t output_bytes=0;
     void Charge(size_t bytes) {
         if(bytes>kEmoteSceneOutputBytes-output_bytes)
             throw std::runtime_error("E-mote scene output byte budget exceeded");
         output_bytes+=bytes;
     }
-    std::vector<EmoteSceneLayer> layers;
+    std::vector<EmoteSceneLayer>& layers;
     std::set<std::pair<std::string,std::string>> active;
     // Active E-mote stencil composite mask layer labels. A node with
     // stencilType bit 0x4 replaces the inherited list; descendants inherit it
@@ -501,8 +549,9 @@ struct Evaluator {
             if(!inherit_shape)scopes.clear();
             Charge(node.At("label").string.size()+Child(parent,i).size());
             if(layers.size()>=4096)throw std::runtime_error("too many E-mote scene layers");
-            // Fixed bound keeps vector growth capacity explicit and bounded.
-            if(layers.empty()) {Charge(4096*sizeof(EmoteSceneLayer));layers.reserve(4096);}
+            // Keep byte-budget parity with OutputPreflight without eagerly
+            // allocating 4096 slots every frame (layers reuses scratch capacity).
+            if(layers.empty()) {Charge(4096*sizeof(EmoteSceneLayer));if(layers.capacity()<64)layers.reserve(64);}
             EmoteSceneLayer out;out.key=Child(parent,i);
             out.label=node.At("label").string;
             size_t mask_bytes=masks.size()*sizeof(std::string);
@@ -800,7 +849,7 @@ struct Evaluator {
                         d.source=scope->source;d.icon=scope->icon;
                         out.deformers.push_back(std::move(d));
                     }
-                    if(getenv("ARTC_EMOTE_DUMP") && !out.deformers.empty()) {
+                    if(EmoteDumpEnabled() && !out.deformers.empty()) {
                         static std::set<std::string> rep;
                         if(rep.insert(out.label).second)
                             Log(kLogInfo,"emote-def attached to '"+out.label+"' count="+std::to_string(out.deformers.size()));
@@ -818,38 +867,39 @@ struct Evaluator {
                 }
                 structure.push_back(&own_structure);
                 if(layers.size()>=4096)throw std::runtime_error("too many E-mote scene layers");
+                const std::string placed_key=out.key;
+                const bool enter_child_motion=!stencil_node && ((sampled.visible && src.rfind("motion/",0)==0) || nested_motion);
+                TransformCtx child_ctx;
+                if(enter_child_motion) {
+                    // Snapshot child context BEFORE pushing/recursing so vector
+                    // reallocation can never invalidate a reference to layers.back().
+                    child_ctx.source.linear=Affine2{out.abs_m11,out.abs_m12,out.abs_m21,out.abs_m22,0,0};
+                    child_ctx.source.lx=out.abs_tx;child_ctx.source.ly=out.abs_ty;
+                    child_ctx.source.lz=out.effective_z;
+                    child_ctx.source.opacity=out.abs_opa;
+                    child_ctx.source.state=LinearState{out.st_fx,out.st_fy,out.st_rot,
+                                                       out.st_sx,out.st_sy,out.st_shx,out.st_shy};
+                    child_ctx.root_linear=child_ctx.source.linear;
+                    child_ctx.root_lx=child_ctx.source.lx;child_ctx.root_ly=child_ctx.source.ly;
+                    child_ctx.root_opacity=child_ctx.source.opacity;
+                    child_ctx.root_state=child_ctx.source.state;
+                }
                 layers.push_back(std::move(out));
-                // layers reserves its maximum capacity before the first node;
-                // this reference survives all nested Motion/Nodes emissions.
-                const auto& placed=layers.back();
-                if((sampled.visible && src.rfind("motion/",0)==0) || nested_motion) {
+                if(enter_child_motion) {
                     // A nested motion is a new local player: its inheritance
                     // source and motion root become the entering node's context.
                     const auto saved_ctx=ctx;
-                    TransformCtx child;
-                    child.source.linear=Affine2{placed.abs_m11,placed.abs_m12,placed.abs_m21,placed.abs_m22,0,0};
-                    child.source.lx=placed.abs_tx;child.source.ly=placed.abs_ty;
-                    // A nested player is mounted at this node, even when its
-                    // ordinary children bypass it as a transparent source.
-                    child.source.lz=placed.effective_z;
-                    child.source.opacity=placed.abs_opa;
-                    child.source.state=LinearState{placed.st_fx,placed.st_fy,placed.st_rot,
-                                                   placed.st_sx,placed.st_sy,placed.st_shx,placed.st_shy};
-                    child.root_linear=child.source.linear;
-                    child.root_lx=child.source.lx;child.root_ly=child.source.ly;
-                    child.root_opacity=child.source.opacity;
-                    child.root_state=child.source.state;
-                    ctx=child;
+                    ctx=child_ctx;
                     if(sampled.visible && src.rfind("motion/",0)==0) {
                         const auto path=Path(src,"motion/");
-                        Motion(path.first,path.second,placed.key+".000000",time-sampled.time+Num(content.At("motion").At("timeOffset")),depth+1);
+                        Motion(path.first,path.second,placed_key+".000000",time-sampled.time+Num(content.At("motion").At("timeOffset")),depth+1);
                     } else {
-                        Motion(nested_chara,nested_motion_name,placed.key+".000000",
+                        Motion(nested_chara,nested_motion_name,placed_key+".000000",
                                time-sampled.time+Num(content.At("motion").At("timeOffset")),depth+1);
                     }
                     ctx=saved_ctx;
                 }
-                Nodes(node.At("children"),motion,placed.key,frame,depth+1,chara,motion_name);
+                Nodes(node.At("children"),motion,placed_key,frame,depth+1,chara,motion_name);
             } else {
                 if(layers.size()>=4096)throw std::runtime_error("too many E-mote scene layers");
                 layers.push_back(out);
@@ -964,14 +1014,7 @@ void Validate(const EmoteModel& model,const std::string& chara,const std::string
             // 3D projection, stereovision or ground-correction behavior.
             if(Num(n.At("coordinate")) || Num(n.At("groundCorrection")))
                 throw std::runtime_error("unsupported E-mote coordinate/ground correction");
-            const bool stencil_node=type==12 || Num(n.At("stencilType"))!=0;
-            if(stencil_node) {
-                // These containers still supply sampled position/Z to their
-                // descendants. Validate future live coordinates too, even
-                // though their own drawable content is suppressed below.
-                for(const auto& f:n.At("frameList").array)
-                    if(Num(f.At("type"))!=0)
-                        for(const auto& coordinate:f.At("content").At("coord").array)Num(coordinate);
+            if(type==12 || Num(n.At("stencilType"))!=0) {
                 // Mask groups do not fail the model: their children still
                 // validate and render; the GL compositor clips them with the
                 // listed mask parts' alpha (stencilType bit 0x4 only).
@@ -980,6 +1023,18 @@ void Validate(const EmoteModel& model,const std::string& chara,const std::string
                     Log(kLogInfo,"emote: stencil containers present; stencilCompositeMaskLayerList "
                         "masks render as stage-space alpha coverage on GL hosts (only stencilType bit "
                         "0x4 is interpreted; other stencil modes are not applied)");
+            }
+            // Only type==12 is a non-drawing stencil container (matching
+            // Evaluator::Nodes). Non-12 nodes carrying stencilType != 0 remain
+            // normal drawable/deformer nodes and must validate/load their textures.
+            const bool stencil_node=type==12;
+            if(stencil_node) {
+                // These containers still supply sampled position/Z to their
+                // descendants. Validate future live coordinates too, even
+                // though their own drawable content is suppressed below.
+                for(const auto& f:n.At("frameList").array)
+                    if(Num(f.At("type"))!=0)
+                        for(const auto& coordinate:f.At("content").At("coord").array)Num(coordinate);
                 nodes(n.At("children"),level+1);
                 continue;
             }
@@ -1128,7 +1183,7 @@ struct OutputPreflight {
                size_t inherited_bytes,size_t inherited_count) {
         for(const auto& n:list.array) {
             if(removed.count(chara+'\n'+motion+'\n'+n.At("label").string))continue;
-            if(Num(n.At("type"))==12 || Num(n.At("stencilType"))!=0) {
+            if(Num(n.At("type"))==12) {
                 Charge(sizeof(EmoteSceneLayer)+512+n.At("label").string.size());
                 Nodes(n.At("children"),chara,motion,inherited_bytes,inherited_count);
                 continue;
@@ -1213,7 +1268,7 @@ struct CombinePreflight {
         e.local_known=(mask&0x1fc)==0x1fc;
         e.low_sync=Num(n.At("meshTransform"))==1 && (int64_t(Num(n.At("meshSyncChildMask")))&7)!=0;
         const auto type=Num(n.At("type"));
-        e.normal=(type==0||type==2)&&Num(n.At("stencilType"))==0;
+        e.normal=(type==0||type==2);
         bool first=true;
         for(const auto& f:n.At("frameList").array) {
             if(Num(f.At("type"))==0)continue;
@@ -1328,7 +1383,7 @@ struct CombinePreflight {
                 features.Add(std::string("meshCombine.fallback.")+reason);
             }
             chain.push_back(current);
-            if(Num(n.At("type"))!=12 && Num(n.At("stencilType"))==0)
+            if(Num(n.At("type"))!=12)
                 for(const auto& f:n.At("frameList").array) {
                     if(Num(f.At("type"))==0)continue;
                     const auto& c=f.At("content");const auto& src=c.At("src").string;
@@ -1383,16 +1438,17 @@ EmoteUnsupportedFeatures EmoteScene::UnsupportedFeatures() const {
     result.Add("meshCombine.fallback.runtime",runtime_combine_fallbacks_.size());
     return result;
 }
-bool EmoteScene::Evaluate(double frame,const std::map<std::string,double>& variables,
-                          std::vector<EmoteSceneLayer>& output,std::string& error,
-                          int mesh_side) const {
+bool EmoteScene::EvaluateInto(double frame,const std::map<std::string,double>& variables,
+                              std::vector<EmoteSceneLayer>& output,std::string& error,
+                              int mesh_side) const {
     try {
         if(!model_ || !std::isfinite(frame) || frame<0 || frame>1e9)throw std::runtime_error("invalid E-mote scene time");
         mesh_side=std::clamp(mesh_side,2,32);
         const auto& base=model_->Document().root.At("metadata").At("base");
-        Evaluator evaluate{*model_,variables,removed_,combinators_,images_,combine_disabled_,mesh_side};
+        output.clear();
+        Evaluator evaluate{*model_,variables,removed_,combinators_,images_,combine_disabled_,mesh_side,output};
         evaluate.Motion(base.At("chara").string,base.At("motion").string,"",frame,0);
-        output=std::move(evaluate.layers);error.clear();
+        error.clear();
         if(!evaluate.runtime_fallbacks.empty()) {
             // Frame-dependent exact checks abandoned a combine Load had allowed.
             // Counted per node (bounded) and logged once per scene, not per frame.
@@ -1403,42 +1459,94 @@ bool EmoteScene::Evaluate(double frame,const std::map<std::string,double>& varia
         return true;
     }catch(const std::exception& e){error=e.what();return false;}
 }
+bool EmoteScene::Evaluate(double frame,const std::map<std::string,double>& variables,
+                          std::vector<EmoteSceneLayer>& output,std::string& error,
+                          int mesh_side) const {
+    std::vector<EmoteSceneLayer> next;
+    if(!EvaluateInto(frame,variables,next,error,mesh_side))return false;
+    output=std::move(next);
+    return true;
+}
+bool EmoteScene::IsInstalledIntact(const Compositor& c,const std::string& id) const {
+    if(!last_render_valid_ || last_render_compositor_!=&c || last_render_id_!=id)return false;
+    if(c.Revision()==last_render_revision_)return true;
+    for(const auto& key:installed_layers_) {
+        const Layer* cl=c.FindLayerById(key);
+        if(!cl || cl->effect.emote_owner!=id)return false;
+    }
+    for(const auto& entry:installed_) {
+        const Layer* cl=c.FindLayerById(entry.first);
+        if(!cl || cl->texture==0)return false;
+    }
+    if(!mask_keys_.empty()) {
+        if(!SameTransform(ContainerTransform(c,id),last_container_tf_,last_container_visible_))
+            return false;
+    }
+    return true;
+}
 bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
                         const std::map<std::string,double>& variables,std::string& error,
                         double grayscale,uint32_t multiply,double mesh_division) {
     if(id.empty()){error="missing E-mote layer id";return false;}
     if(!std::isfinite(grayscale) || grayscale<0)grayscale=0;
-    const bool gray=grayscale>0;
-    const std::string gray_value=gray?std::to_string(std::clamp(grayscale,0.0,1.0)):std::string();
+    const double gray_clamped=std::clamp(grayscale,0.0,1.0);
+    const uint32_t mul_rgb=multiply&0xFFFFFFu;
     // setMeshDivisionRatio: coarser grids keep the deformed silhouette but
     // submit fewer vertices (scripts use it as a per-device performance knob).
     const int mesh_side=std::clamp(
         int(std::lround(kEmoteMeshSide*std::clamp(mesh_division,0.05,1.0))),2,kEmoteMeshSide);
-    std::vector<EmoteSceneLayer> layers;if(!Evaluate(frame,variables,layers,error,mesh_side))return false;
+    if(!EvaluateInto(frame,variables,eval_scratch_,error,mesh_side))return false;
+    const char* hidden_icons=getenv("ARTC_EMOTE_HIDE");
+    const char* pixel_probe=getenv("ARTC_EMOTE_PIXEL");
+    const std::string hidden_str=hidden_icons?std::string(hidden_icons):std::string();
+    // Redraw gating (Level 2): skip compositor mutations and revision bumps
+    // when the evaluated pose, tint/grayscale/hide state, and installed layers
+    // are unchanged (keeps idle MacBook power in the mW range).
+    if(!pixel_probe && last_render_valid_ &&
+       last_render_compositor_==&c && last_render_id_==id &&
+       last_render_grayscale_==gray_clamped &&
+       last_render_multiply_==mul_rgb &&
+       last_render_hidden_==hidden_str &&
+       LayersRenderEqual(eval_scratch_,last_rendered_layers_) &&
+       IsInstalledIntact(c,id)) {
+        last_render_revision_=c.Revision();
+        return true;
+    }
+    last_render_valid_=false;
+    const auto& layers=eval_scratch_;
     // Evaluate emits a priority-ordered preorder with stable source-position
     // keys. Give each node a postorder rank without renaming those keys: child
     // content precedes its node's own art only as a SAME-Z compatibility tie,
     // not a fully established official rule. Effective Z takes precedence;
     // sibling priority survives as the same-Z tie without changing stable IDs.
-    std::map<std::string,int> draw_order;
-    std::vector<std::string> pending;
+    draw_order_scratch_.assign(layers.size(),0);
+    pending_order_scratch_.clear();
     int rank=0;
-    for(const auto& l:layers) {
-        while(!pending.empty() && !(l.key.size()>pending.back().size() &&
-              l.key.compare(0,pending.back().size(),pending.back())==0 &&
-              l.key[pending.back().size()]=='.')) {
-            draw_order[pending.back()]=rank++;pending.pop_back();
+    for(size_t idx=0;idx<layers.size();++idx) {
+        const auto& k=layers[idx].key;
+        while(!pending_order_scratch_.empty()) {
+            const size_t top=pending_order_scratch_.back();
+            const auto& pk=layers[top].key;
+            if(k.size()>pk.size() && k.compare(0,pk.size(),pk)==0 && k[pk.size()]=='.')break;
+            draw_order_scratch_[top]=rank++;
+            pending_order_scratch_.pop_back();
         }
-        pending.push_back(l.key);
+        pending_order_scratch_.push_back(idx);
     }
-    while(!pending.empty()){draw_order[pending.back()]=rank++;pending.pop_back();}
-    const char* hidden_icons=getenv("ARTC_EMOTE_HIDE");
+    while(!pending_order_scratch_.empty()) {
+        draw_order_scratch_[pending_order_scratch_.back()]=rank++;
+        pending_order_scratch_.pop_back();
+    }
     std::set<std::string> current;
     std::set<std::string> pictures;
+    bool any_masked=false;
     for(const auto& l:layers) {
         const auto key=id+l.key;current.insert(key);
         if(!l.source.empty() || l.shape!=EmoteSceneLayer::Shape::None)current.insert(key+".000000");
-        if(!l.source.empty())pictures.insert(key+".000000");
+        if(!l.source.empty()) {
+            pictures.insert(key+".000000");
+            if(!l.masks.empty())any_masked=true;
+        }
     }
     // Remove obsolete ancestors before installing new descendants. A frame may
     // switch from a picture to a child motion using the same source position.
@@ -1446,41 +1554,42 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
     for(auto old=installed_.begin();old!=installed_.end();) {
         if(!pictures.count(old->first)){c.DeleteLayer(old->first);old=installed_.erase(old);}else ++old;
     }
-    for(const auto& l:layers) {
-        const auto key=id+l.key;current.insert(key);
+    for(size_t idx=0;idx<layers.size();++idx) {
+        const auto& l=layers[idx];
+        const int order_rank=draw_order_scratch_[idx];
+        const auto key=id+l.key;
         // Layout nodes only carry alpha/visibility: visual layers below carry
         // absolute transforms (flat native placement, no chain accumulation).
-        c.SetProps(key,{{"left","0"},{"top","0"},{"rotate","0"},
-            {"xscale","100"},{"yscale","100"},
-            {"reversex","0"},{"reversey","0"},{"anchorx","0"},{"anchory","0"},
-            {"alpha","255"},
-            {"visible",l.visible?"1":"0"}});
-        if(!c.SetLayerEmoteOrder(key,id,draw_order.at(l.key),l.effective_z)) {
+        c.SetEmoteNodeProps(key,l.visible);
+        if(!c.SetLayerEmoteOrder(key,id,order_rank,l.effective_z)) {
             error="invalid or overlapping E-mote owner: "+id;return false;
         }
         if(l.shape!=EmoteSceneLayer::Shape::None) {
             // Geometry belongs to a leaf, never to the identity structure holder:
             // descendants already carry absolute model transforms of their own.
             const auto part=key+".000000";
-            c.SetProps(part,{{"alpha",std::to_string(l.abs_opa*255)},
-                {"visible","1"},{"anchorx","0"},{"anchory","0"}});
+            c.SetEmoteShapeProps(part,float(l.abs_opa),true);
             if(!c.SetLayerAffine(part,float(l.abs_m11),float(l.abs_m21),float(l.abs_m12),float(l.abs_m22),
                                  float(l.abs_tx),float(l.abs_ty)) ||
-               !c.SetLayerEmoteOrder(part,id,draw_order.at(l.key),l.effective_z)) {
+               !c.SetLayerEmoteOrder(part,id,order_rank,l.effective_z)) {
                 error="invalid E-mote shape geometry: "+part;return false;
             }
         }
         if(!l.source.empty()) {
-            const auto image_key=std::make_pair(l.source,l.icon);const auto& image=images_.at(image_key);
-            const auto part=key+".000000";current.insert(part);
-            if(installed_[part]!=image_key || !c.GetLayerInfo(part).found) {
+            const auto image_key=std::make_pair(l.source,l.icon);
+            const auto img_it=images_.find(image_key);
+            if(img_it==images_.end()) {
+                error="missing E-mote image: "+l.source+"/"+l.icon;return false;
+            }
+            const auto& image=img_it->second;
+            const auto part=key+".000000";
+            if(installed_[part]!=image_key || !c.FindLayerById(part)) {
                 if(!c.SetPixels(part,image.rgba.data(),image.width,image.height)){error="E-mote texture upload failed";return false;}
                 installed_[part]=image_key;
             }
-            std::map<std::string,std::string> part_props;
             // Hiding authored art must not hide its transform container or
             // descendants. Keep the same part and texture for the next render.
-            part_props["visible"]=HideIcon(hidden_icons,l.source,l.icon)?"0":"1";
+            const bool part_visible=!HideIcon(hidden_icons,l.source,l.icon);
             {
                 // The icon lives at offset (-icon.origin, -content.origin) in
                 // the node's local space; the node's absolute affine places it.
@@ -1491,24 +1600,17 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
                     float(a*off_x+b*off_y+l.abs_tx),float(c2*off_x+d*off_y+l.abs_ty))) {
                     error="invalid E-mote image affine: "+part;return false;
                 }
-                part_props["anchorx"]="0";part_props["anchory"]="0";
-                part_props["alpha"]=std::to_string(l.abs_opa*255);
             }
-            // SetProps is incremental: explicitly clear effects from prior frames.
-            part_props["grayscale"]=gray?gray_value:"0";
-            part_props["layermode"]=l.blend.empty()?"normal":l.blend;
             // Player tint times the frame color (both MODULATE2X space).
-            const uint32_t part_multiply=l.color!=0?MultiplyColor(multiply,FrameTint(l.color)):multiply;
-            char tint_buf[16]={};
-            std::snprintf(tint_buf,sizeof(tint_buf),"0x%06X",part_multiply&0xFFFFFFu);
-            part_props["colormultiply"]=tint_buf;
-            c.SetProps(part,part_props);
-            if(!c.SetLayerEmoteOrder(part,id,draw_order.at(l.key),l.effective_z)) {
+            const uint32_t part_multiply=l.color!=0?MultiplyColor(mul_rgb,FrameTint(l.color)):mul_rgb;
+            c.SetEmotePartProps(part,part_visible,float(l.abs_opa),
+                                float(gray_clamped),l.blend,part_multiply&0xFFFFFFu);
+            if(!c.SetLayerEmoteOrder(part,id,order_rank,l.effective_z)) {
                 error="invalid or overlapping E-mote owner: "+id;return false;
             }
-            if(getenv("ARTC_EMOTE_DUMP")) {
+            if(EmoteDumpEnabled()) {
                 float ex=0,ey=0,ew=0,eh=0,ea=0;bool ev=false;
-                for(const auto& pl:c.Layers()) if(pl.id==part){c.EffectiveRect(pl,&ex,&ey,&ew,&eh,&ea,&ev);break;}
+                if(const Layer* pl=c.FindLayerById(part))c.EffectiveRect(*pl,&ex,&ey,&ew,&eh,&ea,&ev);
                 Log(kLogInfo,"emote-dump part="+part+" label='"+l.label+"' src='"+l.source+"' icon='"+l.icon+
                     "' rect="+std::to_string(int(ex))+","+std::to_string(int(ey))+" "+
                     std::to_string(int(ew))+"x"+std::to_string(int(eh))+
@@ -1549,7 +1651,8 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
                     }
                     *rx=px+off_x;*ry=py+off_y;
                 };
-                std::vector<float> verts;
+                auto& verts=mesh_scratch_;
+                verts.clear();
                 verts.reserve(size_t(SIDE-1)*(SIDE-1)*24);
                 auto push=[&](double px,double py,double u,double v){
                     double x=0,y=0;warped(px,py,&x,&y);
@@ -1575,7 +1678,9 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
             } else if(!l.mesh.empty()) {
                 // Scale the normalized warped grid into icon-local pixels; uv
                 // stays the identity grid the icon texture is sampled through.
-                std::vector<float> verts;verts.reserve(l.mesh.size());
+                auto& verts=mesh_scratch_;
+                verts.clear();
+                verts.reserve(l.mesh.size());
                 for(size_t i=0;i+3<l.mesh.size();i+=4) {
                     verts.push_back(l.mesh[i]*image.width);
                     verts.push_back(l.mesh[i+1]*image.height);
@@ -1589,11 +1694,12 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
         }
     }
     // E-mote stencil composite: resolve each masked part's labels to the
-    // closest mask source part and attach the shared stage mask. All layer
-    // centers are computed once per frame — EffectiveRect walks the whole
-    // ancestor chain, so a per-candidate call made this quadratic (device:
-    // two 立绘 with masks dropped the frame loop to ~3 fps).
-    {
+    // closest mask source part and attach the shared stage mask. Skip the whole
+    // pass when no part requests a mask.
+    if(!any_masked) {
+        for(const auto& old_key:mask_keys_)c.ReleaseStageMask(old_key);
+        mask_keys_.clear();
+    } else {
         std::map<std::string,std::pair<float,float>> centers;
         std::map<std::string,std::vector<std::string>> sources_by_label;
         std::map<std::string,std::string> container_keys;
@@ -1653,7 +1759,7 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
             }
             if(sources.empty()){
                 static std::set<std::string> reported;
-                if(getenv("ARTC_EMOTE_DUMP")&&reported.insert(l.label).second)
+                if(EmoteDumpEnabled()&&reported.insert(l.label).second)
                     Log(kLogInfo,"emote-mask unresolved for '"+l.label+"' labels="+[&]{std::string j;for(const auto& m:l.masks)j+=m+"|";return j;}());
                 c.SetLayerStageMask(part,0);continue;}
             auto cached=mask_cache.find(sources);
@@ -1668,16 +1774,17 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
             if(cached->second==0){c.SetLayerStageMask(part,0);continue;}
             c.SetLayerStageMask(part,cached->second);
         }
-        // Masks no longer requested (source set changed) free their textures;
-        // every part was re-attached or cleared above.
+        // Masks no longer requested (source set changed) free ONLY their exact
+        // key — prefix deletion would destroy live masks like "e\nS1\nS2\n"
+        // when releasing "e\nS1\n".
         for(const auto& old_key:mask_keys_)
-            if(!used_mask_keys.count(old_key))c.ReleaseStageMasks(old_key);
+            if(!used_mask_keys.count(old_key))c.ReleaseStageMask(old_key);
         mask_keys_=std::move(used_mask_keys);
     }
     // Opt-in source-image candidate sampling, not framebuffer provenance.
     // Production rectangle queries supply candidate order; deformation,
     // clipping, masks, effects and blending require the actual render pipeline.
-    if(const char* probe=getenv("ARTC_EMOTE_PIXEL")) {
+    if(const char* probe=pixel_probe) {
         std::vector<std::pair<float,float>> probe_points;
         {
             const char* cursor=probe;
@@ -1770,8 +1877,7 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
         for(const auto& l:layers) {
             if(l.source.empty())continue;
             const std::string part=id+l.key+".000000";
-            const Layer* cl=nullptr;
-            for(const auto& pl:c.Layers()) if(pl.id==part){cl=&pl;break;}
+            const Layer* cl=c.FindLayerById(part);
             if(!cl)continue;
             float ex=0,ey=0,ew=0,eh=0,ea=0;bool ev=false;
             c.EffectiveRect(*cl,&ex,&ey,&ew,&eh,&ea,&ev);
@@ -1785,7 +1891,17 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
             " parts="+std::to_string(parts)+(parts?" bbox=("+std::to_string(int(minx))+","+
             std::to_string(int(miny))+")-("+std::to_string(int(maxx))+","+std::to_string(int(maxy))+") sample="+sample:""));
     }
-    installed_layers_=std::move(current);return true;
+    installed_layers_=std::move(current);
+    last_render_valid_=true;
+    last_render_compositor_=&c;
+    last_render_id_=id;
+    last_render_hidden_=hidden_str;
+    last_render_grayscale_=gray_clamped;
+    last_render_multiply_=mul_rgb;
+    last_render_revision_=c.Revision();
+    StoreTransform(ContainerTransform(c,id),last_container_tf_,last_container_visible_);
+    last_rendered_layers_.swap(eval_scratch_);
+    return true;
 }
 
 bool EmoteScene::HitTest(Compositor& c,const std::string& id,const std::string& label,
@@ -1794,8 +1910,7 @@ bool EmoteScene::HitTest(Compositor& c,const std::string& id,const std::string& 
        x<0 || y<0 || x>=c.StageWidth() || y>=c.StageHeight())return false;
     for(const auto& hit:installed_hits_) {
         if(!label.empty() && hit.label!=label)continue;
-        const auto* layer=static_cast<const Layer*>(nullptr);
-        for(const auto& l:c.Layers()) if(l.id==hit.id){layer=&l;break;}
+        const Layer* layer=c.FindLayerById(hit.id);
         if(!layer)continue;
         const auto m=c.EffectiveTransform(*layer);
         const double det=double(m.a)*m.d-double(m.b)*m.c;
@@ -1834,8 +1949,10 @@ void EmoteScene::Remove(Compositor& c,const std::string& id) {
     // DeleteLayer on a dotted child cascades to its own descendants; keys here
     // are already full dotted paths, but the loop stays O(installed).
     for(const auto& key:installed_layers_)c.DeleteLayer(key);
-    for(const auto& key:mask_keys_)c.ReleaseStageMasks(key);
+    for(const auto& key:mask_keys_)c.ReleaseStageMask(key);
     mask_keys_.clear();
     installed_layers_.clear();installed_.clear();installed_hits_.clear();installed_hit_owner_.clear();
+    last_render_valid_=false;
+    last_rendered_layers_.clear();
 }
 }
