@@ -15,65 +15,36 @@
 #include <cctype>
 #include <cstdlib>
 #include <string>
-#include <type_traits>
 
 namespace artc {
 namespace {
-// Detect Compositor::TextSpan + 8-arg SetText overload via SFINAE so
-// swarm/script-host compiles standalone and automatically passes per-span
-// inline [font] runs once merged with swarm/render-emote.
-template <typename Comp, typename = void>
-struct HasTextSpanSetText : std::false_type {};
-
-template <typename Comp>
-struct HasTextSpanSetText<
-    Comp,
-    std::void_t<
-        typename Comp::TextSpan,
-        decltype(std::declval<Comp &>().SetText(
-            std::declval<const std::string &>(),
-            std::declval<const std::string &>(),
-            std::declval<float>(),
-            std::declval<uint32_t>(),
-            std::declval<float>(),
-            std::declval<const std::map<std::string, std::string> &>(),
-            std::declval<const std::vector<TextRuby> &>(),
-            std::declval<const std::vector<typename Comp::TextSpan> &>()))>>
-    : std::true_type {};
-
-template <typename Comp, typename PageSpan>
-bool CallSetText(Comp &comp, const std::string &id, const std::string &text,
+template <typename PageSpan>
+bool CallSetText(Compositor &comp, const std::string &id, const std::string &text,
                  float size, uint32_t color, float wrap_width,
                  const std::map<std::string, std::string> &style,
                  const std::vector<TextRuby> &ruby,
                  const std::vector<PageSpan> &spans) {
-    if constexpr (HasTextSpanSetText<Comp>::value) {
-        using Span = typename Comp::TextSpan;
-        std::vector<Span> out;
-        out.reserve(spans.size());
-        for (const auto &s : spans) {
-            Span ts;
-            ts.start = s.start;
-            ts.length = s.length;
-            ts.face = s.face;
-            ts.size = s.size;
-            ts.has_color = s.has_color;
-            ts.color = s.color;
-            ts.outline = s.outline;
-            ts.has_outline_color = s.has_outline_color;
-            ts.outline_color = s.outline_color;
-            ts.shadow = s.shadow;
-            ts.has_shadow_color = s.has_shadow_color;
-            ts.shadow_color = s.shadow_color;
-            ts.has_kerning = s.has_kerning;
-            ts.kerning = s.kerning;
-            out.push_back(std::move(ts));
-        }
-        return comp.SetText(id, text, size, color, wrap_width, style, ruby, out);
-    } else {
-        (void)spans;
-        return comp.SetText(id, text, size, color, wrap_width, style, ruby);
+    std::vector<Compositor::TextSpan> out;
+    out.reserve(spans.size());
+    for (const auto &s : spans) {
+        Compositor::TextSpan ts;
+        ts.start = s.start;
+        ts.length = s.length;
+        ts.face = s.face;
+        ts.size = s.size;
+        ts.has_color = s.has_color;
+        ts.color = s.color;
+        ts.outline = s.outline;
+        ts.has_outline_color = s.has_outline_color;
+        ts.outline_color = s.outline_color;
+        ts.shadow = s.shadow;
+        ts.has_shadow_color = s.has_shadow_color;
+        ts.shadow_color = s.shadow_color;
+        ts.has_kerning = s.has_kerning;
+        ts.kerning = s.kerning;
+        out.push_back(std::move(ts));
     }
+    return comp.SetText(id, text, size, color, wrap_width, style, ruby, out);
 }
 } // namespace
 

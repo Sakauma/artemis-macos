@@ -60,11 +60,25 @@ CALL_RE = re.compile(r"lua: call ([A-Za-z0-9_\.]+)")
 HIT_RE = re.compile(r"click: hit='([^']*)' registered=(\w+)")
 
 
+def clone_save_dir(src_save_dir, out_dir):
+    """Create an isolated per-worker scratch copy of a prepared save_dir."""
+    work_dir = tempfile.mkdtemp(prefix="savedata-work-", dir=out_dir)
+    if src_save_dir and os.path.isdir(src_save_dir):
+        for name in os.listdir(src_save_dir):
+            src_path = os.path.join(src_save_dir, name)
+            if os.path.isfile(src_path):
+                shutil.copy2(src_path, os.path.join(work_dir, name))
+    return work_dir
+
+
 def run_one(binary, game, save_dir, out_dir, tag, nav, click_xy, dump_frame,
             click_frame, end_frame, dump_path=None, timeout=120,
             load_slot=None, keys=None, calls=None, snapshots=None, hover=None,
             drag=None):
-    cmd = [binary, game, "--os", "windows", "--save-dir", save_dir,
+    # Each concurrent worker gets its own scratch copy of save_dir so parallel
+    # artemis-mac processes never race or clobber a shared savedata/.
+    worker_save_dir = clone_save_dir(save_dir, out_dir)
+    cmd = [binary, game, "--os", "windows", "--save-dir", worker_save_dir,
            "--window", "800x450", "--frames", str(end_frame)]
     if load_slot:
         cmd += ["--load-slot", load_slot]
@@ -93,6 +107,8 @@ def run_one(binary, game, save_dir, out_dir, tag, nav, click_xy, dump_frame,
         return proc.returncode, proc.stdout + proc.stderr
     except subprocess.TimeoutExpired as e:
         return -9, (e.stdout or "") + (e.stderr or "") + "\n[timeout]"
+    finally:
+        shutil.rmtree(worker_save_dir, ignore_errors=True)
 
 
 def parse_clickables(txt):
@@ -216,9 +232,13 @@ def main():
     os.makedirs(save_dir)
     copied = 0
     for name in os.listdir(save_src):
-        if name.startswith("save") and (name.endswith(".dat") or name.endswith(".png")):
-            shutil.copy2(os.path.join(save_src, name), os.path.join(save_dir, name))
-            copied += 1
+        if name in ("system.dat", "saveg.dat") or (
+            name.startswith("save") and (name.endswith(".dat") or name.endswith(".png"))
+        ):
+            src_path = os.path.join(save_src, name)
+            if os.path.isfile(src_path):
+                shutil.copy2(src_path, os.path.join(save_dir, name))
+                copied += 1
     print(f"save dir: {save_dir} ({copied} files)", flush=True)
 
     screens = [s for s in SCREENS if not args.only or s in args.only.split(",")]

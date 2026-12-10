@@ -88,11 +88,17 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     src = os.path.join(args.game, "savedata") if os.path.isdir(os.path.join(args.game, "savedata")) else args.game
     save_dir = os.path.join(args.out, "savedata")
+    import shutil
+    if os.path.isdir(save_dir):
+        shutil.rmtree(save_dir)
     os.makedirs(save_dir, exist_ok=True)
     for n in os.listdir(src):
-        if n.startswith("save") and (n.endswith(".dat") or n.endswith(".png")):
-            import shutil
-            shutil.copy2(os.path.join(src, n), os.path.join(save_dir, n))
+        if n in ("system.dat", "saveg.dat") or (
+            n.startswith("save") and (n.endswith(".dat") or n.endswith(".png"))
+        ):
+            src_path = os.path.join(src, n)
+            if os.path.isfile(src_path):
+                shutil.copy2(src_path, os.path.join(save_dir, n))
 
     screens = [s for s in SCREENS if not args.only or s in args.only.split(",")]
     rows = []

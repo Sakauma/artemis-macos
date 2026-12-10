@@ -278,6 +278,10 @@ find_program(ARTC_PYTHON3 NAMES python3 python)
 if(ARTC_PYTHON3)
     add_test(NAME android_exports_checker
              COMMAND ${ARTC_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/android_exports_checker_test.py)
+    add_test(NAME save_converter_regressions
+             COMMAND ${ARTC_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/test_save_converter.py)
+    set_tests_properties(save_converter_regressions PROPERTIES
+                         ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
 endif()
 
 # Synthetic hit geometry exercises host pause and Lua drag behavior without GL.

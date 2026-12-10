@@ -72,7 +72,10 @@ jobs:
           fi
 
       - name: Test emote validation harness
-        run: python3 tools/test_emote_validation.py -v
+        run: PYTHONDONTWRITEBYTECODE=1 python3 tools/test_emote_validation.py -v
+
+      - name: Test Win <-> Mac save converter
+        run: PYTHONDONTWRITEBYTECODE=1 python3 tools/test_save_converter.py
 
       - name: Build and test embedded consumer (add_subdirectory)
         shell: bash

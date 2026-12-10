@@ -17,35 +17,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace artc {
-
-namespace {
-template <typename Player, typename = void>
-struct HasMaskedVideoStart : std::false_type {};
-template <typename Player>
-struct HasMaskedVideoStart<Player, std::void_t<decltype(
-    std::declval<Player &>().Start(
-        std::declval<VideoDecoder::Bytes>(), std::declval<const std::string &>(),
-        false, false, 0, 0.0, std::declval<VideoDecoder::Bytes>()))>>
-    : std::true_type {};
-
-template <typename Player>
-bool StartVideoPlayer(Player &player, VideoDecoder::Bytes bytes,
-                      const std::string &id, bool loop, bool fullscreen,
-                      int gain, double now_ms, VideoDecoder::Bytes mask_bytes) {
-    if constexpr (HasMaskedVideoStart<Player>::value) {
-        return player.Start(std::move(bytes), id, loop, fullscreen, gain, now_ms,
-                            std::move(mask_bytes));
-    } else {
-        (void)mask_bytes;
-        return player.Start(std::move(bytes), id, loop, fullscreen, gain, now_ms);
-    }
-}
-} // namespace
 
 bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
     if (!compositor_) return false;
@@ -122,7 +97,7 @@ bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
         gain = std::atoi(sv->second.c_str());
     }
     gain = std::clamp(gain, 0, 1000);
-    if (!StartVideoPlayer(*player, bytes, id, loop, fullscreen, gain, NowMs(), mask_bytes)) {
+    if (!player->Start(bytes, id, loop, fullscreen, gain, NowMs(), mask_bytes)) {
         Log(kLogError, "video: decoder failed: " + file);
         return true;
     }

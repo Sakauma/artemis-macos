@@ -239,6 +239,8 @@ int main() {
     std::ifstream movie_file(ARTC_TEST_MOVIE,std::ios::binary);
     auto movie=std::make_shared<std::vector<uint8_t>>(std::istreambuf_iterator<char>(movie_file),std::istreambuf_iterator<char>());
     files.push_back({"movie.mp4",*movie});
+    files.push_back({"masked.mp4",*movie});
+    files.push_back({"masked_m.mp4",*movie});
 #endif
     const std::string native_shader=R"(
         precision highp float;
@@ -681,6 +683,27 @@ int main() {
     Check(messages.DoString("e:overrideKey{key=1,status=-1}","restore movie input"),"restore physical pointer input");
     messages.ClickAt(31,31); messages.RunEnterFrame(); messages.EndFrame();
     Check(!messages.IsWaiting(),"restored pointer input can cancel the movie");
+    // End-to-end [video] companion *_m alpha-mask probe:
+    // movie.mp4 is pure red (BT.601 Y ~= 81 -> ~32% alpha when reused as *_m).
+    // Over the solid blue background ("1", z=1), an unmasked layer video ("8", z=8)
+    // hides blue (B < 30), while masked.mp4 automatically pairs masked_m.mp4 so
+    // blue blends through.
+    Check(messages.DoString("e:tag{'video',id='8',file='movie.mp4',loop=1}",
+                            "unmasked layer video"),"start unmasked layer video via tag");
+    c.Draw();
+    const auto plain_px=At(16,16);
+    Check(plain_px[0]>220 && plain_px[2]<30,
+          "unmasked layer video renders opaque red over blue background");
+    Check(messages.DoString("e:tag{'video',id='8',file=''}; e:tag{'lydel',id='8'}",
+                            "stop unmasked layer video"),"remove unmasked layer video");
+    Check(messages.DoString("e:tag{'video',id='8',file='masked.mp4',loop=1}",
+                            "masked layer video"),"start companion-masked layer video via tag");
+    c.Draw();
+    const auto masked_px=At(16,16);
+    Check(masked_px[0]>30 && masked_px[2]>100,
+          "TagVideo probes *_m companion and composites Y-luma alpha over background");
+    Check(messages.DoString("e:tag{'video',id='8',file=''}; e:tag{'lydel',id='8'}",
+                            "stop masked layer video"),"remove masked layer video");
 #endif
     c.ReleaseGl();c.Init(32,32);
     Check(c.SetPixels("1",blue,1,1),"shader background");c.SetProps("1",{{"w","32"},{"h","32"}});
@@ -2066,6 +2089,57 @@ int main() {
               "RestoreScene restores video layer metadata");
         restored.Shutdown();
         hi.Shutdown();
+    }
+
+    // ---- End-to-end inline [font]/[/font] TextSpan integration ------------
+    {
+        artc::Compositor sc;
+        sc.Init(64, 32);
+        sc.SetPackManager(&packs);
+        const uint8_t black[4] = {0, 0, 0, 255};
+        Check(sc.SetPixels("bg", black, 1, 1), "inline span black background");
+        sc.SetProps("bg", {{"left", "0"}, {"top", "0"}, {"w", "64"}, {"h", "32"}, {"z", "-1"}});
+        artc::LuaEngine sl;
+        Check(sl.Init(&packs, artc::Ini{}, "windows", 64, 32, &sc),
+              "lua init for inline font TextSpan integration");
+        Check(sl.DoString(
+                  "e:tag{'chgmsg', id='msg'}\n"
+                  "e:tag{'font', face='font.ttf', size='12', color='ffffff', width='60', outline='0', shadow='0'}\n"
+                  "e:tag{'print', data='A'}\n"
+                  "e:tag{'font', color='ff0000'}\n"
+                  "e:tag{'print', data='A'}\n"
+                  "e:tag{'/font'}\n"
+                  "e:tag{'print', data='A'}\n"
+                  "e:tag{'/chgmsg'}",
+                  "inline-font-spans"),
+              "dispatch inline [font] color span between plain prints");
+        sc.SetProps("msg", {{"left", "0"}, {"top", "0"}});
+        glViewport(0, 0, 64, 32);
+        sc.Draw();
+        const auto *ml = sc.FindLayerById("msg");
+        Check(ml && ml->glyphs.size() == 3, "inline font integration laid out 3 glyphs");
+        auto sample_sc = [&](int x, int y) {
+            uint8_t px[4]{};
+            glReadPixels(x, 32 - 1 - y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            return std::array<uint8_t, 4>{px[0], px[1], px[2], px[3]};
+        };
+        if (ml && ml->glyphs.size() == 3) {
+            auto center_of = [&](size_t idx) {
+                const auto &g = ml->glyphs[idx];
+                return sample_sc(static_cast<int>(g.x + g.w * 0.5f),
+                                 static_cast<int>(g.y + g.h * 0.5f));
+            };
+            const auto p0 = center_of(0);
+            const auto p1 = center_of(1);
+            const auto p2 = center_of(2);
+            Check(p0[0] > 200 && p0[1] > 200 && p0[2] > 200,
+                  "inline TextSpan glyph 0 stays white");
+            Check(p1[0] > 200 && p1[1] < 40 && p1[2] < 40,
+                  "inline TextSpan glyph 1 renders red inside [font color=ff0000]");
+            Check(p2[0] > 200 && p2[1] > 200 && p2[2] > 200,
+                  "inline TextSpan glyph 2 restores white after [/font]");
+        }
+        sc.Shutdown();
     }
 
     // ---- ARTC_ASYNC_DECODE=1 + ReleaseGl() counter underflow / wait safety ----

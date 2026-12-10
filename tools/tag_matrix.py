@@ -14,16 +14,19 @@ Reference extraction is deliberately permissive: any `"tagname"` string literal
 that looks like a tag identifier is collected.
 """
 import argparse
+import glob
 import json
 import os
 import re
 import sys
 
-ENGINE_SRC = os.path.join(os.path.dirname(__file__), "..", "src", "script", "lua_engine.cpp")
-ASB_SRC = os.path.join(os.path.dirname(__file__), "..", "src", "script", "asb_parser.cpp")
+SCRIPT_DIR = os.path.join(os.path.dirname(__file__), "..", "src", "script")
+ASB_SRC = os.path.join(SCRIPT_DIR, "asb_parser.cpp")
 
-# `tagname == "foo"` / `c.name != "foo"` / `{"foo", l_handler}` method entries.
-DISPATCH_RE = re.compile(r'\b(?:tagname|c\.name|kCommand)\s*==\s*"([^"]+)"')
+# Dispatch table entries in lua_tag_dispatch.cpp (`{"foo", &LuaEngine::Tag...}`)
+TABLE_RE = re.compile(r'\{"([^"]+)"\s*,\s*&LuaEngine::Tag[A-Za-z0-9_]+\}')
+# `tag == "foo"` / `tagname == "foo"` / `c.name == "foo"` comparisons in handlers.
+DISPATCH_RE = re.compile(r'\b(?:tag|tagname|c\.name|kCommand)\s*==\s*"([^"]+)"')
 # Native control flow in the .asb runner (if/elseif/else/loop/goto).
 ASB_RE = re.compile(r'\bline\.command\s*==\s*"([^"]+)"')
 METHODS_RE = re.compile(r'\{"([a-zA-Z_][a-zA-Z0-9_]*)"\s*,\s*l_[a-zA-Z0-9_]+\}')
@@ -32,9 +35,20 @@ REFERENCE_RE = re.compile(r'"([a-z_][a-z0-9_/@]*)"')
 
 def engine_tags():
     tags = set()
-    for path, pattern in ((ENGINE_SRC, DISPATCH_RE), (ASB_SRC, ASB_RE)):
+    lua_sources = sorted(set(
+        [os.path.join(SCRIPT_DIR, "lua_engine.cpp"),
+         os.path.join(SCRIPT_DIR, "lua_tag_dispatch.cpp")]
+        + glob.glob(os.path.join(SCRIPT_DIR, "lua_tags_*.cpp"))
+    ))
+    for path in lua_sources:
+        if not os.path.exists(path):
+            continue
         with open(path, encoding="utf-8", errors="replace") as f:
-            tags |= set(pattern.findall(f.read()))
+            text = f.read()
+        tags |= set(TABLE_RE.findall(text))
+        tags |= set(DISPATCH_RE.findall(text))
+    with open(ASB_SRC, encoding="utf-8", errors="replace") as f:
+        tags |= set(ASB_RE.findall(f.read()))
     return tags
 
 
