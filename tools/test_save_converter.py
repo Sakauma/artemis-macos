@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
-"""Comprehensive automated test suite for tools/henpri_save_converter.py.
+"""Comprehensive automated test suite for tools/artemis_save_converter.py
+and its backward-compatible wrapper tools/henpri_save_converter.py.
 
-Tests all codecs and conversion paths without requiring commercial game files:
+Tests all codecs and conversion paths using 100% synthetic generated fixtures:
   1. Pluto 2.x 64-bit, 32-bit, and legacy pure-data text parser (cycles, shared
      refs, binary strings with NULs, table keys, negative/scientific numbers,
      RCE/injection rejection).
   2. BOWS + ARCV v2 sidecar -> Windows BOWS (strips field 200, rebuilds exact
-     0x1401403f0 root field order & FIFO sub-object directory, preserves BGM/SE
-     audio, text/layer journals, VM carets, filters leaked g./s./t. vars).
+     Artemis CSerializer root field order & FIFO sub-object directory, preserves
+     BGM/SE audio, text/layer journals, VM carets, filters leaked g./s./t. vars).
   3. Standalone ARCV v2 and ARCV v1 -> Windows BOWS conversion.
   4. PNG RGBA (color_type=6) -> Windows RGB (color_type=2) conversion across all
      5 PNG scanline filters (None, Sub, Up, Average, Paeth) + CRC validation.
   5. Full directory Win -> Mac -> Win and Mac -> Win -> Mac round-trips including
-     system.dat/saveg.dat splitting/merging, leaked slot var removal, empty slot
-     date recovery, and legacy pluto.lua text upgrading.
+     system/global splitting/merging, leaked slot var removal, empty slot date
+     recovery, and legacy pluto.lua text upgrading — tested through BOTH
+     `artemis_save_converter` AND backward-compatible `henpri_save_converter`.
+  6. Custom non-default Artemis save filenames/paths (`--system-file`,
+     `--global-file`, `--slot-pattern`) and path-traversal rejection.
 """
 from __future__ import annotations
 
-import os
+import contextlib
+import io
+import json
 from pathlib import Path
 import struct
 import sys
@@ -26,10 +32,11 @@ import zlib
 
 TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
-import henpri_save_converter as conv  # noqa: E402
+import artemis_save_converter as artemis_conv  # noqa: E402
+import henpri_save_converter as henpri_conv  # noqa: E402
 
 
-def make_rgba_png_all_filters(width: int = 8, height: int = 5) -> bytes:
+def make_rgba_png_all_filters(conv, width: int = 8, height: int = 5) -> bytes:
     """Create a valid 8-bit RGBA PNG using filter types 0,1,2,3,4 on rows 0..4."""
     pixels = []
     for y in range(height):
@@ -73,9 +80,8 @@ def make_rgba_png_all_filters(width: int = 8, height: int = 5) -> bytes:
     return conv.PNG_SIG + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
 
 
-def encode_arcv_v2(variables: dict[str, bytes], scene: list[conv.SavedCommand],
-                   audio: list[conv.SavedCommand]) -> bytes:
-    def put_sec(out: conv.BinWriter, sec: conv.BinWriter) -> None:
+def encode_arcv_v2(conv, variables: dict[str, bytes], scene: list, audio: list) -> bytes:
+    def put_sec(out, sec) -> None:
         out.u32(sec.size())
         out.raw(sec.to_bytes())
 
@@ -95,7 +101,7 @@ def encode_arcv_v2(variables: dict[str, bytes], scene: list[conv.SavedCommand],
     sc = conv.BinWriter()
     sc.u32(0)
 
-    def write_cmds(cmds: list[conv.SavedCommand]) -> conv.BinWriter:
+    def write_cmds(cmds: list):
         cw = conv.BinWriter()
         cw.u32(len(cmds))
         for c in cmds:
@@ -120,7 +126,7 @@ def encode_arcv_v2(variables: dict[str, bytes], scene: list[conv.SavedCommand],
     return out.to_bytes()
 
 
-def test_pluto_codecs() -> None:
+def test_pluto_codecs(conv) -> None:
     # Build cyclic table with binary string, bool, float, table key, shared ref
     shared = conv.PlutoTable(entries=[(conv.PlutoString(b"k"), conv.PlutoBool(True))])
     root = conv.PlutoTable(entries=[
@@ -181,8 +187,8 @@ def test_pluto_codecs() -> None:
             pass
 
 
-def test_png_rgba_to_rgb() -> None:
-    rgba_png = make_rgba_png_all_filters(8, 5)
+def test_png_rgba_to_rgb(conv) -> None:
+    rgba_png = make_rgba_png_all_filters(conv, 8, 5)
     info0 = conv.inspect_png(rgba_png)
     assert info0["color_type"] == 6 and info0["width"] == 8 and info0["height"] == 5
 
@@ -196,8 +202,8 @@ def test_png_rgba_to_rgb() -> None:
     assert not converted2 and rgb_png2 == rgb_png
 
 
-def test_full_directory_conversions() -> None:
-    with tempfile.TemporaryDirectory(prefix="henpri_conv_test_") as tmp:
+def test_full_directory_conversions(conv) -> None:
+    with tempfile.TemporaryDirectory(prefix="artemis_conv_test_") as tmp:
         root = Path(tmp)
         mac_dir = root / "mac_in"
         mac_dir.mkdir()
@@ -205,7 +211,7 @@ def test_full_directory_conversions() -> None:
         # Build synthetic Mac directory with:
         #  - system.dat (raw VariableBank with legacy pluto text g.config, 32-bit g.script,
         #    64-bit g.system with empty slot date, s.* portable settings, Mac s.savepath,
-        #    and leaked slot vars btn/log/scr)
+        #    and leaked slot vars scr/log)
         #  - saveg.dat (BOWG with engine read_lines + stale g.script)
         #  - save0001.dat (Mac BOWS with field 200 ARCV v2 sidecar + audio + leaked g.* in f30)
         #  - save0001.png (macOS 8-bit RGBA PNG)
@@ -246,7 +252,7 @@ def test_full_directory_conversions() -> None:
             word=8,
         )
         slot_scr = conv.encode_pluto_binary(
-            conv.PlutoTable(entries=[(conv.PlutoString(b"chapter"), conv.PlutoString(b"03_th01"))]),
+            conv.PlutoTable(entries=[(conv.PlutoString(b"chapter"), conv.PlutoString(b"ch01_scene01"))]),
             word=8,
         )
 
@@ -257,7 +263,7 @@ def test_full_directory_conversions() -> None:
             "g.system": g_system,
             "s.bgmvol": b"85",
             "s.sevol": b"400",
-            "s.savepath": b"/Users/test/HENPRI/savedata",
+            "s.savepath": b"/Users/test/SyntheticGame/savedata",
             "scr": slot_scr,  # leaked slot var!
             "log": b"0",      # leaked slot var!
         }
@@ -274,11 +280,13 @@ def test_full_directory_conversions() -> None:
             conv.SavedCommand("video", {"id": "mv", "file": "op.mp4"}),  # mac-only scene cmd
         ]
         audio1 = [
-            conv.SavedCommand("splay", {"file": ":bgm/hprison_bgm01_a.ogg", "loop": "1", "gain": "900"}),
+            conv.SavedCommand("splay", {"file": ":bgm/theme_01.ogg", "loop": "1", "gain": "900"}),
             conv.SavedCommand("span", {"pan": "15"}),
             conv.SavedCommand("seplay", {"id": "3", "file": ":se/door.ogg"}),
         ]
-        sidecar1 = encode_arcv_v2({"scr": slot_scr, "log": b't1 = {}\nt1["c"] = 3\nreturn t1'}, scene1, audio1)
+        sidecar1 = encode_arcv_v2(
+            conv, {"scr": slot_scr, "log": b't1 = {}\nt1["c"] = 3\nreturn t1'}, scene1, audio1
+        )
         # Construct an old-style Mac BOWS (only 2 directory objects + field 200 + leaked g.config in f30)
         bw = conv.BinWriter()
         f24 = bw.size(); bw.u32(1); bw.utf8_str("1.80.mw.adv_adv"); bw.u32(1)
@@ -292,10 +300,10 @@ def test_full_directory_conversions() -> None:
             (f30, [(2, f30)]),
         ])
         (mac_dir / "save0001.dat").write_bytes(mac_bows)
-        (mac_dir / "save0001.png").write_bytes(make_rgba_png_all_filters(16, 10))
+        (mac_dir / "save0001.png").write_bytes(make_rgba_png_all_filters(conv, 16, 10))
 
         # Write save0002.dat (standalone ARCV v2) and save0003.dat (legacy ARCV v1)
-        (mac_dir / "save0002.dat").write_bytes(encode_arcv_v2({"scr": slot_scr}, scene1, []))
+        (mac_dir / "save0002.dat").write_bytes(encode_arcv_v2(conv, {"scr": slot_scr}, scene1, []))
         (mac_dir / "save0003.dat").write_bytes(conv.encode_variable_bank({"scr": slot_scr}, checkpoint=True))
 
         # --- Mac -> Win ---
@@ -306,8 +314,10 @@ def test_full_directory_conversions() -> None:
         assert res_m2w["globals"]["repaired_empty_dates"] == 2  # slots 1 and 3
 
         # Verify strict Windows compliance
-        rc = conv.main(["verify", "--win", str(win_dir)])
-        assert rc == 0, "mac2win output failed verify --win!"
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            rc = conv.main(["verify", "--win", str(win_dir)])
+        assert rc == 0, f"mac2win output failed verify --win: {out_buf.getvalue()}"
 
         # Check system.dat has NO macOS path and NO leaked keys
         win_sys = conv.decode_bowx_system((win_dir / "system.dat").read_bytes())
@@ -344,7 +354,8 @@ def test_full_directory_conversions() -> None:
         win_rt = root / "win_rt"
         conv.convert_win_to_mac(win_dir, mac_rt)
         conv.convert_mac_to_win(mac_rt, win_rt)
-        assert conv.main(["verify", "--win", str(win_rt)]) == 0
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert conv.main(["verify", "--win", str(win_rt)]) == 0
         for name in ("save0001.dat", "save0002.dat", "save0003.dat", "save0001.png"):
             assert (win_dir / name).read_bytes() == (win_rt / name).read_bytes(), f"mismatch on {name}"
         assert conv.decode_bowg_globals((win_dir / "saveg.dat").read_bytes()) == \
@@ -353,11 +364,134 @@ def test_full_directory_conversions() -> None:
                conv.decode_bowx_system((win_rt / "system.dat").read_bytes())
 
 
+def test_custom_filenames_and_cli_flags(conv) -> None:
+    """Verify non-default Artemis save filenames/paths via --system-file,
+    --global-file, and --slot-pattern in both CLI and Python API.
+    """
+    with tempfile.TemporaryDirectory(prefix="artemis_custom_names_") as tmp:
+        root = Path(tmp)
+        mac_custom = root / "custom_game_saves" / "profile_a"
+        mac_custom.mkdir(parents=True)
+
+        g_script = conv.encode_pluto_binary(
+            conv.PlutoTable(entries=[(conv.PlutoString(b"flag"), conv.PlutoBool(True))]),
+            word=8,
+        )
+        g_sys = conv.encode_pluto_binary(
+            conv.PlutoTable(entries=[
+                (conv.PlutoString(b"saveslot"), conv.PlutoTable(entries=[
+                    (conv.PlutoNumber.from_float(1.0), conv.PlutoTable(entries=[
+                        (conv.PlutoString(b"file"), conv.PlutoString(b"slot_001")),
+                    ])),
+                ])),
+            ]),
+            word=8,
+        )
+        slot_scr = conv.encode_pluto_binary(
+            conv.PlutoTable(entries=[(conv.PlutoString(b"scene"), conv.PlutoString(b"intro"))]),
+            word=8,
+        )
+
+        # Custom filenames: sys_cfg.dat, glob_bank.dat, slot_001.dat, slot_001.png
+        (mac_custom / "sys_cfg.dat").write_bytes(conv.encode_variable_bank({
+            "g.script": g_script,
+            "g.system": g_sys,
+            "s.bgmvol": b"70",
+            "s.savepath": b"/Users/test/CustomTitle/profile_a",
+        }))
+        (mac_custom / "glob_bank.dat").write_bytes(conv.encode_bowg_globals(
+            {"script/intro.iet": [1, 2, 3]},
+            {"g.script": g_script},
+        ))
+        (mac_custom / "slot_001.dat").write_bytes(encode_arcv_v2(
+            conv, {"scr": slot_scr},
+            [conv.SavedCommand("lyc", {"id": "bg", "file": ":bg/sky"})],
+            [],
+        ))
+        (mac_custom / "slot_001.png").write_bytes(make_rgba_png_all_filters(conv, 12, 8))
+        # Unrelated .dat file that does NOT match --slot-pattern "slot_*.dat"
+        (mac_custom / "unrelated.dat").write_bytes(b"NOT_A_SAVE_FILE")
+
+        win_out = root / "win_custom"
+        mac_rt = root / "mac_custom_rt"
+        flags = [
+            "--system-file", "sys_cfg.dat",
+            "--global-file", "glob_bank.dat",
+            "--slot-pattern", "slot_*.dat",
+        ]
+
+        # CLI mac2win
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = conv.main(["mac2win", str(mac_custom), str(win_out), *flags, "--json"])
+        assert rc == 0
+        m2w_json = json.loads(buf.getvalue())
+        assert m2w_json["system"]["file"] == "sys_cfg.dat"
+        assert m2w_json["globals"]["file"] == "glob_bank.dat"
+        assert list(m2w_json["slots"].keys()) == ["slot_001.dat"]
+        assert not (win_out / "unrelated.dat").exists()
+
+        # CLI verify --win with custom flags
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert conv.main(["verify", "--win", str(win_out), *flags]) == 0
+
+        # CLI inspect --json with custom flags
+        ibuf = io.StringIO()
+        with contextlib.redirect_stdout(ibuf):
+            assert conv.main(["inspect", str(win_out), *flags, "--json"]) == 0
+        insp = json.loads(ibuf.getvalue())
+        names = {f["file"] for f in insp["files"]}
+        assert names == {"sys_cfg.dat", "glob_bank.dat", "slot_001.dat", "slot_001.png"}, names
+
+        # CLI win2mac round-trip with custom flags
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert conv.main(["win2mac", str(win_out), str(mac_rt), *flags]) == 0
+        assert (mac_rt / "sys_cfg.dat").is_file()
+        assert (mac_rt / "glob_bank.dat").is_file()
+        assert (mac_rt / "slot_001.dat").is_file()
+        assert (mac_rt / "slot_001.png").is_file()
+
+        # Reject path traversal in --system-file
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            bad_rc = conv.main([
+                "win2mac", str(win_out), str(root / "bad_out"),
+                "--system-file", "../escape.dat",
+            ])
+        assert bad_rc == 2
+
+
+def test_wrapper_symbol_compatibility() -> None:
+    """Confirm henpri_save_converter re-exports all API symbols cleanly."""
+    for sym in (
+        "BOW_VERSION",
+        "ARTEMIS_ROOT_FIELD_ORDER",
+        "HENPRI_ROOT_FIELD_ORDER",
+        "ARTEMIS_ROOT_RANK",
+        "HENPRI_ROOT_RANK",
+        "SaveFormatError",
+        "PlutoTable",
+        "decode_pluto",
+        "encode_pluto_binary",
+        "parse_bows",
+        "verify_bows_win_fifo",
+        "convert_win_to_mac",
+        "convert_mac_to_win",
+        "inspect_target",
+        "main",
+    ):
+        assert hasattr(artemis_conv, sym), f"artemis_save_converter missing {sym}"
+        assert hasattr(henpri_conv, sym), f"henpri_save_converter missing {sym}"
+
+
 def main() -> int:
-    test_pluto_codecs()
-    test_png_rgba_to_rgb()
-    test_full_directory_conversions()
-    print("test_save_converter: all tests passed")
+    test_wrapper_symbol_compatibility()
+    for mod in (artemis_conv, henpri_conv):
+        test_pluto_codecs(mod)
+        test_png_rgba_to_rgb(mod)
+        test_full_directory_conversions(mod)
+        test_custom_filenames_and_cli_flags(mod)
+    print("test_save_converter: all tests passed (artemis_save_converter + henpri_save_converter)")
     return 0
 
 
