@@ -107,6 +107,7 @@ public:
     int stageH() const { return stage_h_; }
     const std::string &saveDir() const { return save_dir_; }
     const std::string &osId() const { return os_id_; }
+    const std::string &title() const { return title_; }
 
     // Process-wide "current instance": lets the JNI shims (audio pause hooks,
     // DebugBridge host queries) reach whichever host started an engine,
@@ -130,6 +131,7 @@ private:
     std::unique_ptr<AsbRunner> runner_;
     std::string os_id_ = "windows";
     std::string save_dir_;
+    std::string title_;
     int stage_w_ = 1280;
     int stage_h_ = 720;
 };

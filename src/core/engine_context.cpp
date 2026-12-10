@@ -5,10 +5,12 @@
 #include "audio/audio_channels.h"
 #include "log/logger.h"
 #include "pack/pack_manager.h"
+#include "pack/pf8_reader.h"
 #include "render/compositor.h"
 #include "script/asb_parser.h"
 #include "script/iet_interpreter.h"
 #include "script/lua_engine.h"
+#include "util/encoding.h"
 
 #include <algorithm>
 #include <cctype>
@@ -29,6 +31,67 @@ bool EndsWith(const std::string &s, const std::string &suffix) {
            s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+std::string FileBasename(const std::string &path) {
+    const size_t slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+std::string DirBasename(const std::string &dir) {
+    std::string trimmed = dir;
+    while (trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\'))
+        trimmed.pop_back();
+    return FileBasename(trimmed);
+}
+
+bool IsValidUtf8(const std::string &s) {
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            ++i;
+        } else if (c >= 0xC2 && c <= 0xDF) {
+            if (i + 1 >= n || (static_cast<unsigned char>(s[i + 1]) & 0xC0) != 0x80)
+                return false;
+            i += 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            if (i + 2 >= n) return false;
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) return false;
+            if (c == 0xE0 && c1 < 0xA0) return false;
+            if (c == 0xED && c1 > 0x9F) return false;
+            i += 3;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            if (i + 3 >= n) return false;
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+            const unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80)
+                return false;
+            if (c == 0xF0 && c1 < 0x90) return false;
+            if (c == 0xF4 && c1 > 0x8F) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string DecodeTitleToUtf8(const std::string &raw, const std::string &charset) {
+    if (raw.empty()) return {};
+    const std::string cs = ToLower(charset);
+    std::string converted;
+    if (cs == "shift_jis" || cs == "sjis" || cs == "cp932" || cs == "ms932") {
+        if (ShiftJisToUtf8(raw, converted)) return converted;
+        return IsValidUtf8(raw) ? raw : std::string{};
+    }
+    if (IsValidUtf8(raw)) return raw;
+    if (ShiftJisToUtf8(raw, converted)) return converted;
+    return {};
+}
+
 // See EngineContext::Current — registry only (hosts publish their instance).
 EngineContext *g_current_ctx = nullptr;
 
@@ -37,8 +100,11 @@ EngineContext *g_current_ctx = nullptr;
 EngineContext::EngineContext() = default;
 EngineContext::~EngineContext() { Shutdown(); }
 
-// A directory holding root.pfs (and its patch chain), or a direct .pfs path.
-// root.pfs sorts first, matching every host's historical resolution.
+// Resolve the primary pack in `data_dir` (or return a direct .pfs path):
+//   1. root.pfs (case-insensitive, matching every host's historical resolution)
+//   2. <basename_of_dir>.pfs (case-insensitive, e.g. MyGame/MyGame.pfs)
+//   3. First .pfs containing system.ini (when multiple packs exist)
+//   4. Alphabetically first .pfs
 std::string EngineContext::ResolvePack(const std::string &data_dir,
                                        const PackManager::FileProvider *provider) const {
     std::vector<std::string> packs;
@@ -54,20 +120,49 @@ std::string EngineContext::ResolvePack(const std::string &data_dir,
             if (EndsWith(ToLower(name), ".pfs")) packs.push_back(data_dir + "/" + name);
         }
     } else {
-    if (!fs::is_directory(data_dir)) return data_dir;
-    for (const auto &e : fs::directory_iterator(data_dir)) {
-        if (e.is_regular_file() &&
-            EndsWith(ToLower(e.path().filename().string()), ".pfs"))
-            packs.push_back(e.path().string());
-    }
+        std::error_code ec;
+        if (!fs::is_directory(data_dir, ec)) return data_dir;
+        for (const auto &e : fs::directory_iterator(data_dir, ec)) {
+            std::error_code file_ec;
+            if (e.is_regular_file(file_ec) &&
+                EndsWith(ToLower(e.path().filename().string()), ".pfs"))
+                packs.push_back(e.path().string());
+        }
     }
     if (packs.empty()) return {};
-    std::sort(packs.begin(), packs.end(), [](const std::string &a, const std::string &b) {
-        const bool ra = EndsWith(ToLower(a), "/root.pfs");
-        const bool rb = EndsWith(ToLower(b), "/root.pfs");
-        if (ra != rb) return ra;
-        return a < b;
-    });
+    if (packs.size() == 1) return packs.front();
+
+    std::sort(packs.begin(), packs.end());
+
+    // 1. root.pfs always wins.
+    for (const auto &p : packs) {
+        if (ToLower(FileBasename(p)) == "root.pfs") return p;
+    }
+
+    // 2. <basename_of_dir>.pfs (case-insensitive) beats unrelated side packs.
+    const std::string dir_base = DirBasename(data_dir);
+    if (!dir_base.empty() && dir_base != "." && dir_base != ".." && dir_base != "/") {
+        const std::string want = ToLower(dir_base) + ".pfs";
+        for (const auto &p : packs) {
+            if (ToLower(FileBasename(p)) == want) return p;
+        }
+    }
+
+    // 3. Prefer a pack whose index contains system.ini.
+    for (const auto &p : packs) {
+        Pf8Reader probe;
+        bool opened = false;
+        if (provider && provider->openRead) {
+            const int fd = provider->openRead(p);
+            if (fd >= 0) opened = probe.OpenFd(p, fd);
+        } else {
+            opened = probe.Open(p);
+        }
+        Pf8Entry entry;
+        if (opened && probe.Find("system.ini", entry)) return p;
+    }
+
+    // 4. Deterministic fallback.
     return packs.front();
 }
 
@@ -108,17 +203,24 @@ bool EngineContext::Open(const std::string &data_dir, const std::string &os_id,
     os_id_ = os_id;
     if (packs_) return true;  // keep the current chain until Shutdown()
     const std::string pack = ResolvePack(data_dir, provider.list ? &provider : nullptr);
-    if (pack.empty()) {
-        Log(kLogError, "engine: no .pfs pack at " + data_dir);
-        return false;
-    }
-    save_dir_ = save_dir.empty() ? fs::path(pack).parent_path().string() : save_dir;
     packs_ = std::make_unique<PackManager>();
-    if (!packs_->OpenChain(pack, explicit_key, provider)) {
-        Log(kLogError, "engine: cannot open pack chain: " + pack);
+    std::string opened_desc;
+    if (!pack.empty()) {
+        if (!packs_->OpenChain(pack, explicit_key, provider)) {
+            Log(kLogError, "engine: cannot open pack chain: " + pack);
+            Shutdown();
+            return false;
+        }
+        opened_desc = pack;
+    } else if (packs_->OpenLooseDir(data_dir, provider)) {
+        opened_desc = fs::path(packs_->PackPath()).parent_path().string() + " (loose)";
+    } else {
+        Log(kLogError, "engine: no .pfs pack or loose system.ini at " + data_dir);
         Shutdown();
         return false;
     }
+    const fs::path base_dir = fs::path(packs_->PackPath()).parent_path();
+    save_dir_ = save_dir.empty() ? base_dir.string() : save_dir;
     // The compositor object belongs to the opened graph; its GL allocation
     // is deferred to Start(true). Window detach/reattach retains this object
     // and the live session; only explicit reset or shutdown releases it.
@@ -127,8 +229,17 @@ bool EngineContext::Open(const std::string &data_dir, const std::string &os_id,
         compositor_->SetPackManager(packs_.get());
     }
     std::vector<uint8_t> ini_bytes;
-    if (packs_->Read("system.ini", ini_bytes))
-        ini_.Parse(std::string(ini_bytes.begin(), ini_bytes.end()));
+    if (packs_->Read("system.ini", ini_bytes)) {
+        std::string ini_text(ini_bytes.begin(), ini_bytes.end());
+        if (ini_text.size() >= 3 &&
+            static_cast<unsigned char>(ini_text[0]) == 0xEF &&
+            static_cast<unsigned char>(ini_text[1]) == 0xBB &&
+            static_cast<unsigned char>(ini_text[2]) == 0xBF) {
+            ini_text.erase(0, 3);
+        }
+        ini_.Parse(ini_text);
+    }
+    title_ = DecodeTitleToUtf8(StageString("TITLE", ""), StageString("CHARSET", ""));
     if (save_dir.empty()) {
         // Honor system.ini SAVEPATH (HENPRI.exe 0x14009a169) only when the host
         // did not supply an explicit save directory, and reject absolute or
@@ -144,7 +255,7 @@ bool EngineContext::Open(const std::string &data_dir, const std::string &os_id,
                 if (part == "..") { safe = false; break; }
             }
             if (safe)
-                save_dir_ = (fs::path(pack).parent_path() / rel).lexically_normal().string();
+                save_dir_ = (base_dir / rel).lexically_normal().string();
         }
     }
     audio_ = audio_factory_ ? audio_factory_() : std::make_unique<Audio>();
@@ -152,7 +263,7 @@ bool EngineContext::Open(const std::string &data_dir, const std::string &os_id,
     sounds_ = std::make_unique<AudioChannels>(*audio_);
     stage_w_ = std::max(1, StageInt("WIDTH", 1280));
     stage_h_ = std::max(1, StageInt("HEIGHT", 720));
-    Log(kLogInfo, "engine: pack=" + pack + " os=" + os_id_ + " stage=" +
+    Log(kLogInfo, "engine: pack=" + opened_desc + " os=" + os_id_ + " stage=" +
                       std::to_string(stage_w_) + "x" + std::to_string(stage_h_));
     return true;
 }
@@ -273,6 +384,7 @@ void EngineContext::Shutdown() {
     packs_.reset();
     ini_ = Ini{};
     save_dir_.clear();
+    title_.clear();
     os_id_ = "windows";
     stage_w_ = 1280;
     stage_h_ = 720;

@@ -128,6 +128,44 @@ bool PackManager::OpenChain(const std::string &base_path,
     return true;
 }
 
+bool PackManager::OpenLooseDir(const std::string &dir) {
+    return OpenLooseDir(dir, {});
+}
+
+bool PackManager::OpenLooseDir(const std::string &dir,
+                               const FileProvider &provider) {
+    packs_.clear();
+    base_path_.clear();
+    provider_ = {};
+    if (dir.empty()) return false;
+
+    std::string trimmed = dir;
+    while (trimmed.size() > 1 && (trimmed.back() == '/' || trimmed.back() == '\\'))
+        trimmed.pop_back();
+
+    if (!provider.list && !provider.read && !provider.openRead) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(trimmed, ec)) return false;
+    }
+
+    provider_ = provider;
+    base_path_ = (trimmed == "/") ? "/system.ini" : (trimmed + "/system.ini");
+
+    bool has_ini = false;
+    if (provider_.read) {
+        std::vector<uint8_t> probe;
+        has_ini = Read("system.ini", probe);
+    } else {
+        has_ini = Exists("system.ini");
+    }
+    if (!has_ini) {
+        base_path_.clear();
+        provider_ = {};
+        return false;
+    }
+    return true;
+}
+
 bool PackManager::Read(const std::string &name, std::vector<uint8_t> &out) const {
     // On the local filesystem, HENPRI.exe checks loose files on disk BEFORE
     // `.pfs` archives (CPackFile::Open 0x14017ceff). When a FileProvider is
@@ -182,6 +220,30 @@ std::string PackManager::FindFont() const {
             }
             if (fallback.empty()) fallback = e.name;
         }
+    }
+    if (fallback.empty() && packs_.empty() && !base_path_.empty() &&
+        !provider_.read && !provider_.openRead) {
+        const auto root = std::filesystem::path(base_path_).parent_path();
+        auto scan_dir = [](const std::filesystem::path &dir,
+                           const std::string &prefix) -> std::string {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(dir, ec)) return {};
+            std::vector<std::string> found;
+            for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+                std::error_code fec;
+                if (!entry.is_regular_file(fec)) continue;
+                const std::string fname = entry.path().filename().string();
+                const size_t dot = fname.rfind('.');
+                if (dot == std::string::npos) continue;
+                const std::string ext = AsciiLower(fname.substr(dot));
+                if (ext == ".ttf" || ext == ".otf") found.push_back(prefix + fname);
+            }
+            std::sort(found.begin(), found.end());
+            return found.empty() ? std::string{} : found.front();
+        };
+        if (std::string in_font = scan_dir(root / "font", "font/"); !in_font.empty())
+            return in_font;
+        return scan_dir(root, "");
     }
     return fallback;
 }

@@ -2,6 +2,11 @@
 build-*/
 build-host/
 build-android/
+build-macos/
+build-henpri/
+
+# macOS app bundles (never commit)
+*.app/
 
 # compiled artifacts
 *.so
@@ -40,5 +45,6 @@ savedata/
 !tests/data/tone_a.ogg
 !tests/data/tone_b.ogg
 
-# Python bytecode from the audit tools
-tools/__pycache__/
+# Python bytecode
+__pycache__/
+*.pyc

@@ -280,8 +280,16 @@ if(ARTC_PYTHON3)
              COMMAND ${ARTC_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/android_exports_checker_test.py)
     add_test(NAME save_converter_regressions
              COMMAND ${ARTC_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/test_save_converter.py)
-    set_tests_properties(save_converter_regressions PROPERTIES
-                         ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+    add_test(NAME artemis_doctor_regressions
+             COMMAND ${ARTC_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/test_artemis_doctor.py)
+    add_test(NAME artemis_packager_regressions
+             COMMAND ${ARTC_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/test_artemis_packager.py)
+    set_tests_properties(
+        android_exports_checker
+        save_converter_regressions
+        artemis_doctor_regressions
+        artemis_packager_regressions
+        PROPERTIES ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
 endif()
 
 # Synthetic hit geometry exercises host pause and Lua drag behavior without GL.
