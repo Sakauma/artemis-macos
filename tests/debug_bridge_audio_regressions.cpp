@@ -89,6 +89,7 @@ bool Audio::Play(const std::string&,const std::string&,bool,int) {
 }
 bool Audio::PlayStream(const std::string&,std::unique_ptr<PcmStream>,int) {return false;}
 double Audio::PlaybackMs(const std::string&) const {return -1;}
+double Audio::DurationMs(const std::string&) const {return -1;}
 void Audio::Stop(const std::string&) {}
 void Audio::StopAll() {}
 bool Audio::IsPlaying(const std::string&) const {return false;}

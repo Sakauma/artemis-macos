@@ -84,7 +84,9 @@ bool LuaEngine::TagAudio(const std::string &tag, TagAttrs &m) {
 }
 
 bool LuaEngine::TagAllSoundStopRaw(lua_State *L) {
+    (void)L;
     if (audio_) audio_->StopAll();
+    if (sounds_) sounds_->Reset();
     onsoundfinish_.clear();
     soundfinish_seen_.clear();
     return true;

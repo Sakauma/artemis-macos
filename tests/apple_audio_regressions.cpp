@@ -15,12 +15,17 @@
 #include "audio/audio.h"
 #include "audio/pcm_stream.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <pthread.h>
 #include <string>
 #include <thread>
 
@@ -76,6 +81,106 @@ private:
     int sr_;
     uint64_t total_;
     uint64_t pos_ = 0;
+};
+
+// Verifies decoding happens off the CoreAudio RT IO thread (only on the caller
+// prime thread and the dedicated artc-audio-feed thread), never concurrently.
+class FeedThreadCheckedStream : public artc::PcmStream {
+public:
+    struct Stats {
+        std::atomic<int> caller_reads{0};
+        std::atomic<int> feed_reads{0};
+        std::atomic<int> unexpected_thread_reads{0};
+        std::atomic<int> concurrent_access{0};
+    };
+
+    FeedThreadCheckedStream(int sample_rate, uint64_t frames,
+                            std::thread::id caller_tid,
+                            std::shared_ptr<Stats> stats,
+                            int slow_chunk_ms = 0)
+        : sr_(sample_rate), total_(frames), caller_tid_(caller_tid),
+          stats_(std::move(stats)), slow_chunk_ms_(slow_chunk_ms) {}
+
+    size_t ReadStereo(int16_t *out, size_t frames) override {
+        if (in_use_.exchange(true, std::memory_order_acq_rel)) {
+            stats_->concurrent_access.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (std::this_thread::get_id() == caller_tid_) {
+            stats_->caller_reads.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            char name[64] = {};
+            pthread_getname_np(pthread_self(), name, sizeof(name));
+            if (std::strcmp(name, "artc-audio-feed") == 0) {
+                stats_->feed_reads.fetch_add(1, std::memory_order_relaxed);
+                if (slow_chunk_ms_ > 0 && !delayed_once_) {
+                    delayed_once_ = true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(slow_chunk_ms_));
+                }
+            } else {
+                stats_->unexpected_thread_reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(frames, total_ - pos_));
+        std::memset(out, 0, n * sizeof(int16_t) * 2);
+        pos_ += n;
+        in_use_.store(false, std::memory_order_release);
+        return n;
+    }
+
+    int SampleRate() const override { return sr_; }
+    uint64_t FrameCount() const override { return total_; }
+    bool Ended() const override { return pos_ >= total_; }
+
+private:
+    int sr_;
+    uint64_t total_;
+    uint64_t pos_ = 0;
+    std::thread::id caller_tid_;
+    std::shared_ptr<Stats> stats_;
+    int slow_chunk_ms_ = 0;
+    bool delayed_once_ = false;
+    std::atomic<bool> in_use_{false};
+};
+
+// Stream whose background ReadStereo blocks on a gate after priming so we can
+// verify Stop()/Retire() return immediately without deadlocking or stalling.
+class BlockingDecodeStream : public artc::PcmStream {
+public:
+    struct Gate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered_bg = false;
+        bool release = false;
+    };
+
+    BlockingDecodeStream(int sample_rate, uint64_t frames,
+                         std::thread::id caller_tid, std::shared_ptr<Gate> gate)
+        : sr_(sample_rate), total_(frames), caller_tid_(caller_tid),
+          gate_(std::move(gate)) {}
+
+    size_t ReadStereo(int16_t *out, size_t frames) override {
+        if (std::this_thread::get_id() != caller_tid_) {
+            std::unique_lock<std::mutex> lk(gate_->mu);
+            gate_->entered_bg = true;
+            gate_->cv.notify_all();
+            gate_->cv.wait(lk, [this] { return gate_->release; });
+        }
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(frames, total_ - pos_));
+        std::memset(out, 0, n * sizeof(int16_t) * 2);
+        pos_ += n;
+        return n;
+    }
+
+    int SampleRate() const override { return sr_; }
+    uint64_t FrameCount() const override { return total_; }
+    bool Ended() const override { return pos_ >= total_; }
+
+private:
+    int sr_;
+    uint64_t total_;
+    uint64_t pos_ = 0;
+    std::thread::id caller_tid_;
+    std::shared_ptr<Gate> gate_;
 };
 
 } // namespace
@@ -197,7 +302,82 @@ int main() {
               "voice with modified gain/pan finishes");
     }
 
-    // 7. Shutdown is idempotent and leaves no playable state.
+    // 7. Short SFX (<= 2048 frames) play and drain cleanly without dropping.
+    {
+        for (const uint64_t frames : {uint64_t(64), uint64_t(512), uint64_t(2048), uint64_t(2049)}) {
+            const std::string key = "short_" + std::to_string(frames);
+            auto s = std::make_unique<SineStream>(kRate, frames);
+            Check(audio.PlayStream(key, std::move(s), 1000), "play short SFX");
+            Check(WaitUntil([&] { return !audio.IsPlaying(key); }, 3000) >= 0,
+                  "short SFX finishes presentation");
+            Check(audio.PlaybackMs(key) >= 0.0, "short SFX clock survives tail");
+            audio.Stop(key);
+        }
+    }
+
+    // 8. CoreAudio RT render callback NEVER decodes PcmStream inline: all
+    //    post-prime reads happen on the dedicated artc-audio-feed thread, and a
+    //    25 ms decode hitch is absorbed by the lock-free ring without stalling.
+    {
+        auto stats = std::make_shared<FeedThreadCheckedStream::Stats>();
+        auto s = std::make_unique<FeedThreadCheckedStream>(
+            kRate, kRate / 2, std::this_thread::get_id(), stats, /*slow_chunk_ms=*/25);
+        Check(audio.PlayStream("rt_safe", std::move(s), 1000), "play RT-checked stream");
+        Check(WaitUntil([&] { return !audio.IsPlaying("rt_safe"); }, 5000) >= 0,
+              "RT-checked stream finishes");
+        Check(stats->caller_reads.load() > 0, "stream primed before AudioUnit start");
+        Check(stats->feed_reads.load() > 0,
+              "post-prime decoding runs on background artc-audio-feed thread");
+        Check(stats->unexpected_thread_reads.load() == 0,
+              "ReadStereo was NEVER called on the CoreAudio real-time IO thread");
+        Check(stats->concurrent_access.load() == 0,
+              "PcmStream is never accessed concurrently across threads");
+        audio.Stop("rt_safe");
+    }
+
+    // 9. Retire/Stop returns immediately without deadlocking even when the
+    //    background decoder is blocked in ReadStereo.
+    {
+        auto gate = std::make_shared<BlockingDecodeStream::Gate>();
+        auto s = std::make_unique<BlockingDecodeStream>(
+            kRate, kRate * 2, std::this_thread::get_id(), gate);
+        Check(audio.PlayStream("blocked", std::move(s), 1000), "play blocking stream");
+        {
+            std::unique_lock<std::mutex> lk(gate->mu);
+            Check(gate->cv.wait_for(lk, std::chrono::seconds(2),
+                                    [&] { return gate->entered_bg; }),
+                  "background feed thread entered ReadStereo");
+        }
+        const auto t0 = Clock::now();
+        audio.Stop("blocked");
+        const long stop_ms = MsSince(t0);
+        Check(stop_ms < 100, "Stop/Retire does not block behind decoder or AudioUnit stop");
+        Check(!audio.IsPlaying("blocked"), "stopped voice is immediately removed");
+        {
+            std::lock_guard<std::mutex> lk(gate->mu);
+            gate->release = true;
+        }
+        gate->cv.notify_all();
+    }
+
+    // 10. Multi-sample-rate (44.1 kHz) playback and Pause/Resume monotonicity.
+    {
+        auto s = std::make_unique<SineStream>(44100, 44100);  // 1 s at 44.1 kHz
+        Check(audio.PlayStream("rate441", std::move(s), 1000), "play 44.1 kHz stream");
+        Check(WaitUntil([&] { return audio.PlaybackMs("rate441") > 60.0; }, 2000) >= 0,
+              "44.1 kHz stream advances");
+        const double before_pause = audio.PlaybackMs("rate441");
+        audio.PauseAll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        audio.ResumeAll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        const double after_resume = audio.PlaybackMs("rate441");
+        Check(after_resume >= before_pause - 0.5,
+              "PlaybackMs stays monotonic across PauseAll/ResumeAll");
+        audio.Stop("rate441");
+    }
+
+    // 11. Shutdown is idempotent and leaves no playable state.
     audio.Shutdown();
     audio.Shutdown();
     Check(!audio.IsPlaying("gain"), "nothing reports playing after Shutdown");

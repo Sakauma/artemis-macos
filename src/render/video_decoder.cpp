@@ -145,6 +145,7 @@ public:
     bool Open(VideoDecoder::Bytes data, bool repeat) {
         loop=repeat;
         if(!track.Open(std::move(data),AVMEDIA_TYPE_AUDIO)) return false;
+        if(track.codec->sample_rate<=0) return false;
 #if LIBAVUTIL_VERSION_MAJOR >= 57
         AVChannelLayout stereo=AV_CHANNEL_LAYOUT_STEREO;
         if(swr_alloc_set_opts2(&swr,&stereo,AV_SAMPLE_FMT_S16,48000,&track.codec->ch_layout,
@@ -155,7 +156,9 @@ public:
         swr=swr_alloc_set_opts(nullptr,AV_CH_LAYOUT_STEREO,AV_SAMPLE_FMT_S16,48000,
             layout,track.codec->sample_fmt,track.codec->sample_rate,0,nullptr);
 #endif
-        return swr && swr_init(swr)>=0;
+        if(!swr || swr_init(swr)<0) return false;
+        pcm.reserve(8192);
+        return true;
     }
     size_t ReadStereo(int16_t* output, size_t frames) override {
         size_t written=0;
@@ -175,11 +178,12 @@ public:
             const int samples=got ? track.frame->nb_samples : 0;
             const int capacity=static_cast<int>(av_rescale_rnd(swr_get_delay(swr,track.codec->sample_rate)+samples,
                 48000,track.codec->sample_rate,AV_ROUND_UP))+32;
+            if(capacity<=0) { pcm.clear(); pos=0; ended=true; break; }
             pcm.resize(static_cast<size_t>(capacity)*2); pos=0;
             uint8_t* destination=reinterpret_cast<uint8_t*>(pcm.data());
             const int count=swr_convert(swr,&destination,capacity,
                 got ? const_cast<const uint8_t**>(track.frame->extended_data) : nullptr,samples);
-            if(count<0) { ended=true; break; }
+            if(count<0) { pcm.clear(); pos=0; ended=true; break; }
             pcm.resize(static_cast<size_t>(count)*2);
             if(!got) flushed=true;
         }
@@ -193,42 +197,161 @@ public:
 
 struct VideoDecoder::Impl {
     Track video;
+    Track mask;
+    AVFrame* staged=nullptr;
+    AVFrame* staged_mask=nullptr;
     SwsContext* sws=nullptr;
+    SwsContext* mask_sws=nullptr;
+    std::vector<uint8_t> mask_gray;
     double last_pts=0, frame_ms=40;
-    ~Impl() { sws_freeContext(sws); }
+    double lookahead_pts=0, lookahead_dur=0;
+    double staged_pts=0, staged_dur=0;
+    bool has_mask=false, mask_eof=false;
+    bool has_lookahead=false, has_staged=false;
+    bool has_lookahead_mask=false, has_staged_mask=false;
+    ~Impl() {
+        av_frame_free(&staged); av_frame_free(&staged_mask);
+        sws_freeContext(sws); sws_freeContext(mask_sws);
+    }
+    static bool HasDirectLumaPlane(int fmt) {
+        switch (static_cast<AVPixelFormat>(fmt)) {
+            case AV_PIX_FMT_YUV420P:
+            case AV_PIX_FMT_YUVJ420P:
+            case AV_PIX_FMT_YUV422P:
+            case AV_PIX_FMT_YUVJ422P:
+            case AV_PIX_FMT_YUV444P:
+            case AV_PIX_FMT_YUVJ444P:
+            case AV_PIX_FMT_GRAY8:
+            case AV_PIX_FMT_NV12:
+            case AV_PIX_FMT_NV21:
+                return true;
+            default:
+                return false;
+        }
+    }
+    bool ConvertFrame(const AVFrame* src, const AVFrame* mask_src,
+                      double pts_ms, double dur_ms, VideoDecoder::Frame& out) {
+        if(!src) return false;
+        const int w=src->width,h=src->height;
+        if(w<=0 || h<=0 || w>8192 || h>8192) {
+            Log(kLogError,"video: invalid frame dimensions "+std::to_string(w)+"x"+std::to_string(h));
+            return false;
+        }
+        sws=sws_getCachedContext(sws,w,h,static_cast<AVPixelFormat>(src->format),
+            w,h,AV_PIX_FMT_RGBA,SWS_BILINEAR,nullptr,nullptr,nullptr);
+        if(!sws) {
+            Log(kLogError,"video: cannot convert pixel format "+std::to_string(src->format)+" to RGBA");
+            return false;
+        }
+        out.width=w; out.height=h; out.rgba.resize(static_cast<size_t>(w)*h*4);
+        uint8_t* pixels[4]={out.rgba.data(),nullptr,nullptr,nullptr}; int stride[4]={w*4,0,0,0};
+        const int rows=sws_scale(sws,src->data,src->linesize,0,h,pixels,stride);
+        if(rows<=0) return DecodeError("convert frame",rows);
+        if(mask_src && mask_src->data[0]) {
+            if(mask_src->width==w && mask_src->height==h && HasDirectLumaPlane(mask_src->format)) {
+                // Copy raw Y-luma byte directly into alpha, matching HENPRI.exe
+                // CTheora alpha-masked video compositing (0x14001666c..0x140016899).
+                for(int y=0;y<h;++y) {
+                    const uint8_t* y_row=mask_src->data[0]+y*mask_src->linesize[0];
+                    uint8_t* dst_row=out.rgba.data()+static_cast<size_t>(y)*w*4;
+                    for(int x=0;x<w;++x) dst_row[x*4+3]=y_row[x];
+                }
+            } else if(mask_src->width>0 && mask_src->height>0) {
+                mask_sws=sws_getCachedContext(mask_sws,mask_src->width,mask_src->height,
+                    static_cast<AVPixelFormat>(mask_src->format),
+                    w,h,AV_PIX_FMT_GRAY8,SWS_BILINEAR,nullptr,nullptr,nullptr);
+                if(mask_sws) {
+                    mask_gray.resize(static_cast<size_t>(w)*h);
+                    uint8_t* dst[4]={mask_gray.data(),nullptr,nullptr,nullptr}; int mstride[4]={w,0,0,0};
+                    if(sws_scale(mask_sws,mask_src->data,mask_src->linesize,0,mask_src->height,dst,mstride)>0) {
+                        for(size_t i=0;i<mask_gray.size();++i) out.rgba[i*4+3]=mask_gray[i];
+                    }
+                }
+            }
+        }
+        out.pts_ms=pts_ms; out.duration_ms=dur_ms;
+        return true;
+    }
 };
 VideoDecoder::VideoDecoder() : impl_(new Impl) {}
 VideoDecoder::~VideoDecoder() = default;
-bool VideoDecoder::Open(Bytes bytes) {
+bool VideoDecoder::Open(Bytes bytes, Bytes mask_bytes) {
     impl_=std::make_unique<Impl>();
     if(!impl_->video.Open(std::move(bytes),AVMEDIA_TYPE_VIDEO)) return false;
+    impl_->staged=av_frame_alloc();
+    if(!impl_->staged) return false;
+    if(mask_bytes && !mask_bytes->empty()) {
+        if(impl_->mask.Open(std::move(mask_bytes),AVMEDIA_TYPE_VIDEO)) {
+            impl_->staged_mask=av_frame_alloc();
+            if(impl_->staged_mask) impl_->has_mask=true;
+        } else {
+            Log(kLogWarn,"video: ignoring unreadable alpha mask track");
+        }
+    }
     const auto rate=av_guess_frame_rate(impl_->video.format,impl_->video.format->streams[impl_->video.stream],nullptr);
     if(rate.num>0 && rate.den>0) impl_->frame_ms=1000.0*rate.den/rate.num;
     return true;
 }
-bool VideoDecoder::Next(Frame& out) {
+bool VideoDecoder::Advance(double& pts_ms, double& duration_ms) {
     auto& v=impl_->video;
-    if(!v.Next()) return false;
-    const int w=v.frame->width,h=v.frame->height;
-    if(w<=0 || h<=0 || w>8192 || h>8192) {
-        Log(kLogError,"video: invalid frame dimensions "+std::to_string(w)+"x"+std::to_string(h));
+    if(!v.Next()) {
+        impl_->has_lookahead=false;
+        impl_->has_lookahead_mask=false;
         return false;
     }
-    impl_->sws=sws_getCachedContext(impl_->sws,w,h,static_cast<AVPixelFormat>(v.frame->format),
-        w,h,AV_PIX_FMT_RGBA,SWS_BILINEAR,nullptr,nullptr,nullptr);
-    if(!impl_->sws) {
-        Log(kLogError,"video: cannot convert pixel format "+std::to_string(v.frame->format)+" to RGBA");
-        return false;
+    if(impl_->has_mask && !impl_->mask_eof) {
+        if(impl_->mask.Next()) {
+            impl_->has_lookahead_mask=true;
+        } else {
+            impl_->mask_eof=true;
+            impl_->has_lookahead_mask=false;
+        }
     }
-    out.width=w; out.height=h; out.rgba.resize(static_cast<size_t>(w)*h*4);
-    uint8_t* pixels[4]={out.rgba.data(),nullptr,nullptr,nullptr}; int stride[4]={w*4,0,0,0};
-    const int rows=sws_scale(impl_->sws,v.frame->data,v.frame->linesize,0,h,pixels,stride);
-    if(rows<=0) return DecodeError("convert frame",rows);
-    const double pts=v.Pts(); out.pts_ms=pts<0 ? impl_->last_pts : pts;
-    out.duration_ms=impl_->frame_ms; impl_->last_pts=out.pts_ms+out.duration_ms;
+    const double pts=v.Pts();
+    impl_->lookahead_pts=pts<0 ? impl_->last_pts : pts;
+    impl_->lookahead_dur=impl_->frame_ms;
+    impl_->last_pts=impl_->lookahead_pts+impl_->lookahead_dur;
+    impl_->has_lookahead=true;
+    pts_ms=impl_->lookahead_pts; duration_ms=impl_->lookahead_dur;
     return true;
 }
-bool VideoDecoder::Rewind() { impl_->last_pts=0; return impl_->video.Rewind(); }
+bool VideoDecoder::StageLookahead() {
+    if(!impl_->has_lookahead || !impl_->staged) return false;
+    std::swap(impl_->video.frame,impl_->staged);
+    impl_->staged_pts=impl_->lookahead_pts;
+    impl_->staged_dur=impl_->lookahead_dur;
+    impl_->has_staged=true;
+    impl_->has_lookahead=false;
+    if(impl_->has_lookahead_mask && impl_->staged_mask) {
+        std::swap(impl_->mask.frame,impl_->staged_mask);
+        impl_->has_staged_mask=true;
+        impl_->has_lookahead_mask=false;
+    }
+    return true;
+}
+bool VideoDecoder::ConvertStaged(Frame& out) {
+    if(!impl_->has_staged || !impl_->staged) return false;
+    const AVFrame* mask_frame=impl_->has_staged_mask ? impl_->staged_mask : nullptr;
+    return impl_->ConvertFrame(impl_->staged,mask_frame,impl_->staged_pts,impl_->staged_dur,out);
+}
+bool VideoDecoder::Next(Frame& out) {
+    double pts=0,dur=0;
+    if(!Advance(pts,dur)) return false;
+    const AVFrame* mask_frame=impl_->has_lookahead_mask ? impl_->mask.frame : nullptr;
+    return impl_->ConvertFrame(impl_->video.frame,mask_frame,pts,dur,out);
+}
+bool VideoDecoder::Rewind() {
+    impl_->last_pts=0;
+    impl_->has_lookahead=false;
+    impl_->has_staged=false;
+    impl_->has_lookahead_mask=false;
+    impl_->has_staged_mask=false;
+    impl_->mask_eof=false;
+    if(impl_->staged) av_frame_unref(impl_->staged);
+    if(impl_->staged_mask) av_frame_unref(impl_->staged_mask);
+    if(impl_->has_mask && !impl_->mask.Rewind()) impl_->mask_eof=true;
+    return impl_->video.Rewind();
+}
 double VideoDecoder::DurationMs() const { return impl_->video.Duration(); }
 std::unique_ptr<PcmStream> VideoDecoder::OpenAudio(bool loop) const {
     auto audio=std::make_unique<MovieAudio>();
@@ -238,8 +361,11 @@ std::unique_ptr<PcmStream> VideoDecoder::OpenAudio(bool loop) const {
 struct VideoDecoder::Impl {};
 VideoDecoder::VideoDecoder() : impl_(new Impl) {}
 VideoDecoder::~VideoDecoder() = default;
-bool VideoDecoder::Open(Bytes) { return false; }
+bool VideoDecoder::Open(Bytes, Bytes) { return false; }
 bool VideoDecoder::Next(Frame&) { return false; }
+bool VideoDecoder::Advance(double&, double&) { return false; }
+bool VideoDecoder::StageLookahead() { return false; }
+bool VideoDecoder::ConvertStaged(Frame&) { return false; }
 bool VideoDecoder::Rewind() { return false; }
 double VideoDecoder::DurationMs() const { return 0; }
 std::unique_ptr<PcmStream> VideoDecoder::OpenAudio(bool) const { return {}; }
