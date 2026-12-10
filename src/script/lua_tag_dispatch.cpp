@@ -15,49 +15,52 @@
 // block.
 #include "script/lua_engine.h"
 #include "log/logger.h"
+#include <cstdlib>
 #include <map>
 #include <string>
 
 namespace artc {
 
-// Common path: debug log, first-occurrence tag trace, and the attr map.
-// Only string keys are tag attributes (array key 1 = tag name); lua_tostring
-// would convert a NUMBER key in place and corrupt lua_next iteration
-// ("invalid key to 'next'"), so guard by type. Used by the wait gate and the
-// compositor.
+namespace {
+bool TagTraceVerbose() {
+    static const bool on = std::getenv("ARTC_TAG_TRACE") != nullptr;
+    return on;
+}
+} // namespace
+
+// Common path: single-pass attr collection (only string keys are tag
+// attributes; array key 1 = tag name). lua_tostring would convert a NUMBER key
+// in place and corrupt lua_next iteration, so guard by key type. Verbose
+// per-call attribute summaries are opt-in via ARTC_TAG_TRACE; unregistered tag
+// names are traced once each at the end of l_tag so seen_tags_ stays bounded.
 LuaEngine::TagAttrs LuaEngine::TraceAndCollectAttrs(lua_State *L,
                                                      const std::string &tagname) {
-    Log(kLogDebug, "tag: " + tagname);
-    // first-occurrence tag trace: reveals what the scripts ask the engine
-    // for without flooding logcat at frame rate
-    {
-        std::string summary = tagname;
-        lua_pushnil(L);
-        bool first = true;
-        while (lua_next(L, 2) != 0) {
-            if (lua_type(L, -2) == LUA_TSTRING) {
-                const char *k = lua_tostring(L, -2);
-                const char *v = lua_tostring(L, -1);
-                if (k && v) {
-                    summary += first ? " {" : ", ";
-                    first = false;
-                    summary += std::string(k) + "=" + v;
-                }
-            }
-            lua_pop(L, 1);
-        }
-        if (!first) summary += "}";
-        if (seen_tags_.insert(summary).second) Log(kLogInfo, "tag[trace]: " + summary);
-    }
+    if (kLogDebug >= kMinLogLevel) Log(kLogDebug, "tag: " + tagname);
+    const bool verbose = TagTraceVerbose();
+    std::string summary;
+    bool first = true;
+    if (verbose) summary = tagname;
+
     TagAttrs m;
     lua_pushnil(L);
     while (lua_next(L, 2) != 0) {
         if (lua_type(L, -2) == LUA_TSTRING) {
             const char *k = lua_tostring(L, -2);
             const char *v = lua_tostring(L, -1); // numbers: value slot, safe
-            if (k && v) m[k] = ResolveValue(v);
+            if (k && v) {
+                if (verbose) {
+                    summary += first ? " {" : ", ";
+                    first = false;
+                    summary += std::string(k) + "=" + v;
+                }
+                m[k] = ResolveValue(v);
+            }
         }
         lua_pop(L, 1);
+    }
+    if (verbose) {
+        if (!first) summary += "}";
+        Log(kLogInfo, "tag[trace]: " + summary);
     }
     return m;
 }
@@ -223,30 +226,35 @@ int LuaEngine::l_tag(lua_State *L) {
     LuaEngine *self = Self(L);
     if (!self || !lua_istable(L, 2)) return 0;
 
-    // Remember the Lua call site: the original's tag object carries a line
-    // number at +0x58 that [debugprint] prints (0x1400c8d77).
-    {
-        lua_Debug ar;
-        if (lua_getstack(L, 1, &ar) && lua_getinfo(L, "l", &ar) && ar.currentline > 0)
-            self->last_tag_line_ = ar.currentline;
-    }
-
     // element 1 of the array part is the tag name
     lua_rawgeti(L, 2, 1);
     const char *tag = lua_tostring(L, -1);
     std::string tagname = tag ? tag : "";
     lua_pop(L, 1);
 
+    // Only walk the Lua call stack when [debugprint] or trace mode needs the
+    // caller's line number (0x1400c8d77).
+    if (tagname == "debugprint" || TagTraceVerbose()) {
+        lua_Debug ar;
+        if (lua_getstack(L, 1, &ar) && lua_getinfo(L, "l", &ar) && ar.currentline > 0)
+            self->last_tag_line_ = ar.currentline;
+    }
+
     // Stage 1: raw-table handlers (attrs read straight off the Lua table).
     const auto raw = RawTagTable().find(tagname);
     if (raw != RawTagTable().end() && (self->*(raw->second))(L)) return 0;
 
-    // Stage 2: common path (trace + attr map), exact-name table, then the
-    // generic seton*/delon* prefix registry for kinds without dedicated state.
+    // Stage 2: common path (attr map), exact-name table, then the generic
+    // seton*/delon* prefix registry. Any built-in handler match stops dispatch
+    // here so a gated built-in (e.g. headless [print] returning false) never
+    // falls through to Stage 3 Lua globals like _G.print.
     TagAttrs m = self->TraceAndCollectAttrs(L, tagname);
     const auto it = TagTable().find(tagname);
-    if (it != TagTable().end() && (self->*(it->second))(tagname, m)) return 0;
-    self->TagGenericSetOn(tagname, m);
+    if (it != TagTable().end()) {
+        (void)(self->*(it->second))(tagname, m);
+        return 0;
+    }
+    if (self->TagGenericSetOn(tagname, m)) return 0;
 
     // Stage 3: original-engine semantics — a tag matched by neither the
     // framework filter (tags.*) nor the native table is invoked as a Lua
@@ -259,9 +267,13 @@ int LuaEngine::l_tag(lua_State *L) {
         lua_pop(L, 1);
         const std::vector<std::pair<std::string, std::string>> attrs(m.begin(), m.end());
         self->CallEvent(tagname, attrs, false);
-    } else {
-        lua_pop(L, 1);
+        return 0;
     }
+    lua_pop(L, 1);
+
+    // Unregistered tag: emit a bounded first-occurrence trace by tag name.
+    if (!TagTraceVerbose() && self->seen_tags_.insert(tagname).second)
+        Log(kLogInfo, "tag[trace]: " + tagname);
     return 0;
 }
 

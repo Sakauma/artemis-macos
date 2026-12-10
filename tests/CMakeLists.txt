@@ -176,7 +176,7 @@ add_test(NAME glyph_atlas_regressions COMMAND glyph_atlas_regressions)
 # available to synthesize a fixture.
 get_target_property(ARTC_DEFINES artemis_deps INTERFACE_COMPILE_DEFINITIONS)
 if(ARTC_DEFINES AND "ARTC_HAS_FFMPEG=1" IN_LIST ARTC_DEFINES)
-    find_program(ARTC_FFMPEG_TOOL ffmpeg)
+    find_program(ARTC_FFMPEG_TOOL ffmpeg HINTS /opt/homebrew/bin /usr/local/bin)
     if(ARTC_FFMPEG_TOOL)
         set(ARTC_TEST_MOVIE "${CMAKE_CURRENT_BINARY_DIR}/synthetic-movie.mp4")
         add_custom_command(OUTPUT "${ARTC_TEST_MOVIE}"
@@ -218,7 +218,6 @@ endif()
 # macOS-native offscreen GL context (CGL pbuffer): exercises the desktop-GL
 # renderer including the builtin grayscale/tint shader without ANGLE or a
 # window. Off by default; enable on Darwin with a GUI session.
-option(ARTC_TEST_CGL "Run compositor regressions on a macOS CGL context" OFF)
 if(ARTC_TEST_CGL)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
         message(FATAL_ERROR "ARTC_TEST_CGL is only supported on macOS")
@@ -226,17 +225,15 @@ if(ARTC_TEST_CGL)
     if(ARTC_TEST_GLES)
         message(FATAL_ERROR "ARTC_TEST_CGL and ARTC_TEST_GLES both build compositor_regressions; enable one")
     endif()
-    # Same pattern as the mac host: the core is recompiled with the desktop GL
-    # backend instead of linking the headless artemis_core.
-    add_executable(compositor_regressions ${ARTC_CORE_SOURCES} compositor_regressions.cpp)
+    # Reuse the shared desktop-GL core library (carrying OpenGL and any selected
+    # audio backend frameworks, e.g. APPLE) instead of recompiling core sources.
+    add_executable(compositor_regressions compositor_regressions.cpp)
     target_include_directories(compositor_regressions PRIVATE
-        ${CMAKE_SOURCE_DIR}/src/render
-        ${CMAKE_SOURCE_DIR}/src
-        ${CMAKE_SOURCE_DIR}/third_party)
-    target_compile_features(compositor_regressions PRIVATE cxx_std_17)
-    target_compile_definitions(compositor_regressions PRIVATE
-        ARTC_HAS_GLES=1 ARTC_USE_DESKTOP_GL=1 ARTC_TEST_CGL=1)
-    target_link_libraries(compositor_regressions PRIVATE artemis_deps "-framework OpenGL")
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/render
+        ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
+    target_compile_definitions(compositor_regressions PRIVATE ARTC_TEST_CGL=1)
+    target_compile_options(compositor_regressions PRIVATE -Wno-deprecated-declarations)
+    target_link_libraries(compositor_regressions PRIVATE ${_artc_desktop_gl_target})
     if(ARTC_TEST_MOVIE)
         target_sources(compositor_regressions PRIVATE "${ARTC_TEST_MOVIE}")
         target_compile_definitions(compositor_regressions PRIVATE
@@ -248,16 +245,14 @@ if(ARTC_TEST_CGL)
 
     # Dev-only preview: render one E-mote model to PNG on the same offscreen
     # context, for local layer-order/masking inspection.
-    add_executable(emote_preview ${ARTC_CORE_SOURCES}
-        ${CMAKE_SOURCE_DIR}/tools/emote_preview.cpp)
+    add_executable(emote_preview
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/emote_preview.cpp)
     target_include_directories(emote_preview PRIVATE
-        ${CMAKE_SOURCE_DIR}/src/render
-        ${CMAKE_SOURCE_DIR}/src
-        ${CMAKE_SOURCE_DIR}/third_party)
-    target_compile_features(emote_preview PRIVATE cxx_std_17)
-    target_compile_definitions(emote_preview PRIVATE
-        ARTC_HAS_GLES=1 ARTC_USE_DESKTOP_GL=1 ARTC_TEST_CGL=1)
-    target_link_libraries(emote_preview PRIVATE artemis_deps "-framework OpenGL")
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/render
+        ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
+    target_compile_definitions(emote_preview PRIVATE ARTC_TEST_CGL=1)
+    target_compile_options(emote_preview PRIVATE -Wno-deprecated-declarations)
+    target_link_libraries(emote_preview PRIVATE ${_artc_desktop_gl_target})
 endif()
 
 add_executable(emote_control_regressions emote_control_regressions.cpp)

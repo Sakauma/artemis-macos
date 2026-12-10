@@ -81,13 +81,16 @@ bool LuaEngine::TagHttp(const std::string &tag, TagAttrs &m) {
     http_data_var_ = req.data_var;
     const uint64_t id = ++http_serial_;
     http_inflight_ = id;
+    wait_accept_input_ = false;
     SetWaiting(true);
-    auto push_result = [this, id](int code, const char *what) {
+    std::shared_ptr<HttpMailbox> mailbox = http_mailbox_;
+    auto push_result = [mailbox, id](int code, const char *what) {
         HttpResult r;
         r.code = code;
         r.data = HttpErrorText(what);
-        std::lock_guard<std::mutex> lock(http_mutex_);
-        http_ready_.push_back(HttpPending{id, std::move(r)});
+        std::lock_guard<std::mutex> lock(mailbox->mutex);
+        if (!mailbox->cancelled)
+            mailbox->ready.push_back(HttpPending{id, std::move(r)});
     };
     if (req.url.empty()) {
         // Empty host fails in the first pump: code -1, same message.
@@ -96,9 +99,10 @@ bool LuaEngine::TagHttp(const std::string &tag, TagAttrs &m) {
         return true;
     }
     if (http_handler_) {
-        http_handler_(id, req, [this, id](HttpResult result) {
-            std::lock_guard<std::mutex> lock(http_mutex_);
-            http_ready_.push_back(HttpPending{id, std::move(result)});
+        http_handler_(id, req, [mailbox, id](HttpResult result) {
+            std::lock_guard<std::mutex> lock(mailbox->mutex);
+            if (!mailbox->cancelled)
+                mailbox->ready.push_back(HttpPending{id, std::move(result)});
         });
     } else {
         // No host transport: DNS/connection fails exactly like a disconnected
@@ -123,9 +127,9 @@ void LuaEngine::DrainHttp() {
     if (cancel_flag() == "1") {
         const uint64_t id = http_inflight_;
         http_inflight_ = 0;
-        {
-            std::lock_guard<std::mutex> lock(http_mutex_);
-            http_ready_.clear();
+        if (http_mailbox_) {
+            std::lock_guard<std::mutex> lock(http_mailbox_->mutex);
+            http_mailbox_->ready.clear();
         }
         // Release the host socket; a cancelled request writes no result
         // (0x1400c1fc4).
@@ -136,9 +140,9 @@ void LuaEngine::DrainHttp() {
         return;
     }
     std::vector<HttpPending> ready;
-    {
-        std::lock_guard<std::mutex> lock(http_mutex_);
-        ready.swap(http_ready_);
+    if (http_mailbox_) {
+        std::lock_guard<std::mutex> lock(http_mailbox_->mutex);
+        ready.swap(http_mailbox_->ready);
     }
     for (const auto &pending : ready) {
         if (pending.id != http_inflight_) continue;   // stale/cancelled

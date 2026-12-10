@@ -12,10 +12,12 @@
 #include <cmath>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <cstdlib>
 #include <ctime>
 #include <string>
+#include <zlib.h>
 
 namespace artc {
 
@@ -57,11 +59,17 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
             const bool exists = vars_.count(target) || sysvals_.count(target);
             vars_[name] = exists ? "1" : "0";
         } else if (S == "random") {
-            const long long mn = rfield("min").empty() ? 0 : std::strtoll(rfield("min").c_str(), nullptr, 0);
+            const std::string min_s = rfield("min");
             const std::string max_s = rfield("max");
-            const long long mx = max_s.empty() ? INT64_MAX : std::strtoll(max_s.c_str(), nullptr, 0);
-            long long v = mn;
-            if (mx > mn) v = mn + (static_cast<long long>(rand()) % (mx - mn + 1));
+            const int64_t mn = min_s.empty() ? 0 : std::strtoll(min_s.c_str(), nullptr, 0);
+            const int64_t mx = max_s.empty() ? INT64_MAX : std::strtoll(max_s.c_str(), nullptr, 0);
+            int64_t v = mn;
+            if (mx > mn) {
+                const uint64_t diff = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
+                const uint64_t r = static_cast<uint64_t>(std::rand());
+                const uint64_t offset = (diff == UINT64_MAX) ? r : (r % (diff + 1u));
+                v = static_cast<int64_t>(static_cast<uint64_t>(mn) + offset);
+            }
             vars_[name] = std::to_string(v);
         } else if (S == "length") {
             const std::string src = rfield("source");
@@ -146,27 +154,49 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
             // with "font," and parses key,value pairs (message.lua:640). We
             // expose the layer's active font attributes in that shape.
             lua_getfield(L, 2, "id");
-            const char *lid = lua_tostring(L, -1);
+            const char *lid_c = lua_tostring(L, -1);
+            const std::string layer = (lid_c && *lid_c) ? std::string(lid_c) : msg_layer_;
             lua_pop(L, 1);
-            const std::string layer = lid && *lid ? lid : msg_layer_;
             std::string entry;
             const auto fit = font_of_.find(layer);
             if (fit != font_of_.end() && !fit->second.empty()) {
                 static const char *kOrder[] = {"face", "size", "color", "shadow",
                                                "shadowcolor", "outline",
-                                               "outlinecolor", "bold", "italic"};
+                                               "outlinecolor", "bold", "italic",
+                                               "spacebottom", "spacetop",
+                                               "spacemiddle", "kerning"};
                 entry = "font";
+                bool has_spacebottom = false;
                 for (const char *k : kOrder) {
                     const auto v = fit->second.find(k);
-                    if (v != fit->second.end())
+                    if (v != fit->second.end()) {
                         entry += std::string(",") + k + "," + v->second;
+                        if (std::string(k) == "spacebottom") has_spacebottom = true;
+                    }
                 }
+                if (entry != "font" && !has_spacebottom)
+                    entry += ",spacebottom,0";
             }
             const std::string base(name);
-            if (entry.empty() || entry == "font")
+            if (entry.empty() || entry == "font") {
                 vars_[base + ".0"] = "0";
-            else
+            } else {
                 vars_[base + ".0"] = entry;
+                vars_[base + ".1"] = "0";
+            }
+        } else if (std::string(sys) == "get_font") {
+            // HENPRI.exe 0x1400e9b97: system font enumeration terminates with
+            // "<name>.<n> = 0". Packaged titles use bundled PFS fonts, so
+            // clear stale entries and emit the 0 sentinel cleanly.
+            const std::string base(name);
+            const std::string prefix = base + ".";
+            for (auto it = vars_.begin(); it != vars_.end();) {
+                if (it->first.compare(0, prefix.size(), prefix) == 0)
+                    it = vars_.erase(it);
+                else
+                    ++it;
+            }
+            vars_[base + ".0"] = "0";
         } else if (std::string(sys) == "get_message_layer_width") {
             // Message-layer rendered width (the widest line of its text
             // surface). line.lua/sm.lua lay stamps out with w,h.
@@ -175,18 +205,47 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
                 width = static_cast<int>(compositor_->GetLayerInfo(msg_layer_).width);
             vars_[name] = std::to_string(width);
         } else if (std::string(sys) == "get_message_layer_height") {
-            // Framework query (msg/ui.lua uihelp_over): the message
-            // layer's content height after font layout — used to center
-            // UI help text vertically. We approximate with the height of
-            // the most recent `font` tag.
-            vars_[name] = std::to_string(msg_layer_height_);
+            // Rendered text height of the active message layer (HENPRI.exe
+            // 0x1400e7bf8 calls CMessageLayer::vtable[+0x148], symmetric with
+            // get_message_layer_width). Fall back to msg_layer_height_ only
+            // when headless without a compositor.
+            int height = 0;
+            if (compositor_ && !msg_layer_.empty())
+                height = static_cast<int>(compositor_->GetLayerInfo(msg_layer_).height);
+            else if (!compositor_)
+                height = msg_layer_height_;
+            vars_[name] = std::to_string(height);
+        } else if (std::string(sys) == "get_exe_parameter") {
+            // HENPRI.exe 0x1400e9a28: command-line parameter passed to the exe.
+            vars_[name] = "";
+        } else if (std::string(sys) == "file_crc") {
+            // HENPRI.exe 0x1400e9717: 8-char lowercase hex CRC32 of a pack file.
+            const std::string file = field("file");
+            std::vector<uint8_t> bytes;
+            if (packs_ && !file.empty() && packs_->Read(ResolvePackPath(file), bytes)) {
+                uLong c = ::crc32(0L, Z_NULL, 0);
+                size_t off = 0;
+                while (off < bytes.size()) {
+                    const uInt chunk = static_cast<uInt>(
+                        std::min<size_t>(bytes.size() - off, 0x40000000u));
+                    c = ::crc32(c, bytes.data() + off, chunk);
+                    off += chunk;
+                }
+                char hex[16];
+                std::snprintf(hex, sizeof(hex), "%08x", static_cast<unsigned>(c & 0xffffffffu));
+                vars_[name] = hex;
+            } else {
+                vars_[name] = "";
+            }
         } else if (std::string(sys) == "get_layer_info") {
             // slider_dragX reads the pinned layer's stored left to derive
             // the drag percentage — return the raw stored offsets.
             lua_getfield(L, 2, "id");
-            const char *lid = lua_tostring(L, -1);
+            const char *lid_c = lua_tostring(L, -1);
+            const bool has_lid = lid_c != nullptr;
+            const std::string lid = has_lid ? std::string(lid_c) : std::string();
             lua_pop(L, 1);
-            if (lid && compositor_) {
+            if (has_lid && compositor_) {
                 const auto info = compositor_->GetLayerInfo(lid);
                 const std::string nm(name);
                 if (info.found) {
@@ -198,9 +257,9 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
                     vars_[nm + ".top"] = std::to_string((int)info.top);
                     vars_[nm + ".width"] = std::to_string((int)info.width);
                     vars_[nm + ".height"] = std::to_string((int)info.height);
-                    if (std::string(lid).find("zmask") != std::string::npos ||
-                        std::string(lid).find(".mw.tb") != std::string::npos)
-                        Log(kLogInfo, std::string("layer_info: ") + lid + " left=" +
+                    if (lid.find("zmask") != std::string::npos ||
+                        lid.find(".mw.tb") != std::string::npos)
+                        Log(kLogInfo, "layer_info: " + lid + " left=" +
                                           std::to_string((int)info.left) + " width=" +
                                           std::to_string((int)info.width));
                 }

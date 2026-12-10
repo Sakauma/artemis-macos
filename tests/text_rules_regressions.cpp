@@ -1,6 +1,7 @@
 // text_rules_regressions.cpp — CJK line-break predicate classes.
 
 #include "render/line_break.h"
+#include "util/text.h"
 #include "util/text_metrics.h"
 
 #include <iostream>
@@ -39,6 +40,19 @@ int main() {
     // Hanging punctuation.
     Check(artc::HangPunctuation(U'、') && artc::HangPunctuation(U'。'), "hanging punctuation");
     Check(!artc::HangPunctuation(U'！'), "fullwidth bang is not hanging");
+
+    // Truncated/malformed UTF-8 must never throw std::out_of_range in Utf8Substr.
+    const std::string truncated = "\xE3\x81"; // 2 bytes of a 3-byte UTF-8 char
+    Check(artc::Utf8Length(truncated) == 1, "Utf8Length handles truncated trailing sequence");
+    Check(artc::Utf8Substr(truncated, 1, 1).empty(),
+          "Utf8Substr past truncated UTF-8 returns empty without throwing");
+    Check(artc::Utf8Substr(truncated, 0, 1) == truncated,
+          "Utf8Substr on truncated UTF-8 returns available bytes");
+    const std::string mixed = "a\xF0\x9F"; // ASCII + truncated 4-byte sequence
+    Check(artc::Utf8Substr(mixed, 2, 5).empty(),
+          "Utf8Substr past mixed truncated UTF-8 returns empty without throwing");
+    Check(artc::Utf8Substr("あいう", 1, 2) == "いう",
+          "Utf8Substr extracts valid multi-byte slice");
     if (g_failures == 0) std::cout << "text_rules_regressions: ok\n";
     return g_failures == 0 ? 0 : 1;
 }

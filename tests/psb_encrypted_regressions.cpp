@@ -550,6 +550,47 @@ void TestPlainStillDecodes() {
     Check(decoded.root.At("answer").Num(-1) == 42, "plain tree preserved");
 }
 
+void TestObjectKeyDagBudget() {
+    artc::PsbDocument base;
+    base.root.type = artc::PsbValue::Object;
+    const std::string prefix(3999, 'k');
+    for (int i = 0; i < 16; ++i) {
+        artc::PsbValue v;
+        v.type = artc::PsbValue::Number;
+        v.number = i;
+        base.root.object[prefix + char('a' + i)] = v;
+    }
+    const std::vector<uint8_t> encoded = emote_fixture::EncodePsb(base);
+    const size_t root = Get32(encoded, 36);
+    const std::vector<uint8_t> leaf(encoded.begin() + root, encoded.end());
+
+    auto make_dag = [&](uint16_t repeat) {
+        std::vector<uint8_t> out(encoded.begin(), encoded.begin() + root);
+        // Tag 32 (Array) with `repeat` all-zero offsets (marker 12 = 0-byte width),
+        // so every element points to the shared leaf object immediately following.
+        out.push_back(32);
+        out.push_back(14); // 2-byte count
+        out.push_back(uint8_t(repeat & 0xFF));
+        out.push_back(uint8_t((repeat >> 8) & 0xFF));
+        out.push_back(12); // 0-byte element width (all offsets == 0)
+        out.insert(out.end(), leaf.begin(), leaf.end());
+        return out;
+    };
+
+    // Sanity check: small DAG (2 shared references = 128 KB of keys) decodes cleanly.
+    artc::PsbDocument decoded;
+    std::string error;
+    Check(artc::DecodePsb(make_dag(2), decoded, error) &&
+              decoded.root.type == artc::PsbValue::Array &&
+              decoded.root.array.size() == 2 &&
+              decoded.root.array[1].At(prefix + 'a').Num(-1) == 0,
+          "small shared-object DAG decodes: " + error);
+
+    // Amplification: 4500 * 16 * 4000 = 288 MB > 256 MiB MaxBytes while staying
+    // well below MaxItems (~220k vs 1M), so object key copies must be budgeted.
+    Rejected(make_dag(4500), "PSB object key DAG amplification blocked", "expanded text limit");
+}
+
 } // namespace
 
 int main() {
@@ -568,6 +609,7 @@ int main() {
     TestMdfAndTransactionalParse();
     TestChecksumRejectsCorruption();
     TestPlainStillDecodes();
+    TestObjectKeyDagBudget();
     if (g_failures == 0) std::cout << "psb_encrypted_regressions: ok\n";
     return g_failures == 0 ? 0 : 1;
 }

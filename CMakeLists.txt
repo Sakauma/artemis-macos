@@ -17,6 +17,7 @@ option(ARTC_BUILD_CLI "Build host CLI test tool (artc)" ${_artc_standalone})
 option(ARTC_BUILD_JNI "Build Android JNI layer (libartemis.so)" OFF)
 option(ARTC_BUILD_TESTS "Build the host regression suite" OFF)
 option(ARTC_TEST_GLES "Run compositor regressions using EGL/GLES" OFF)
+option(ARTC_TEST_CGL "Run compositor regressions on a macOS CGL context" OFF)
 set(_artc_mac_default OFF)
 if(_artc_standalone AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     set(_artc_mac_default ON)
@@ -60,17 +61,54 @@ option(ARTC_REQUIRE_FFMPEG "Fail configuration unless movie decoding is enabled"
 set(_artc_ffmpeg_enabled OFF)
 if(ARTC_ENABLE_FFMPEG)
     if(FFMPEG_FOUND)
-        target_include_directories(artemis_deps INTERFACE ${FFMPEG_INCLUDE_DIRS})
+        target_include_directories(artemis_deps INTERFACE $<BUILD_INTERFACE:${FFMPEG_INCLUDE_DIRS}>)
         target_link_libraries(artemis_deps INTERFACE ${FFMPEG_LIBRARIES})
         target_compile_definitions(artemis_deps INTERFACE ARTC_HAS_FFMPEG=1)
         set(_artc_ffmpeg_enabled ON)
     elseif(NOT CMAKE_CROSSCOMPILING)
         find_package(PkgConfig QUIET)
         if(PkgConfig_FOUND)
-            pkg_check_modules(ARTC_FFMPEG QUIET IMPORTED_TARGET
+            pkg_check_modules(ARTC_FFMPEG QUIET
                 libavformat libavcodec libavutil libswresample libswscale)
             if(ARTC_FFMPEG_FOUND)
-                target_link_libraries(artemis_deps INTERFACE PkgConfig::ARTC_FFMPEG)
+                target_include_directories(artemis_deps INTERFACE
+                    $<BUILD_INTERFACE:${ARTC_FFMPEG_INCLUDE_DIRS}>)
+                if(ARTC_FFMPEG_LINK_LIBRARIES)
+                    target_link_libraries(artemis_deps INTERFACE ${ARTC_FFMPEG_LINK_LIBRARIES})
+                else()
+                    target_link_directories(artemis_deps INTERFACE ${ARTC_FFMPEG_LIBRARY_DIRS})
+                    target_link_libraries(artemis_deps INTERFACE ${ARTC_FFMPEG_LIBRARIES})
+                endif()
+                target_compile_definitions(artemis_deps INTERFACE ARTC_HAS_FFMPEG=1)
+                set(_artc_ffmpeg_enabled ON)
+            endif()
+        endif()
+        if(NOT _artc_ffmpeg_enabled)
+            # Fallback when pkg-config is absent (e.g. Homebrew ffmpeg without pkgconf).
+            set(_artc_ffmpeg_hints
+                /opt/homebrew/opt/ffmpeg
+                /opt/homebrew
+                /usr/local/opt/ffmpeg
+                /usr/local)
+            find_path(_artc_ffmpeg_inc libavformat/avformat.h
+                HINTS ${_artc_ffmpeg_hints}
+                PATH_SUFFIXES include)
+            set(_artc_ffmpeg_libs "")
+            set(_artc_ffmpeg_all_found ON)
+            foreach(_lib avformat avcodec avutil swresample swscale)
+                find_library(_artc_ff_${_lib} NAMES ${_lib}
+                    HINTS ${_artc_ffmpeg_hints}
+                    PATH_SUFFIXES lib)
+                if(_artc_ff_${_lib})
+                    list(APPEND _artc_ffmpeg_libs "${_artc_ff_${_lib}}")
+                else()
+                    set(_artc_ffmpeg_all_found OFF)
+                endif()
+            endforeach()
+            if(_artc_ffmpeg_inc AND _artc_ffmpeg_all_found)
+                target_include_directories(artemis_deps INTERFACE
+                    $<BUILD_INTERFACE:${_artc_ffmpeg_inc}>)
+                target_link_libraries(artemis_deps INTERFACE ${_artc_ffmpeg_libs})
                 target_compile_definitions(artemis_deps INTERFACE ARTC_HAS_FFMPEG=1)
                 set(_artc_ffmpeg_enabled ON)
             endif()
@@ -117,10 +155,44 @@ target_compile_features(artemis_core PUBLIC cxx_std_17)
 # Version string for hosts/tools (artc --version); consumers see it too.
 target_compile_definitions(artemis_core PUBLIC ARTC_VERSION="${PROJECT_VERSION}")
 target_compile_options(artemis_core PRIVATE -Wall -Wextra)
+if(_artc_graphics STREQUAL "DESKTOP_GL")
+    target_compile_options(artemis_core PRIVATE -Wno-deprecated-declarations)
+endif()
 target_include_directories(artemis_core PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/render
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_link_libraries(artemis_core PUBLIC artemis_deps artemis_platform)
+
+# ---- shared desktop-GL core target for macOS host and CGL tests ----
+# Deduplicates compilation across artemis-mac, compositor_regressions, and
+# emote_preview while keeping -Wall -Wextra and carrying the selected audio
+# backend frameworks (e.g. ARTC_AUDIO_BACKEND=APPLE).
+set(_artc_desktop_gl_target "")
+if(ARTC_BUILD_MAC_HOST OR (ARTC_BUILD_TESTS AND ARTC_TEST_CGL))
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        message(FATAL_ERROR "Desktop GL macOS targets require a macOS toolchain")
+    endif()
+    if(_artc_graphics STREQUAL "DESKTOP_GL")
+        set(_artc_desktop_gl_target artemis_core)
+    else()
+        add_library(artemis_core_desktop_gl STATIC ${ARTC_CORE_SOURCES})
+        set_target_properties(artemis_core_desktop_gl PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        target_compile_features(artemis_core_desktop_gl PUBLIC cxx_std_17)
+        target_compile_definitions(artemis_core_desktop_gl PUBLIC
+            ARTC_VERSION="${PROJECT_VERSION}"
+            ARTC_HAS_GLES=1
+            ARTC_USE_DESKTOP_GL=1
+            ${_artc_audio_defs})
+        target_compile_options(artemis_core_desktop_gl PRIVATE
+            -Wall -Wextra -Wno-deprecated-declarations)
+        target_include_directories(artemis_core_desktop_gl PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/render
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_link_libraries(artemis_core_desktop_gl PUBLIC
+            artemis_deps "-framework OpenGL" ${_artc_audio_libs})
+        set(_artc_desktop_gl_target artemis_core_desktop_gl)
+    endif()
+endif()
 
 # ---- host CLI test tool ----
 if(ARTC_BUILD_CLI)
@@ -148,25 +220,9 @@ endif()
 # ---- native macOS GL host (Cocoa window + legacy OpenGL context) ----
 if(ARTC_BUILD_MAC_HOST)
     enable_language(OBJCXX)
-    # Recompile the core with ARTC_HAS_GLES so the compositor/layer shaders use
-    # the real GL path (artemis_core stays math-only for the CLI/tests).
-    add_executable(artemis-mac ${ARTC_CORE_SOURCES}
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_main.mm)
-    target_include_directories(artemis-mac PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/render
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-    target_compile_features(artemis-mac PRIVATE cxx_std_17)
-    target_compile_definitions(artemis-mac PRIVATE ARTC_HAS_GLES=1 ARTC_USE_DESKTOP_GL=1)
-    target_compile_options(artemis-mac PRIVATE -Wno-deprecated-declarations)
-    target_link_libraries(artemis-mac PRIVATE artemis_deps
-        "-framework Cocoa" "-framework OpenGL")
-    if(_artc_audio STREQUAL "APPLE")
-        # artemis-mac recompiles the core sources itself and does not link
-        # artemis_platform, so carry the audio backend's frameworks here.
-        target_link_libraries(artemis-mac PRIVATE
-            "-framework AVFoundation" "-framework CoreAudio"
-            "-framework AudioToolbox" "-framework Foundation")
-    endif()
+    add_executable(artemis-mac ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_main.mm)
+    target_compile_options(artemis-mac PRIVATE -Wall -Wextra -Wno-deprecated-declarations)
+    target_link_libraries(artemis-mac PRIVATE ${_artc_desktop_gl_target} "-framework Cocoa")
 endif()
 
 # ---- install rules (T3-1): downstream integration should not hand-copy so's

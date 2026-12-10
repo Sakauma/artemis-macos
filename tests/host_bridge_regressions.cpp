@@ -19,9 +19,11 @@
 #include "pack/pack_manager.h"
 #include "pack/sha1.h"
 #include "render/compositor.h"
+#include "save/native_save.h"
 #include "script/asb_parser.h"
 #include "script/lua_engine.h"
 #include "util/save_storage.h"
+#include <zlib.h>
 
 #include <chrono>
 #include <thread>
@@ -1196,9 +1198,11 @@ int main() {
     {
         artc::LuaEngine sk;
         Check(sk.Init(&packs, ini, "windows", 1280, 720), "lua init for skip events");
-        Check(sk.DoString("skipEvents = {};\n"
+        Check(sk.DoString("skipEvents = {}; ctrlEvents = {};\n"
                           "function onSkipIn(e, p) skipEvents[#skipEvents+1] = 'in' end\n"
-                          "function onSkipOut(e, p) skipEvents[#skipEvents+1] = 'out' end",
+                          "function onSkipOut(e, p) skipEvents[#skipEvents+1] = 'out' end\n"
+                          "function onCtrlIn(e, p) ctrlEvents[#ctrlEvents+1] = 'in' end\n"
+                          "function onCtrlOut(e, p) ctrlEvents[#ctrlEvents+1] = 'out' end",
                           "skip-handlers"), "define the skip handlers");
         Check(sk.DispatchTag("setoncommandskipin", {{"handler", "calllua"},
                                                     {"function", "onSkipIn"}}, false),
@@ -1206,25 +1210,67 @@ int main() {
         Check(sk.DispatchTag("setoncommandskipout", {{"handler", "calllua"},
                                                      {"function", "onSkipOut"}}, false),
               "register commandskipout");
-        Check(sk.DispatchTag("skip", {{"allow", "1"}}, false), "skip on");
+        Check(sk.DispatchTag("setoncontrolskipin", {{"handler", "calllua"},
+                                                    {"function", "onCtrlIn"}}, false),
+              "register controlskipin");
+        Check(sk.DispatchTag("setoncontrolskipout", {{"handler", "calllua"},
+                                                     {"function", "onCtrlOut"}}, false),
+              "register controlskipout");
+        Check(sk.DispatchTag("keyconfig", {{"role", "14"}, {"keys", "17"}}, false),
+              "bind Ctrl (17) to control-skip role 14");
+        // [skip allow=1] only permits skipping; it must NOT engage command skip!
+        Check(sk.DispatchTag("skip", {{"allow", "1"}}, false), "skip allow=1");
+        Check(sk.DoString("assert(#skipEvents == 0 and e:var('s.status.commandskip') == '0', "
+                          "'n=' .. #skipEvents .. ' v=' .. tostring(e:var('s.status.commandskip')))",
+                          "check-allow-does-not-engage"),
+              "skip allow=1 does not engage command skip or fire commandskipin");
+        Check(sk.DispatchTag("wait", {{"time", "500"}, {"input", "2"}}, false) && sk.IsWaiting(),
+              "skip allow=1 leaves input=2 waits active (not skipping)");
+        sk.SetWaiting(false);
+        // [exec command=skip mode=1] engages command skip when allowed.
+        Check(sk.DispatchTag("exec", {{"command", "skip"}, {"mode", "1"}}, false),
+              "exec skip on");
         Check(sk.DoString("assert(#skipEvents == 1 and skipEvents[1] == 'in', "
                           "'n=' .. #skipEvents)", "check-skip-in"),
-              "commandskipin fires when skipping starts");
-        Check(sk.DispatchTag("skip", {{"allow", "1"}}, false), "skip on again");
+              "commandskipin fires when exec command=skip starts skipping");
+        Check(sk.DispatchTag("exec", {{"command", "skip"}, {"mode", "1"}}, false),
+              "exec skip on again");
         Check(sk.DoString("assert(#skipEvents == 1, 'n=' .. #skipEvents)", "check-skip-dup"),
-              "a redundant allow=1 does not refire");
+              "a redundant mode=1 does not refire");
         Check(sk.DoString("assert(e:var('s.status.commandskip') == '1', 'v=' .. "
                           "tostring(e:var('s.status.commandskip')))", "skip-var"),
               "s.status.commandskip is published");
-        Check(sk.DispatchTag("skip", {{"allow", "0"}}, false), "skip off");
-        Check(sk.DoString("assert(#skipEvents == 2 and skipEvents[2] == 'out', "
-                          "'n=' .. #skipEvents)", "check-skip-out"),
-              "commandskipout fires when skipping stops");
+        // Omitted mode toggles command skip off and back on without changing allow.
+        Check(sk.DispatchTag("exec", {{"command", "skip"}}, false), "exec skip toggle off");
+        Check(sk.DoString("assert(#skipEvents == 2 and skipEvents[2] == 'out' and "
+                          "e:var('s.status.commandskip') == '0')", "check-toggle-off"),
+              "exec skip without mode toggles commandskip off");
+        Check(sk.DispatchTag("exec", {{"command", "skip"}}, false), "exec skip toggle on");
+        Check(sk.DoString("assert(#skipEvents == 3 and skipEvents[3] == 'in')", "check-toggle-on"),
+              "exec skip without mode toggles commandskip back on");
+        // Engage control skip too, then [skip allow=0] must force BOTH off.
+        sk.PushKeyDown(17);
+        sk.RunEnterFrame();
+        Check(sk.DoString("assert(#ctrlEvents == 1 and ctrlEvents[1] == 'in' and "
+                          "e:var('s.status.controlskip') == '1')", "check-ctrl-in"),
+              "holding Ctrl engages controlskip while allowed");
+        Check(sk.DispatchTag("skip", {{"allow", "0"}}, false), "skip allow=0");
+        Check(sk.DoString("assert(#skipEvents == 4 and skipEvents[4] == 'out' and "
+                          "e:var('s.status.commandskip') == '0' and "
+                          "#ctrlEvents == 2 and ctrlEvents[2] == 'out' and "
+                          "e:var('s.status.controlskip') == '0')", "check-allow-0-forces-both-off"),
+              "skip allow=0 forces both commandskip and controlskip off");
+        Check(sk.DispatchTag("wait", {{"time", "500"}, {"input", "2"}}, false) && sk.IsWaiting(),
+              "skip allow=0 disables skipping so input=2 waits hold");
+        sk.SetWaiting(false);
+        // While allow=0, [exec command=skip mode=1] must remain blocked.
         Check(sk.DispatchTag("exec", {{"command", "skip"}, {"mode", "1"}}, false),
-              "exec skip on");
-        Check(sk.DoString("assert(#skipEvents == 3 and skipEvents[3] == 'in', "
-                          "'n=' .. #skipEvents)", "check-exec-skip-in"),
-              "exec skip fires commandskipin");
+              "exec skip while allow=0");
+        Check(sk.DoString("assert(#skipEvents == 4 and e:var('s.status.commandskip') == '0')",
+                          "check-exec-blocked"),
+              "exec skip mode=1 is blocked while skip allow=0");
+        sk.PushKeyUp(17);
+        sk.RunEnterFrame();
     }
 
     // ---- windowbutton events: per-button/default slots and filter codes ---
@@ -1806,7 +1852,7 @@ int main() {
                                         {"skippable", "1"}, {"time", "0"}}, false),
               "skippable SE while not skipping");
         Check(snd.IsPlaying("8"), "not skipping: the skippable SE plays");
-        Check(au.DispatchTag("skip", {{"allow", "1"}}, false), "engage skip");
+        Check(au.DispatchTag("exec", {{"command", "skip"}, {"mode", "1"}}, false), "engage skip");
         Check(au.DispatchTag("seplay", {{"id", "9"}, {"file", ":se/y.ogg"},
                                         {"skippable", "1"}, {"time", "0"}}, false),
               "skippable SE while skipping");
@@ -1815,7 +1861,7 @@ int main() {
                                         {"time", "0"}}, false),
               "non-skippable SE while skipping");
         Check(snd.IsPlaying("10"), "a plain SE still plays while skipping");
-        Check(au.DispatchTag("skip", {{"allow", "0"}}, false), "disengage skip");
+        Check(au.DispatchTag("exec", {{"command", "skip"}, {"mode", "0"}}, false), "disengage skip");
     }
 
     // ---- exec window commands go to the host ---------------------------
@@ -1918,11 +1964,11 @@ int main() {
         Check(!w.IsWaiting(), "the timed wait expires");
         // While the engine skip switch is on, an input=2 wait is a no-op
         // (fast-forward does not stop at the movie wait).
-        Check(w.DispatchTag("skip", {{"allow", "1"}}, false), "enable skip");
+        Check(w.DispatchTag("exec", {{"command", "skip"}, {"mode", "1"}}, false), "enable skip");
         Check(w.DispatchTag("wait", {{"time", "1000"}, {"input", "2"}}, false),
               "wait input=2 while skipping dispatches");
         Check(!w.IsWaiting(), "input=2 is a no-op while skipping");
-        Check(w.DispatchTag("skip", {{"allow", "0"}}, false), "disable skip");
+        Check(w.DispatchTag("exec", {{"command", "skip"}, {"mode", "0"}}, false), "disable skip");
     }
 
     // ---- volume factors: s.sevol x s.segain.<id> / s.bgmvol --------------
@@ -2076,6 +2122,302 @@ int main() {
         Check(lua.DispatchTag("tag", {{"data", "caption,data,"}}, false),
               "[tag] empty value pair dispatches");
         Check(caption.empty(), "[tag] empty value clears the caption");
+    }
+
+    // ---- Async HTTP mailbox UAF & cancel on LuaEngine destruction ---------
+    {
+        std::function<void(artc::LuaEngine::HttpResult)> captured_done;
+        uint64_t started_id = 0, cancelled_id = 0;
+        {
+            artc::LuaEngine http_eng;
+            Check(http_eng.Init(&packs, ini, "windows", 1280, 720), "lua init for http uaf");
+            http_eng.SetHttpHandler([&](uint64_t id, const artc::LuaEngine::HttpRequest &,
+                                        std::function<void(artc::LuaEngine::HttpResult)> done) {
+                started_id = id;
+                captured_done = std::move(done);
+            });
+            http_eng.SetHttpCancelHandler([&](uint64_t id) { cancelled_id = id; });
+            Check(http_eng.DispatchTag("httpget", {{"url", "https://example.invalid/x"},
+                                                   {"data", "t.res"}, {"code", "t.code"}}, false),
+                  "httpget starts async request");
+            Check(started_id != 0 && static_cast<bool>(captured_done),
+                  "http callback captured");
+        }
+        Check(cancelled_id == started_id, "~LuaEngine cancels inflight HTTP task");
+        // Invoking the host completion callback after LuaEngine destruction must be a safe no-op.
+        artc::LuaEngine::HttpResult resp;
+        resp.code = 200;
+        resp.data = "late-response";
+        captured_done(std::move(resp));
+    }
+
+    // ---- Dangling AudioChannels scale provider cleared on ~LuaEngine ------
+    {
+        SilentAudio out;
+        artc::AudioChannels sounds(out);
+        {
+            artc::LuaEngine temp;
+            Check(temp.Init(&packs, ini, "windows", 1280, 720, nullptr, &out, &sounds),
+                  "lua init for audio scale cleanup");
+            Check(temp.DispatchTag("splay", {{"file", ":bgm/x.ogg"}, {"gain", "800"},
+                                             {"time", "0"}}, false),
+                  "play BGM before LuaEngine destruction");
+        }
+        // ~LuaEngine cleared SetScaleProvider({}); updating AudioChannels must not UAF.
+        sounds.Update(1000.0);
+        sounds.Update(2000.0);
+    }
+
+    // ---- Non-string Lua errors (error({})) across error handlers ----------
+    {
+        artc::LuaEngine err_eng;
+        Check(err_eng.Init(&packs, ini, "windows", 1280, 720), "lua init for non-string errors");
+        Check(!err_eng.DoString("error({})", "table-error"), "DoString catches table error");
+        Check(err_eng.DoString("function bad_cb() error({code=42}) end\n"
+                               "function bad_flt() error(123) end\n"
+                               "e:setEventFilter(function() error({}) end)\n"
+                               "e:setTagFilter(function() error({}) end)", "define-bad-cbs"),
+              "define callbacks throwing table errors");
+        Check(!err_eng.CallGlobal("bad_cb"), "CallGlobal handles table error safely");
+        Check(!err_eng.CallEvent("bad_cb", {{"k", "v"}}, false), "CallEvent handles table error safely");
+        Check(err_eng.DispatchTag("caption", {{"data", "ok"}}, true),
+              "DispatchTag survives tag filter throwing table error");
+        err_eng.ClickAt(5, 5);
+        err_eng.RunEnterFrame();
+    }
+
+    // ---- Unskippable IME wait resists ClickAt / Enter key -----------------
+    {
+        FakeTextInput fake;
+        artc::LuaEngine ime_eng;
+        Check(ime_eng.Init(&packs, ini, "windows", 1280, 720), "lua init for unskippable ime");
+        ime_eng.SetFixedClock(true);
+        ime_eng.SetFixedTime(0);
+        ime_eng.SetTextInputBackend(&fake);
+        Check(ime_eng.DispatchTag("ime", {{"type", "field"}, {"varname", "t.in"},
+                                          {"left", "0"}, {"top", "0"},
+                                          {"width", "100"}, {"height", "30"}}, false),
+              "open ime field");
+        Check(ime_eng.IsWaiting() && ime_eng.TextInputActive(), "ime entered wait");
+        ime_eng.ClickAt(20, 20);
+        ime_eng.PushKeyDown(13);
+        ime_eng.RunEnterFrame();
+        ime_eng.PushKeyUp(13);
+        ime_eng.RunEnterFrame();
+        Check(ime_eng.IsWaiting() && ime_eng.TextInputActive(),
+              "ClickAt and Enter cannot bypass unskippable IME wait");
+        fake.text = "done";
+        fake.committed = true;
+        ime_eng.SetFixedTime(1100);
+        ime_eng.RunEnterFrame();
+        Check(!ime_eng.IsWaiting() && !ime_eng.TextInputActive(),
+              "IME closes only on host commit");
+    }
+
+    // ---- TagRandom INT64_MAX/INT64_MIN unsigned range (no UB overflow) ----
+    {
+        artc::LuaEngine rnd;
+        Check(rnd.Init(&packs, ini, "windows", 1280, 720), "lua init for random");
+        Check(rnd.DoString("e:tag{'var', name='t.r1', system='random', min='0'}\n"
+                           "e:tag{'var', name='t.r2', system='random', min='-9223372036854775808', max='9223372036854775807'}\n"
+                           "e:tag{'var', name='t.r3', system='random', min='7', max='7'}\n"
+                           "assert(e:var('t.r1') ~= '' and e:var('t.r2') ~= '' and e:var('t.r3') == '7')",
+                           "random-bounds"),
+              "TagRandom handles full int64 range without signed overflow");
+    }
+
+    // ---- Stage 2 built-ins & TagGenericSetOn must not fall through to _G --
+    {
+        artc::LuaEngine disp;
+        Check(disp.Init(&packs, ini, "windows", 1280, 720), "lua init for tag dispatch");
+        Check(disp.DoString("g_print_called = 0; g_hidein_called = 0\n"
+                            "function print(...) g_print_called = g_print_called + 1 end\n"
+                            "function setonhidein(...) g_hidein_called = g_hidein_called + 1 end\n"
+                            "e:tag{'print', data='headless'}\n"
+                            "e:tag{'setonhidein', handler='calllua', ['function']='noop'}\n"
+                            "assert(g_print_called == 0, 'print=' .. g_print_called)\n"
+                            "assert(g_hidein_called == 0, 'hidein=' .. g_hidein_called)",
+                            "no-stage3-fallthrough"),
+              "matched built-in tags and seton* do not fall through to Lua globals");
+    }
+
+    // ---- Popped Lua strings & reentrant callback container safety ---------
+    {
+        artc::Compositor comp;
+        artc::LuaEngine safe;
+        Check(safe.Init(&packs, ini, "windows", 1280, 720, &comp), "lua init for reentrancy");
+        comp.SetProps("btn.1", {{"x", "0"}, {"y", "0"}, {"w", "100"}, {"h", "100"}});
+        for (auto &l : const_cast<std::vector<artc::Layer> &>(comp.Layers()))
+            if (l.id == "btn.1") l.texture = 1;
+        Check(safe.DoString(R"(
+            -- Numeric keys/values in lyevent, enqueueTag, setMagicPath exercise
+            -- lua_tostring conversions before lua_pop.
+            e:lyevent{id=101, type='click', [1]='ignored', extra=42}
+            e:enqueueTag{'caption', data=999, [2]='x'}
+            e:setMagicPath{['bg']='image/bg', [3]=123}
+            reent = 0
+            function on_over(e, p)
+                reent = reent + 1
+                e:tag{'lydel', id='btn.1'}
+            end
+            function on_auto(e, p)
+                reent = reent + 1
+                e:tag{'delonautomodein'}
+                e:tag{'setonautomodein', handler='calllua', ['function']='on_auto', extra='x'}
+            end
+            function on_hide(e, p)
+                reent = reent + 1
+                e:tag{'delonhidein'}
+            end
+            function on_wb(e, p)
+                reent = reent + 1
+                e:tag{'delonwindowbutton', button='0'}
+            end
+            e:tag{'lyevent', id='btn.1', type='rollover', handler='calllua', ['function']='on_over'}
+            e:tag{'setonautomodein', handler='calllua', ['function']='on_auto'}
+            e:tag{'setonhidein', handler='calllua', ['function']='on_hide'}
+            e:tag{'setonwindowbutton', button='0', handler='calllua', ['function']='on_wb'}
+        )", "reentrancy-setup"), "setup reentrant callbacks");
+        safe.SetMousePoint(50, 50);
+        safe.DispatchTag("exec", {{"command", "automode"}, {"mode", "1"}}, false);
+        safe.DispatchTag("hide", {{"mode", "1"}}, false);
+        safe.NotifyWindowButton(0);
+        Check(safe.DoString("assert(reent == 4, 'reent=' .. reent)", "reent-count"),
+              "reentrant mutation of named_events_/hover/window_button_events_ is safe");
+    }
+
+    // ---- Null guards: TagVideo without audio_ & l_include without packs ---
+    {
+        artc::Compositor comp;
+        artc::LuaEngine null_eng;
+        Check(null_eng.Init(nullptr, ini, "windows", 1280, 720, &comp, nullptr, nullptr),
+              "lua init without packs or audio");
+        Check(null_eng.DispatchTag("video", {{"id", "v"}, {"file", "movie.ogv"}}, false),
+              "TagVideo without packs/audio does not crash");
+        Check(null_eng.DoString("e:include('missing.lua')", "include-no-packs"),
+              "e:include without PackManager does not crash");
+    }
+
+    // ---- SaveSystemData / SaveSnapshot variable bank scoping --------------
+    {
+        const fs::path bank_dir = dir / "var-banks";
+        fs::create_directories(bank_dir);
+        artc::LuaEngine bank;
+        bank.SetSaveDir(bank_dir.string());
+        Check(bank.Init(&packs, ini, "windows", 1280, 720), "lua init for var bank scoping");
+        Check(bank.DoString("function onSave(e,p) end\n"
+                            "e:setEventHandler{onSave='onSave'}\n"
+                            "e:tag{'var', name='g.flag', data='1'}\n"
+                            "e:tag{'var', name='s.bgmvol', data='750'}\n"
+                            "e:tag{'var', name='t.temp', data='tmp'}\n"
+                            "e:tag{'var', name='scr_local', data='slot_val'}",
+                            "seed-var-banks"),
+              "populate g.*, s.*, t.*, and scenario variables");
+        Check(bank.SaveSystemData(), "SaveSystemData succeeds");
+        {
+            std::vector<uint8_t> sys_bytes;
+            artc::VariableBank sys_vars;
+            Check(artc::ReadSaveFile((bank_dir / "system.dat").string(), sys_bytes) &&
+                  artc::DecodeVariableBank(sys_bytes, false, sys_vars),
+                  "decode system.dat");
+            Check(sys_vars.count("g.flag") == 1 &&
+                  sys_vars.count("s.bgmvol") == 1 &&
+                  sys_vars.count("t.temp") == 0 &&
+                  sys_vars.count("scr_local") == 0,
+                  "SaveSystemData saves only g.* and s.* variables");
+        }
+        Check(bank.SaveSnapshot("slot01.dat"), "SaveSnapshot succeeds");
+        {
+            std::vector<uint8_t> slot_bytes;
+            artc::NativeSave slot_native;
+            std::string serr;
+            Check(artc::ReadSaveFile((bank_dir / "slot01.dat").string(), slot_bytes) &&
+                  artc::DecodeNativeSave(slot_bytes, slot_native, serr),
+                  "decode slot01.dat");
+            Check(slot_native.variables.count("scr_local") == 1 &&
+                  slot_native.variables.count("g.flag") == 0 &&
+                  slot_native.variables.count("s.bgmvol") == 0 &&
+                  slot_native.variables.count("t.temp") == 0,
+                  "SaveSnapshot native BOWS bank excludes g.*, s.*, and t.* variables");
+        }
+    }
+
+    // ---- Windows RE parity: get_message_layer_height, get_message_tags,
+    // get_font, get_exe_parameter, file_crc, convertEncoding,
+    // getScriptStack().reservedCommands, s.videovol, SetNativeCallHandler ---
+    {
+        artc::Compositor comp;
+        artc::AsbRunner runner;
+        artc::LuaEngine par;
+        Check(par.Init(&packs, ini, "windows", 1280, 720, &comp), "lua init for RE parity");
+        par.SetScriptRunner(&runner);
+        runner.SetPackSource(&packs);
+        runner.SetLuaEngine(&par);
+        // s.videovol / s.bgmvol / s.sevol seeded to 1000
+        Check(par.DoString("assert(e:var('s.videovol') == '1000' and "
+                           "e:var('s.bgmvol') == '1000' and e:var('s.sevol') == '1000')",
+                           "check-vol-defaults"),
+              "s.videovol/s.bgmvol/s.sevol seeded to 1000");
+        // get_message_layer_height returns rendered height (not font box height)
+        Check(par.DoString("e:tag{'chgmsg', id='adv'}\n"
+                           "e:tag{'font', face='f.ttf', size='24', height='300', spacebottom='-8'}\n"
+                           "e:tag{'print', data='Hello'}\n"
+                           "e:tag{'var', name='t.mh', system='get_message_layer_height'}\n"
+                           "e:tag{'var', name='t.mt', system='get_message_tags', id='adv', allfont='1'}\n"
+                           "e:tag{'var', name='t.ft.0', data='stale'}\n"
+                           "e:tag{'var', name='t.ft', system='get_font', monospace='1'}\n"
+                           "e:tag{'var', name='t.ep', system='get_exe_parameter'}\n"
+                           "e:tag{'var', name='t.crc', system='file_crc', file='system.ini'}\n"
+                           "e:tag{'/chgmsg'}",
+                           "parity-vars"),
+              "dispatch RE parity var queries");
+        const int rendered_h = static_cast<int>(comp.GetLayerInfo("adv").height);
+        Check(rendered_h > 0 && rendered_h != 300,
+              "rendered height differs from font box height");
+        Check(par.DoString("assert(tonumber(e:var('t.mh')) == " + std::to_string(rendered_h) +
+                           ", 'mh=' .. tostring(e:var('t.mh')))", "check-mh"),
+              "get_message_layer_height returns rendered text height");
+        Check(par.DoString("local t0 = e:var('t.mt.0'); local t1 = e:var('t.mt.1')\n"
+                           "assert(t0:find('spacebottom,-8', 1, true) and t1 == '0', 't0=' .. t0 .. ' t1=' .. t1)\n"
+                           "assert(e:var('t.ft.0') == '0')\n"
+                           "assert(e:var('t.ep') == '')", "check-tags-font-exe"),
+              "get_message_tags includes spacebottom + sentinel, get_font emits 0, get_exe_parameter emits ''");
+        std::vector<uint8_t> ini_raw;
+        Check(packs.Read("system.ini", ini_raw), "read system.ini for crc check");
+        const uLong expect_crc = ::crc32(0L, ini_raw.data(), static_cast<uInt>(ini_raw.size()));
+        char crc_hex[16];
+        std::snprintf(crc_hex, sizeof(crc_hex), "%08x", static_cast<unsigned>(expect_crc & 0xffffffffu));
+        Check(par.DoString(std::string("assert(e:var('t.crc') == '") + crc_hex + "')", "check-crc"),
+              "file_crc computes exact lowercase 8-char hex CRC32");
+        // e:convertEncoding UTF-8 <-> Shift-JIS/CP932 round-trip (including 0x5C trail-byte chars)
+        Check(par.DoString("local src = 'テスト表ソ'\n"
+                           "local sj = e:convertEncoding{from='utf8', to='sjis', source=src}\n"
+                           "assert(type(sj) == 'string' and #sj == 10 and sj ~= src)\n"
+                           "local back = e:convertEncoding{from='sjis', to='utf8', source=sj}\n"
+                           "assert(back == src, 'roundtrip mismatch')", "check-convert-encoding"),
+              "e:convertEncoding round-trips UTF-8 <-> SJIS/CP932");
+        // e:getScriptStack() exposes .reservedCommands from tag_queue_
+        runner.LoadBootAnchor("system.ini");
+        Check(par.DoString("e:enqueueTag{'calllua', handler='calllua', ['function']='resume_fn'}\n"
+                           "local ss = e:getScriptStack()\n"
+                           "assert(#ss >= 1)\n"
+                           "local rc = ss[#ss].reservedCommands\n"
+                           "assert(type(rc) == 'table' and #rc >= 1)\n"
+                           "assert(rc[#rc][1] == 'calllua' and rc[#rc].parameter.handler == 'calllua' and rc[#rc].parameter['function'] == 'resume_fn')",
+                           "check-reserved-commands"),
+              "getScriptStack exposes reservedCommands with parameter table");
+        // SetNativeCallHandler bridges [callnative] when installed
+        par.SetNativeCallHandler([](const std::string &mod, const std::string &method,
+                                    const std::string &param) -> std::string {
+            return mod + ":" + method + ":" + param;
+        });
+        Check(par.DispatchTag("callnative", {{"module", "iarsys64.dll"},
+                                             {"method", "GetDllVersion"},
+                                             {"param", "p"},
+                                             {"result", "t.nv"}}, false),
+              "callnative with host handler");
+        Check(par.DoString("assert(e:var('t.nv') == 'iarsys64.dll:GetDllVersion:p')", "check-nv"),
+              "SetNativeCallHandler writes result variable");
     }
 
     fs::remove_all(dir);

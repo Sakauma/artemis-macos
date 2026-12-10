@@ -62,12 +62,28 @@ bool LookupPair(uint16_t code, uint16_t *uni) {
 const std::unordered_map<uint32_t, uint16_t> &ReverseTable() {
     static const std::unordered_map<uint32_t, uint16_t> *table = [] {
         auto *m = new std::unordered_map<uint32_t, uint16_t>();
-        // Prefer the lowest CP932 code for a given code point, and ASCII
-        // single bytes over double-byte forms.
+        // Prefer single-byte forms over double-byte forms, and among double-byte
+        // encodings prefer the lowest canonical big-endian CP932 code
+        // ((lead << 8) | trail) so standard Windows CP932 (0x81..0xEA) always
+        // beats IBM extensions (0xFA..0xFC). kCp932Pairs stores lead|(trail<<8)
+        // sorted by trail byte, so simple first-seen insertion picks IBM codes.
+        auto canonical = [](uint16_t code) -> uint16_t {
+            return static_cast<uint16_t>(((code & 0xFFu) << 8) | (code >> 8));
+        };
         for (int b = 0; b < 256; ++b)
-            if (kCp932Single[b] && !m->count(kCp932Single[b])) m->emplace(kCp932Single[b], static_cast<uint16_t>(b));
-        for (unsigned i = 0; i < kCp932PairCount; ++i)
-            if (!m->count(kCp932Pairs[i].uni)) m->emplace(kCp932Pairs[i].uni, kCp932Pairs[i].code);
+            if (kCp932Single[b] && !m->count(kCp932Single[b]))
+                m->emplace(kCp932Single[b], static_cast<uint16_t>(b));
+        for (unsigned i = 0; i < kCp932PairCount; ++i) {
+            const uint32_t uni = kCp932Pairs[i].uni;
+            const uint16_t code = kCp932Pairs[i].code;
+            auto it = m->find(uni);
+            if (it == m->end()) {
+                m->emplace(uni, code);
+            } else if ((it->second & 0xFF00u) != 0 &&
+                       canonical(code) < canonical(it->second)) {
+                it->second = code;
+            }
+        }
         return m;
     }();
     return *table;

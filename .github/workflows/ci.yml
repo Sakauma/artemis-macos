@@ -28,18 +28,59 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y zlib1g-dev
 
-      - name: Configure
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install pkgconf ffmpeg
+
+      - name: Configure (Linux)
+        if: runner.os == 'Linux'
         run: >
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=Release
           -DARTC_BUILD_TESTS=ON
           -DARTC_BUILD_CLI=ON
 
+      - name: Configure (macOS with Apple audio + FFmpeg)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          FFMPEG_PREFIX=$(brew --prefix ffmpeg 2>/dev/null || true)
+          if [ -n "$FFMPEG_PREFIX" ] && [ -d "$FFMPEG_PREFIX/lib/pkgconfig" ]; then
+            export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          fi
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DARTC_BUILD_TESTS=ON \
+            -DARTC_BUILD_CLI=ON \
+            -DARTC_AUDIO_BACKEND=APPLE \
+            -DARTC_ENABLE_FFMPEG=ON \
+            -DARTC_REQUIRE_FFMPEG=ON
+
       - name: Build
         run: cmake --build build --parallel 3
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build --output-on-failure
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            # Ensure macOS CI never silently skips Apple audio or FFmpeg tests.
+            ctest --test-dir build -N | grep -q 'apple_audio_regressions'
+            ctest --test-dir build -N | grep -q 'video_decoder_regressions'
+          fi
+
+      - name: Test emote validation harness
+        run: python3 tools/test_emote_validation.py -v
+
+      - name: Build and test embedded consumer (add_subdirectory)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S tests/embedded_consumer -B embedded-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build embedded-build --parallel 3
+          ctest --test-dir embedded-build --output-on-failure
 
       - name: Install (library packaging smoke test)
         shell: bash
@@ -68,7 +109,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install pkgconf ffmpeg
           bash tools/build-henpri-macos.sh
           lipo build-henpri/artemis-mac -verify_arch arm64
 
@@ -96,6 +136,31 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
+        run: ctest --test-dir build --output-on-failure
+
+  tsan:
+    name: tsan (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zlib1g-dev
+      - name: Configure with ThreadSanitizer
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Debug
+          -DARTC_BUILD_TESTS=ON
+          -DARTC_BUILD_MAC_HOST=OFF
+          -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g"
+          -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+      - name: Build
+        run: cmake --build build --parallel 3
+      - name: Test
+        env:
+          TSAN_OPTIONS: halt_on_error=1
         run: ctest --test-dir build --output-on-failure
 
   cli-smoke:

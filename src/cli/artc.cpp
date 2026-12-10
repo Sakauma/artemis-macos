@@ -35,6 +35,37 @@ int RunDrive(const std::string &pack, const std::string &osName, int frames,
 
 namespace {
 
+bool IsSafeRelativePath(const std::string &rel, std::filesystem::path *clean_out) {
+    if (rel.empty() || rel.find('\0') != std::string::npos) return false;
+    const std::filesystem::path raw(rel);
+    if (raw.is_absolute() || raw.has_root_name() || raw.has_root_directory()) return false;
+    const std::filesystem::path norm = raw.lexically_normal();
+    if (norm.empty() || norm.is_absolute() || norm.has_root_name() || norm.has_root_directory())
+        return false;
+    bool has_component = false;
+    for (const auto &part : norm) {
+        if (part == ".." || part == "." || part.empty()) return false;
+        has_component = true;
+    }
+    if (!has_component) return false;
+    if (clean_out) *clean_out = norm;
+    return true;
+}
+
+bool PathStaysWithinRoot(const std::filesystem::path &root_canon,
+                         const std::filesystem::path &candidate) {
+    std::error_code ec;
+    const std::filesystem::path cand_canon = std::filesystem::weakly_canonical(candidate, ec);
+    if (ec) return false;
+    const std::filesystem::path rel = cand_canon.lexically_relative(root_canon);
+    if (rel.empty()) return true;
+    for (const auto &part : rel) {
+        if (part == "..") return false;
+        break;
+    }
+    return !rel.is_absolute();
+}
+
 int Usage() {
     std::fprintf(stderr,
         "usage:\n"
@@ -103,6 +134,37 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    // Directory-capable commands use EngineContext::Open, which resolves both
+    // game directories and direct `.pfs` files (plus patch chains). Run them
+    // before opening a single Pf8Reader so passing a directory succeeds.
+    if (cmd == "drive") {
+        return RunDrive(pack, os_name, frames, taps, asserts);
+    }
+
+    if (cmd == "runlua" || cmd == "runiet") {
+        if (name.empty()) return Usage();
+        // Headless assembly (no GL): EngineContext owns the graph; audio tags
+        // no-op on this path exactly as the old host stub did.
+        auto ctx = std::make_unique<artc::EngineContext>();
+        if (!ctx->Open(pack, os_name, key)) return 1;
+        if (!ctx->Start(/*with_compositor=*/false)) return 1;
+        std::printf("packs loaded: %zu\n", ctx->packs().Packs().size());
+        std::string err;
+        if (cmd == "runlua" && !ctx->lua().RunPackScript(name, &err)) {
+            std::fprintf(stderr, "lua error: %s\n", err.c_str());
+            return 1;
+        }
+        if (cmd == "runlua")
+            std::printf("lua script finished: %s\n", name.c_str());
+        if (cmd == "runiet") {
+            artc::IetRunner iet(&ctx->packs(), &ctx->lua());
+            if (!iet.Run(name)) return 1;
+            std::printf("iet finished: %s (stopped=%d)\n", name.c_str(),
+                        iet.Stopped() ? 1 : 0);
+        }
+        return 0;
+    }
+
     Pf8Reader reader;
     if (!reader.Open(pack, key)) {
         std::fprintf(stderr, "not a parseable pf8 pack: %s\n", pack.c_str());
@@ -146,6 +208,14 @@ int main(int argc, char **argv) {
             if (!ext.empty()) exts.push_back(ext[0] == '.' ? ext : "." + ext);
             start = end + 1;
         }
+        std::error_code root_ec;
+        std::filesystem::create_directories(out_path, root_ec);
+        const std::filesystem::path out_root =
+            std::filesystem::weakly_canonical(std::filesystem::path(out_path), root_ec);
+        if (root_ec) {
+            std::fprintf(stderr, "extractall: invalid output directory: %s\n", out_path.c_str());
+            return 1;
+        }
         size_t written = 0;
         for (const Pf8Entry &e : reader.Entries()) {
             std::string rel = NormalizePackName(e.name);
@@ -161,12 +231,26 @@ int main(int argc, char **argv) {
                     }
                 if (!match) continue;
             }
+            std::filesystem::path clean_rel;
+            if (!IsSafeRelativePath(rel, &clean_rel)) {
+                std::fprintf(stderr, "extractall: skipping unsafe path: %s\n", rel.c_str());
+                continue;
+            }
+            const std::filesystem::path dest = (out_root / clean_rel).lexically_normal();
+            if (!PathStaysWithinRoot(out_root, dest.parent_path())) {
+                std::fprintf(stderr, "extractall: skipping path escaping output dir: %s\n",
+                             rel.c_str());
+                continue;
+            }
             std::vector<uint8_t> out;
             if (!reader.Read(e, out)) continue;
-            const std::filesystem::path dest =
-                std::filesystem::path(out_path) / std::filesystem::path(rel);
             std::error_code ec;
             std::filesystem::create_directories(dest.parent_path(), ec);
+            if (ec || !PathStaysWithinRoot(out_root, dest)) {
+                std::fprintf(stderr, "extractall: skipping path escaping output dir: %s\n",
+                             rel.c_str());
+                continue;
+            }
             FILE *fp = std::fopen(dest.string().c_str(), "wb");
             if (!fp) continue;
             std::fwrite(out.data(), 1, out.size(), fp);
@@ -184,7 +268,17 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "extract failed: %s\n", name.c_str());
             return 1;
         }
-        const std::string dest = out_path.empty() ? NormalizePackName(name) : out_path;
+        std::string dest = out_path;
+        if (dest.empty()) {
+            const std::string normalized = NormalizePackName(name);
+            std::filesystem::path clean_rel;
+            if (!IsSafeRelativePath(normalized, &clean_rel)) {
+                std::fprintf(stderr, "extract: unsafe default output path: %s (pass -o)\n",
+                             normalized.c_str());
+                return 1;
+            }
+            dest = clean_rel.string();
+        }
         FILE *fp = std::fopen(dest.c_str(), "wb");
         if (!fp) return 1;
         std::fwrite(out.data(), 1, out.size(), fp);
@@ -219,10 +313,6 @@ int main(int argc, char **argv) {
             std::printf("]\n");
         }
         return 0;
-    }
-
-    if (cmd == "drive") {
-        return RunDrive(pack, os_name, frames, taps, asserts);
     }
 
     if (cmd == "psb") {
@@ -264,30 +354,6 @@ int main(int argc, char **argv) {
             for (const auto &kv : model.Timelines())
                 std::printf("  timeline %s (last=%g loop=%g..%g)\n", kv.first.c_str(),
                             kv.second.last_time, kv.second.loop_begin, kv.second.loop_end);
-        }
-        return 0;
-    }
-
-    if (cmd == "runlua" || cmd == "runiet") {
-        if (name.empty()) return Usage();
-        // Headless assembly (no GL): EngineContext owns the graph; audio tags
-        // no-op on this path exactly as the old host stub did.
-        auto ctx = std::make_unique<artc::EngineContext>();
-        if (!ctx->Open(pack, os_name, key)) return 1;
-        if (!ctx->Start(/*with_compositor=*/false)) return 1;
-        std::printf("packs loaded: %zu\n", ctx->packs().Packs().size());
-        std::string err;
-        if (cmd == "runlua" && !ctx->lua().RunPackScript(name, &err)) {
-            std::fprintf(stderr, "lua error: %s\n", err.c_str());
-            return 1;
-        }
-        if (cmd == "runlua")
-            std::printf("lua script finished: %s\n", name.c_str());
-        if (cmd == "runiet") {
-            artc::IetRunner iet(&ctx->packs(), &ctx->lua());
-            if (!iet.Run(name)) return 1;
-            std::printf("iet finished: %s (stopped=%d)\n", name.c_str(),
-                        iet.Stopped() ? 1 : 0);
         }
         return 0;
     }

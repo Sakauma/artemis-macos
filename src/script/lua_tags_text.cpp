@@ -15,8 +15,67 @@
 #include <cctype>
 #include <cstdlib>
 #include <string>
+#include <type_traits>
 
 namespace artc {
+namespace {
+// Detect Compositor::TextSpan + 8-arg SetText overload via SFINAE so
+// swarm/script-host compiles standalone and automatically passes per-span
+// inline [font] runs once merged with swarm/render-emote.
+template <typename Comp, typename = void>
+struct HasTextSpanSetText : std::false_type {};
+
+template <typename Comp>
+struct HasTextSpanSetText<
+    Comp,
+    std::void_t<
+        typename Comp::TextSpan,
+        decltype(std::declval<Comp &>().SetText(
+            std::declval<const std::string &>(),
+            std::declval<const std::string &>(),
+            std::declval<float>(),
+            std::declval<uint32_t>(),
+            std::declval<float>(),
+            std::declval<const std::map<std::string, std::string> &>(),
+            std::declval<const std::vector<TextRuby> &>(),
+            std::declval<const std::vector<typename Comp::TextSpan> &>()))>>
+    : std::true_type {};
+
+template <typename Comp, typename PageSpan>
+bool CallSetText(Comp &comp, const std::string &id, const std::string &text,
+                 float size, uint32_t color, float wrap_width,
+                 const std::map<std::string, std::string> &style,
+                 const std::vector<TextRuby> &ruby,
+                 const std::vector<PageSpan> &spans) {
+    if constexpr (HasTextSpanSetText<Comp>::value) {
+        using Span = typename Comp::TextSpan;
+        std::vector<Span> out;
+        out.reserve(spans.size());
+        for (const auto &s : spans) {
+            Span ts;
+            ts.start = s.start;
+            ts.length = s.length;
+            ts.face = s.face;
+            ts.size = s.size;
+            ts.has_color = s.has_color;
+            ts.color = s.color;
+            ts.outline = s.outline;
+            ts.has_outline_color = s.has_outline_color;
+            ts.outline_color = s.outline_color;
+            ts.shadow = s.shadow;
+            ts.has_shadow_color = s.has_shadow_color;
+            ts.shadow_color = s.shadow_color;
+            ts.has_kerning = s.has_kerning;
+            ts.kerning = s.kerning;
+            out.push_back(std::move(ts));
+        }
+        return comp.SetText(id, text, size, color, wrap_width, style, ruby, out);
+    } else {
+        (void)spans;
+        return comp.SetText(id, text, size, color, wrap_width, style, ruby);
+    }
+}
+} // namespace
 
 bool LuaEngine::TagFontHeightRaw(lua_State *L) {
     // Message-layer font parameters; the height feeds the engine query
@@ -99,9 +158,13 @@ bool LuaEngine::TagFont(const std::string &tag, TagAttrs &m) {
             font_stack_[msg_layer_].push_back(std::move(frame));
         }
         const bool full_face = m.count("face") || m.count("width") || m.count("top");
-        for (const auto& kv : merged) font_of_[msg_layer_][kv.first] = kv.second;
+        auto &cur = font_of_[msg_layer_];
+        // Fill only missing keys from fontdefault so inline [font color=…] or
+        // [font face=…] preserves the layer's active size/width/layout attrs.
+        for (const auto &kv : font_defaults_) cur.emplace(kv);
+        for (const auto &kv : m) cur[kv.first] = kv.second;
         if (full_face) {
-            if (merged.count("size")) font_base_size_[msg_layer_] = merged["size"];
+            if (cur.count("size")) font_base_size_[msg_layer_] = cur["size"];
             font_size_transient_.erase(msg_layer_);
         } else if (m.count("size")) {
             font_size_transient_[msg_layer_] = true;
@@ -109,13 +172,15 @@ bool LuaEngine::TagFont(const std::string &tag, TagAttrs &m) {
     }
     auto hidden = merged.find("show");
     if (hidden != merged.end() && hidden->second == "none") return true;
-    auto &slot = [&]() -> std::map<std::string, std::string> & {
-        auto w = merged.find("width");
-        return (w != merged.end() && std::atof(w->second.c_str()) >= 700)
-                   ? font_main_
-                   : font_name_;
-    }();
-    slot = merged;
+    if (msg_layer_.empty() || m.count("width") || m.count("top")) {
+        auto &slot = [&]() -> std::map<std::string, std::string> & {
+            auto w = merged.find("width");
+            return (w != merged.end() && std::atof(w->second.c_str()) >= 700)
+                       ? font_main_
+                       : font_name_;
+        }();
+        slot = merged;
+    }
     return true;
 }
 
@@ -127,7 +192,8 @@ bool LuaEngine::TagFontDefault(const std::string &tag, TagAttrs &m) {
 
 bool LuaEngine::TagFontInit(const std::string &tag, TagAttrs &m) {
     if (!compositor_) return false;
-    if (std::getenv("ARTC_LAYER_TRACE"))
+    static const bool layer_trace = std::getenv("ARTC_LAYER_TRACE") != nullptr;
+    if (layer_trace)
         Log(kLogInfo, "fontinit: layer=" + msg_layer_ + " had=" +
                           std::to_string(font_of_.count(msg_layer_) ? font_of_[msg_layer_].size() : 0) +
                           " size=" +
@@ -335,8 +401,6 @@ bool LuaEngine::TagPrint(const std::string &tag, TagAttrs &m) {
     if (!compositor_ || msg_layer_.empty()) return false;
     auto& page = msg_text_[msg_layer_];
     auto& text = page.text;
-    text += m["data"];
-    if (page.ruby_active) return true;
     // A layer's explicit style wins over declared game defaults. For a new
     // layer, resolve defaults per attribute: a declared size must not borrow
     // a title's size, while face/color-only defaults retain the visible slot's
@@ -349,6 +413,48 @@ bool LuaEngine::TagPrint(const std::string &tag, TagAttrs &m) {
         const auto& visible = msg_layer_.find("name") != std::string::npos ? font_name_ : font_main_;
         for (const auto& kv : visible) fr.emplace(kv);
     }
+    const size_t span_start = text.size();
+    const std::string &added = m["data"];
+    text += added;
+    if (!added.empty()) {
+        MessageTextSpan span;
+        span.start = span_start;
+        span.length = added.size();
+        if (const auto it = fr.find("face"); it != fr.end() && !it->second.empty())
+            span.face = ResolvePackPath(it->second);
+        if (const auto it = fr.find("size"); it != fr.end() && !it->second.empty())
+            span.size = static_cast<float>(std::atof(it->second.c_str()));
+        if (const auto it = fr.find("color"); it != fr.end() && !it->second.empty()) {
+            span.has_color = true;
+            span.color = static_cast<uint32_t>(std::strtoul(it->second.c_str(), nullptr, 16));
+        }
+        if (const auto it = fr.find("outline"); it != fr.end() && !it->second.empty())
+            span.outline = std::clamp(static_cast<int>(std::atof(it->second.c_str())), 0, 8);
+        if (const auto it = fr.find("outlinecolor"); it != fr.end() && !it->second.empty()) {
+            span.has_outline_color = true;
+            span.outline_color =
+                static_cast<uint32_t>(std::strtoul(it->second.c_str(), nullptr, 16));
+        }
+        if (const auto it = fr.find("shadow"); it != fr.end() && !it->second.empty())
+            span.shadow = std::clamp(static_cast<int>(std::atof(it->second.c_str())), 0, 256);
+        if (const auto it = fr.find("shadowcolor"); it != fr.end() && !it->second.empty()) {
+            span.has_shadow_color = true;
+            span.shadow_color =
+                static_cast<uint32_t>(std::strtoul(it->second.c_str(), nullptr, 16));
+        }
+        if (const auto it = fr.find("kerning"); it != fr.end() && !it->second.empty()) {
+            span.has_kerning = true;
+            span.kerning = static_cast<float>(std::atof(it->second.c_str()));
+        }
+        if (!page.spans.empty() &&
+            page.spans.back().start + page.spans.back().length == span.start &&
+            page.spans.back().SameStyle(span)) {
+            page.spans.back().length += span.length;
+        } else {
+            page.spans.push_back(std::move(span));
+        }
+    }
+    if (page.ruby_active) return true;
     const float size =
         fr.count("size") ? std::atof(fr.at("size").c_str()) : 40.f;
     if (fr.count("face"))
@@ -374,8 +480,7 @@ bool LuaEngine::TagPrint(const std::string &tag, TagAttrs &m) {
                           std::to_string((int)wrap) + "(" + wrap_src + ") size=" +
                           std::to_string((int)size));
     }
-    compositor_->SetText(
-            msg_layer_, text, size, color, wrap, fr, page.ruby);
+    CallSetText(*compositor_, msg_layer_, text, size, color, wrap, fr, page.ruby, page.spans);
 
     // [print] overflow. The original's put_text returns -2 when the text no
     // longer fits the message layer's surface (HENPRI.exe 0x1400cc5c0): it
@@ -392,42 +497,104 @@ bool LuaEngine::TagPrint(const std::string &tag, TagAttrs &m) {
             const bool allow_overflow =
                 !(fr.count("overflow") && fr.at("overflow") == "0");
             if (!allow_overflow && !page.ruby_active) {
-                // Longest UTF-8 prefix that still fits the layer box.
-                const size_t full = text.size();
-                size_t lo = 0, hi = full;
-                while (lo < hi) {
-                    size_t mid = lo + (hi - lo + 1) / 2;
-                    while (mid < full && mid > lo &&
-                           (static_cast<unsigned char>(text[mid]) & 0xC0) == 0x80)
-                        --mid;
-                    if (mid <= lo) break;
-                    compositor_->SetText(msg_layer_, text.substr(0, mid), size,
-                                         color, wrap, fr, page.ruby);
-                    const auto probe = compositor_->GetLayerInfo(msg_layer_);
-                    if (probe.found && probe.height <= box_h + 1.0f) lo = mid;
-                    else hi = mid - 1;
+                auto clip_spans = [&](size_t cut) {
+                    std::vector<MessageTextSpan> out;
+                    for (const auto &s : page.spans) {
+                        if (s.start >= cut) continue;
+                        MessageTextSpan c = s;
+                        c.length = std::min(c.length, cut - c.start);
+                        if (c.length > 0) out.push_back(std::move(c));
+                    }
+                    return out;
+                };
+                // Collect all valid UTF-8 codepoint boundaries and binary
+                // search over boundary indices so mid never lands inside a
+                // multi-byte character and breaks prematurely.
+                std::vector<size_t> cuts;
+                cuts.push_back(0);
+                for (size_t i = 0; i < text.size();) {
+                    const unsigned char c = static_cast<unsigned char>(text[i]);
+                    size_t max_step = 1;
+                    if (c < 0x80 || c < 0xC0) max_step = 1;
+                    else if (c < 0xE0) max_step = 2;
+                    else if (c < 0xF0) max_step = 3;
+                    else if (c < 0xF8) max_step = 4;
+                    size_t next = i + 1;
+                    while (next < text.size() && next < i + max_step &&
+                           (static_cast<unsigned char>(text[next]) & 0xC0) == 0x80) {
+                        ++next;
+                    }
+                    i = next;
+                    cuts.push_back(i);
                 }
+                size_t lo_idx = 0, hi_idx = cuts.size() - 1;
+                while (lo_idx < hi_idx) {
+                    const size_t mid_idx = lo_idx + (hi_idx - lo_idx + 1) / 2;
+                    const size_t cut = cuts[mid_idx];
+                    std::vector<TextRuby> prefix_ruby;
+                    for (const auto &r : page.ruby)
+                        if (r.start + r.length <= cut) prefix_ruby.push_back(r);
+                    CallSetText(*compositor_, msg_layer_, text.substr(0, cut), size,
+                                color, wrap, fr, prefix_ruby, clip_spans(cut));
+                    const auto probe = compositor_->GetLayerInfo(msg_layer_);
+                    if (probe.found && probe.height <= box_h + 1.0f) lo_idx = mid_idx;
+                    else hi_idx = mid_idx - 1;
+                }
+                size_t lo = cuts[lo_idx];
                 if (lo == 0) {
                     // The original drops a fragment that cannot fit a single
                     // line and logs it (0x1400cc744).
                     Log(kLogWarn, "print: fragment does not fit the message layer, dropped");
                     text.clear();
                     page.ruby.clear();
-                    compositor_->SetText(msg_layer_, "", size, color, wrap, fr, page.ruby);
+                    page.spans.clear();
+                    CallSetText(*compositor_, msg_layer_, "", size, color, wrap, fr,
+                                page.ruby, page.spans);
                     return true;
                 }
-                const std::string remainder = text.substr(lo);
+                // Keep ruby base spans intact across the page boundary unless
+                // the ruby starts at byte 0 and cannot fit on one page.
+                for (const auto &r : page.ruby) {
+                    if (r.start < lo && r.start + r.length > lo && r.start > 0)
+                        lo = r.start;
+                }
+                const std::string orig_text = text;
+                std::vector<TextRuby> kept_ruby;
+                std::vector<TextRuby> overflow_ruby;
+                for (const auto &r : page.ruby) {
+                    if (r.start + r.length <= lo) {
+                        kept_ruby.push_back(r);
+                    } else if (r.start >= lo && r.start + r.length <= orig_text.size()) {
+                        overflow_ruby.push_back(r);
+                    } else if (r.start < lo) {
+                        kept_ruby.push_back({r.start, lo - r.start, r.text});
+                    }
+                }
+                std::sort(overflow_ruby.begin(), overflow_ruby.end(),
+                          [](const TextRuby &a, const TextRuby &b) { return a.start < b.start; });
                 text.resize(lo);
-                page.ruby.erase(
-                    std::remove_if(page.ruby.begin(), page.ruby.end(),
-                                   [lo](const TextRuby &r) { return r.start + r.length > lo; }),
-                    page.ruby.end());
-                compositor_->SetText(msg_layer_, text, size, color, wrap, fr, page.ruby);
+                page.ruby = std::move(kept_ruby);
+                page.spans = clip_spans(lo);
+                CallSetText(*compositor_, msg_layer_, text, size, color, wrap, fr,
+                            page.ruby, page.spans);
                 EnqueueTag("@", {});
                 EnqueueTag("rp", {});
-                EnqueueTag("print", {{"data", remainder}});
+                size_t cursor = lo;
+                for (const auto &r : overflow_ruby) {
+                    if (r.start < cursor) continue;
+                    if (r.start > cursor) {
+                        EnqueueTag("print", {{"data", orig_text.substr(cursor, r.start - cursor)}});
+                    }
+                    EnqueueTag("ruby", {{"text", r.text}});
+                    EnqueueTag("print", {{"data", orig_text.substr(r.start, r.length)}});
+                    EnqueueTag("/ruby", {});
+                    cursor = r.start + r.length;
+                }
+                if (cursor < orig_text.size()) {
+                    EnqueueTag("print", {{"data", orig_text.substr(cursor)}});
+                }
                 Log(kLogInfo, "print: page overflow, queued " +
-                                  std::to_string(remainder.size()) + " bytes");
+                                  std::to_string(orig_text.size() - lo) + " bytes");
             }
         }
     }

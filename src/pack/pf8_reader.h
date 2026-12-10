@@ -90,6 +90,7 @@ private:
     // original engine's first-record-wins lookup), built once at Open.
     std::unordered_map<std::string, size_t> index_;
     int fd_ = -1;
+    uint64_t file_size_ = 0;
 };
 
 } // namespace artc

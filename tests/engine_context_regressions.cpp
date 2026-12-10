@@ -117,6 +117,44 @@ int main() {
     Check(fs::exists(saves / "system.dat"), "system data written outside game directory");
     Check(!fs::exists(b / "system.dat"), "explicit save path leaves game directory untouched");
     ctx.Shutdown();
+    // Dual-section system.ini (e.g. unmodified Windows HENPRI): WINDOWS wins
+    // when os=="windows", ANDROID wins otherwise.
+    const auto dual = root / "dual-ini";
+    fs::create_directories(dual);
+    write(dual, {{"system.ini", "[WINDOWS]\nWIDTH=1600\nHEIGHT=900\n[ANDROID]\nWIDTH=1280\nHEIGHT=720\n"},
+                 {"system/first.iet", "*top\n[stop]\n"}});
+    Check(ctx.Open(dual.string(), "windows"), "open dual-section ini as windows");
+    Check(ctx.stageW() == 1600 && ctx.stageH() == 900,
+          "windows os selects [WINDOWS] 1600x900 over [ANDROID] 1280x720");
+    ctx.Shutdown();
+    Check(ctx.Open(dual.string(), "android"), "open dual-section ini as android");
+    Check(ctx.stageW() == 1280 && ctx.stageH() == 720,
+          "android os selects [ANDROID] 1280x720");
+    ctx.Shutdown();
+    // system.ini BOOT and SAVEPATH (G26): custom boot script + relative
+    // SAVEPATH when host save_dir is empty; explicit save_dir wins; traversal rejected.
+    const auto custom = root / "custom-boot-save";
+    fs::create_directories(custom);
+    write(custom, {{"system.ini", "[WINDOWS]\nBOOT=script\\start.iet\nSAVEPATH=savedata\n"},
+                   {"script/start.iet", "[lua]\ncustom_boot_ran=77\n[/lua]\n"}});
+    Check(ctx.Open(custom.string(), "windows") && ctx.Start(false) && ctx.BootFramework(),
+          "boot using system.ini BOOT and SAVEPATH");
+    Check(ctx.saveDir() == (custom / "savedata").lexically_normal().string(),
+          "empty host save_dir resolves system.ini relative SAVEPATH");
+    Check(ctx.lua().DoString("assert(custom_boot_ran==77)", "custom-boot"),
+          "BootFramework executes system.ini BOOT script");
+    ctx.Shutdown();
+    Check(ctx.Open(custom.string(), "windows", {}, saves.string()),
+          "explicit save_dir overrides system.ini SAVEPATH");
+    Check(ctx.saveDir() == saves.string(), "explicit save_dir preserved over SAVEPATH");
+    ctx.Shutdown();
+    const auto bad_sp = root / "bad-savepath";
+    fs::create_directories(bad_sp);
+    write(bad_sp, {{"system.ini", "[WINDOWS]\nSAVEPATH=../escaped\n"},
+                   {"system/first.iet", "*top\n[stop]\n"}});
+    Check(ctx.Open(bad_sp.string(), "windows"), "open pack with traversal SAVEPATH");
+    Check(ctx.saveDir() == bad_sp.string(), "traversal SAVEPATH is rejected");
+    ctx.Shutdown();
     // An unguarded framework callback may abort that function, but must not
     // corrupt the VM stack or prevent later boot instructions from running.
     // This verifies the existing protected boundary; it does not invent a

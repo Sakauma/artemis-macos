@@ -17,10 +17,35 @@
 #include <cmath>
 #include <cstdlib>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace artc {
+
+namespace {
+template <typename Player, typename = void>
+struct HasMaskedVideoStart : std::false_type {};
+template <typename Player>
+struct HasMaskedVideoStart<Player, std::void_t<decltype(
+    std::declval<Player &>().Start(
+        std::declval<VideoDecoder::Bytes>(), std::declval<const std::string &>(),
+        false, false, 0, 0.0, std::declval<VideoDecoder::Bytes>()))>>
+    : std::true_type {};
+
+template <typename Player>
+bool StartVideoPlayer(Player &player, VideoDecoder::Bytes bytes,
+                      const std::string &id, bool loop, bool fullscreen,
+                      int gain, double now_ms, VideoDecoder::Bytes mask_bytes) {
+    if constexpr (HasMaskedVideoStart<Player>::value) {
+        return player.Start(std::move(bytes), id, loop, fullscreen, gain, now_ms,
+                            std::move(mask_bytes));
+    } else {
+        (void)mask_bytes;
+        return player.Start(std::move(bytes), id, loop, fullscreen, gain, now_ms);
+    }
+}
+} // namespace
 
 bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
     if (!compositor_) return false;
@@ -66,15 +91,38 @@ bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
             return true;
         }
     }
+    // CTheora (HENPRI.exe 0x140015dae) automatically pairs layer videos with a
+    // `<stem>_m.<ext>` luma-alpha companion (e.g. snow03.ogv + snow03_m.ogv).
+    std::shared_ptr<std::vector<uint8_t>> mask_bytes;
+    if (!fullscreen) {
+        const size_t slash = file.find_last_of("/\\");
+        const size_t dot = file.find_last_of('.');
+        if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+            const std::string mask_file = file.substr(0, dot) + "_m" + file.substr(dot);
+            std::shared_ptr<std::vector<uint8_t>> candidate;
+            if (read_video(mask_file, candidate)) {
+                mask_bytes = std::move(candidate);
+                Log(kLogInfo, "video: alpha mask " + mask_file);
+            }
+        }
+    }
     videos_.erase(id);
     // A same-id layer is deleted first, then registered fresh (0x1400e5338):
     // otherwise alpha/visible/clip from the previous video survive.
     if (!fullscreen) compositor_->DeleteLayerExact(id);
+    if (!audio_) {
+        Log(kLogError, "video: no audio backend available: " + file);
+        return true;
+    }
     auto player = std::make_unique<VideoPlayer>(*compositor_, *audio_);
-    const auto volume = vars_.find("s.videovol");
-    int gain = volume == vars_.end() ? 1000 : std::atoi(volume->second.c_str());
+    int gain = 1000;
+    if (const auto volume = vars_.find("s.videovol"); volume != vars_.end()) {
+        gain = std::atoi(volume->second.c_str());
+    } else if (const auto sv = sysvals_.find("videovol"); sv != sysvals_.end()) {
+        gain = std::atoi(sv->second.c_str());
+    }
     gain = std::clamp(gain, 0, 1000);
-    if (!player->Start(bytes, id, loop, fullscreen, gain, NowMs())) {
+    if (!StartVideoPlayer(*player, bytes, id, loop, fullscreen, gain, NowMs(), mask_bytes)) {
         Log(kLogError, "video: decoder failed: " + file);
         return true;
     }
@@ -90,6 +138,7 @@ bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
         // skip defaults to 1: any input can end an un-annotated movie
         // (0x1400e470f, 0x1400e4954).
         video_skip_ = m.count("skip") ? std::atoi(m["skip"].c_str()) : 1;
+        wait_accept_input_ = (video_skip_ != 0);
         SetWaiting(true);
     }
     Log(kLogInfo, "video: playing " + file + (fullscreen ? " fullscreen" : " layer=" + id));
@@ -101,7 +150,8 @@ bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
 // and trans_flag wait for active animation. The story page's separate click
 // barrier is established by the `@` tag.
 bool LuaEngine::TagWait(const std::string &tag, TagAttrs &m) {
-    if (std::getenv("ARTC_WAIT_TRACE")) {
+    static const bool wait_trace = std::getenv("ARTC_WAIT_TRACE") != nullptr;
+    if (wait_trace) {
         std::string d;
         for (const auto &kv : m) d += kv.first + "=" + kv.second + " ";
         Log(kLogInfo, "wait-trace: in [" + tag + "] {" + d + "} wait=" + std::to_string(IsWaiting()));
@@ -121,6 +171,7 @@ bool LuaEngine::TagWait(const std::string &tag, TagAttrs &m) {
     if (video_it != m.end() && !video_it->second.empty()) {
         if (videos_.count(video_it->second)) {
             video_wait_ = video_it->second;
+            video_skip_ = click_skip ? 1 : 0;
             wait_accept_input_ = click_skip;
             SetWaiting(true);
         }
@@ -346,7 +397,13 @@ bool LuaEngine::TagNoOp(const std::string &tag, TagAttrs &m) {
 // handler makes the behaviour explicit and observable instead of incidental.
 bool LuaEngine::TagCallNative(const std::string &tag, TagAttrs &m) {
     const std::string module = m["module"], method = m["method"];
+    const std::string param = m["param"];
     const std::string result = m["result"];
+    if (native_call_handler_) {
+        const std::string answer = native_call_handler_(module, method, param);
+        if (!result.empty()) vars_[result] = answer;
+        return true;
+    }
     if (!result.empty()) vars_[result] = "";
     const std::string key = module + "!" + method;
     if (callnative_seen_.insert(key).second)
@@ -405,11 +462,22 @@ bool LuaEngine::TagSkip(const std::string &tag, TagAttrs &m) {
     const auto off = [](const std::string &v) { return v.size() == 1 && v[0] == '0'; };
     if (m.count("allow")) skip_allowed_ = !off(m.at("allow"));
     if (m.count("unread")) skip_unread_ = !off(m.at("unread"));
-    if (m.count("allow")) {
-        skip_mode_ = skip_allowed_;
-        // The engine publishes the command-skip state and fires the
-        // [setoncommandskipin/out] events on a real transition.
-        SetCommandSkip(skip_allowed_);
+    // [skip allow=1] only permits skipping; it does NOT engage command skip.
+    // Only [skip allow=0] forces command skip and control skip off and fires
+    // their *out events if they were active (HENPRI.exe 0x1400d4700).
+    if (m.count("allow") && !skip_allowed_) {
+        skip_mode_ = false;
+        SetCommandSkip(false);
+        if (control_skip_) {
+            control_skip_ = false;
+            sysvals_["status.controlskip"] = "0";
+            const auto it = named_events_.find("oncontrolskipout");
+            const std::vector<std::pair<std::string, std::string>> attrs =
+                it == named_events_.end()
+                    ? std::vector<std::pair<std::string, std::string>>{}
+                    : it->second;
+            FireTagEvent("setoncontrolskipout", attrs);
+        }
     }
     return true;
 }

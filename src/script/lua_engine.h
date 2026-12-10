@@ -256,6 +256,14 @@ public:
     void SetStopHandler(std::function<void(const std::string &tag)> cb) {
         stop_handler_ = std::move(cb);
     }
+    // [callnative module=… method=… param=… result=…] — optional host bridge
+    // for desktop window-toolkit helpers (e.g. iarsys64.dll on Windows/macOS).
+    // When unset, TagCallNative preserves the default "" response.
+    using NativeCallHandler = std::function<std::string(
+        const std::string &module, const std::string &method, const std::string &param)>;
+    void SetNativeCallHandler(NativeCallHandler cb) {
+        native_call_handler_ = std::move(cb);
+    }
     // [openbrowser url=…] — the original hands the URL to the Windows shell.
     // A host that can open links installs an opener here; without one the tag
     // logs and drops the request (the framework's external auth / tweet /
@@ -536,6 +544,7 @@ private:
     static int l_var(lua_State *L);
     static int l_isFileExists(lua_State *L);
     static int l_loadPngComments(lua_State *L);   // KrKr2-Next addition
+    static int l_convertEncoding(lua_State *L);
     static int l_include(lua_State *L);
     static int l_file(lua_State *L);
     static int l_setMagicPath(lua_State *L);
@@ -753,12 +762,18 @@ public:
 
 private:
     std::map<std::string, std::map<std::string, std::string>> onsoundfinish_;
+    // Shared mailbox so async host HTTP completions never touch a destroyed
+    // LuaEngine (the destructor flips `cancelled` under the mutex).
+    struct HttpMailbox {
+        std::mutex mutex;
+        std::vector<HttpPending> ready;
+        bool cancelled = false;
+    };
     // One in-flight request (the original actor has a single socket slot).
     std::function<void(uint64_t, const HttpRequest &,
                        std::function<void(HttpResult)>)> http_handler_;
     std::function<void(uint64_t)> http_cancel_handler_;
-    std::mutex http_mutex_;
-    std::vector<HttpPending> http_ready_;
+    std::shared_ptr<HttpMailbox> http_mailbox_ = std::make_shared<HttpMailbox>();
     uint64_t http_serial_ = 0, http_inflight_ = 0;
     std::string http_code_var_, http_data_var_;   // result variable names
     std::map<int, std::vector<std::pair<std::string, std::string>>>
@@ -799,9 +814,37 @@ private:
     std::string msg_layer_;
     std::vector<std::string> msg_layer_stack_;
     int anon_msg_layer_ = 0;   // [chgmsg] without id: deterministic layer names
+    struct MessageTextSpan {
+        size_t start = 0, length = 0;
+        std::string face;
+        float size = 0;
+        bool has_color = false;
+        uint32_t color = 0xFFFFFF;
+        int outline = -1;
+        bool has_outline_color = false;
+        uint32_t outline_color = 0;
+        int shadow = -1;
+        bool has_shadow_color = false;
+        uint32_t shadow_color = 0;
+        bool has_kerning = false;
+        float kerning = 0;
+
+        bool SameStyle(const MessageTextSpan &o) const {
+            return face == o.face && size == o.size &&
+                   has_color == o.has_color && color == o.color &&
+                   outline == o.outline &&
+                   has_outline_color == o.has_outline_color &&
+                   outline_color == o.outline_color &&
+                   shadow == o.shadow &&
+                   has_shadow_color == o.has_shadow_color &&
+                   shadow_color == o.shadow_color &&
+                   has_kerning == o.has_kerning && kerning == o.kerning;
+        }
+    };
     struct MessagePage {
         std::string text;
         std::vector<TextRuby> ruby;
+        std::vector<MessageTextSpan> spans;
         bool ruby_active = false;
         size_t ruby_start = 0;
         std::string ruby_text;
@@ -908,11 +951,12 @@ private:
     std::function<void(const std::string &)> browser_handler_;  // [openbrowser]
     std::function<void(const std::string &)> window_command_handler_;
     std::function<std::string(const std::string &)> window_state_handler_;
+    NativeCallHandler native_call_handler_;
     std::set<std::string> callnative_seen_;   // module!method already reported
     int autosave_state_ = 0;                  // [autosave allow=0|1|2]
-    bool skip_allowed_ = true;                // [skip allow=0] (default on)
-    bool skip_mode_ = false;                  // skip actually engaged (allow=1
-                                              // / exec skip mode=1)
+    bool skip_allowed_ = true;                // [skip allow=0|1] (default on)
+    bool skip_mode_ = false;                  // command skip engaged
+                                              // ([exec command=skip mode=1])
     bool control_skip_ = false;               // role-14 keys held (ctrlskip)
     bool skip_unread_ = false;                // [skip unread=1]
     bool transition_input_block_ = false;      // [trans input=0]: the next wait
