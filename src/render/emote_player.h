@@ -274,6 +274,25 @@ private:
     bool auto_progress_ = true;
     bool queuing_ = false;
     bool metadata_mirror_ = false, user_mirror_ = false, hidden_ = false;
+    // Cached base-motion end/loop bounds for effective-frame redraw gating.
+    double base_last_time_ = 0, base_loop_time_ = -1;
+    // Level-1 redraw gate: skip redundant Render() / revision_ bumps when pose
+    // and container state are unchanged and compositor layers remain intact.
+    struct RenderCache {
+        bool valid = false;
+        const Compositor* compositor = nullptr;
+        std::string id;
+        std::string hidden_icons;
+        double effective_frame = -1;
+        std::map<std::string, double> variables;
+        double grayscale = 0;
+        uint32_t multiply = 0xFFFFFF;
+        double mesh_division = 1;
+        float left = 0, top = 0, rot = 0, xscale = 100, yscale = 100, alpha = 1;
+        bool visible = true, reverse_x = false;
+        uint64_t revision = 0;
+    };
+    RenderCache last_render_;
     // Variable label -> matches mirrorControl.variableMatchList (byte substring).
     bool MirrorMatches(const std::string& label) const;
     mutable std::map<std::string, bool> mirror_match_cache_;

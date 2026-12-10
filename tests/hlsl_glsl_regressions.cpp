@@ -45,6 +45,71 @@ float4 ps(float2 uv : TEXCOORD0) : COLOR
     Check(Has(glsl, "gl_FragColor ="), "return -> gl_FragColor");
 }
 
+void TestNestedCalls() {
+    const std::string hlsl = R"(
+sampler2D samplerFore : register(s0);
+float4 ps(float2 uv : TEXCOORD0) : COLOR
+{
+    float4 a = tex2D(samplerFore, uv);
+    float3 m = lerp(a.rgb, lerp(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), uv.x), uv.y);
+    float s = saturate(saturate(uv.x) + lerp(0.0, 0.5, uv.y));
+    return float4(m * s, a.a);
+}
+)";
+    const std::string glsl = artc::TranslateHlslToGlsl(hlsl);
+    Check(!Has(glsl, "lerp("), "nested lerp calls fully translated");
+    Check(!Has(glsl, "saturate("), "nested saturate calls fully translated");
+    Check(Has(glsl, "mix(a.rgb, mix(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), uv.x), uv.y)"),
+          "nested lerp produces nested mix");
+    Check(Has(glsl, "clamp(clamp(uv.x, 0.0, 1.0) + mix(0.0, 0.5, uv.y), 0.0, 1.0)"),
+          "nested saturate+lerp produces nested clamp+mix");
+}
+
+void TestHelperFunctionsAndEarlyReturns() {
+    const std::string hlsl = R"(
+sampler2D samplerFore : register(s0);
+float gain;
+float3 tint(float3 v)
+{
+    float scale = gain * 0.5;
+    if (scale <= 0.0) return v;
+    return v * scale;
+}
+float4 ps(float2 uv : TEXCOORD0) : COLOR
+{
+    float4 c = tex2D(samplerFore, uv);
+    if (c.a < 0.01) return float4(0.0, 0.0, 0.0, 0.0);
+    return float4(tint(c.rgb), c.a);
+}
+)";
+    const std::string glsl = artc::TranslateHlslToGlsl(hlsl);
+    Check(Has(glsl, "uniform float gain;"), "true top-level global promoted to uniform");
+    Check(!Has(glsl, "uniform float scale"), "helper local variable is not promoted to uniform");
+    Check(Has(glsl, "return v;") && Has(glsl, "return v * scale;"),
+          "helper function returns are preserved untouched");
+    Check(Has(glsl, "{ gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0); return; }"),
+          "early return in main writes gl_FragColor and returns");
+    Check(Has(glsl, "{ gl_FragColor = vec4(tint(c.rgb), c.a); return; }"),
+          "final return in main writes gl_FragColor and returns");
+}
+
+void TestVoidPsOutColorEarlyReturn() {
+    const std::string hlsl = R"(
+sampler2D samplerFore : register(s0);
+void ps(float2 uv : TEXCOORD0, out float4 col : COLOR0)
+{
+    if (uv.x < 0.5) {
+        col = float4(1.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    col = tex2D(samplerFore, uv);
+}
+)";
+    const std::string glsl = artc::TranslateHlslToGlsl(hlsl);
+    Check(Has(glsl, "{ gl_FragColor = col; return; }"),
+          "bare return in void ps flushes out COLOR variable to gl_FragColor");
+}
+
 void TestNonHlslUntouched() {
     const std::string glsl = "precision highp float;\nvoid main(){gl_FragColor=vec4(1.0);}";
     Check(!artc::LooksLikeHlsl(glsl), "GLSL not detected as HLSL");
@@ -54,6 +119,9 @@ void TestNonHlslUntouched() {
 
 int main() {
     TestTranslate();
+    TestNestedCalls();
+    TestHelperFunctionsAndEarlyReturns();
+    TestVoidPsOutColorEarlyReturn();
     TestNonHlslUntouched();
     if (g_failures == 0) std::cout << "hlsl_glsl_regressions: ok\n";
     return g_failures == 0 ? 0 : 1;

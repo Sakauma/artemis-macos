@@ -404,6 +404,23 @@ static void Complexity(int chains) {
           after.index_lookups - before.index_lookups == 100,
           "idempotent registration costs one id lookup");
 
+    // Hot-path layer mutators (SetProps / SetLayerAffine / SetLayerMesh /
+    // SetLayerStageMask) must serve existing ids in O(1) via the id index
+    // with zero rebuilds.
+    before = c.Counters();
+    for (int i = 0; i < 50; ++i) {
+        c.SetProps("100.1.1", {{"left", std::to_string(i)}});
+        Check(c.SetLayerAffine("100.1.1", 1, 0, 0, 1, float(i), 0), "indexed SetLayerAffine");
+        c.SetLayerMesh("100.1.1", {0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1});
+        c.SetLayerStageMask("100.1.1", 0);
+    }
+    after = c.Counters();
+    Check(after.index_rebuilds == before.index_rebuilds,
+          "hot-path mutators on existing layers cause zero index rebuilds");
+    Check(after.index_lookups - before.index_lookups == 200,
+          "SetProps/SetLayerAffine/SetLayerMesh/SetLayerStageMask use one indexed lookup each");
+    c.SetLayerMesh("100.1.1", {});
+
     // One structural edit costs exactly one rebuild, shared by all later queries.
     before = c.Counters();
     c.DeleteLayer("900");
@@ -414,11 +431,50 @@ static void Complexity(int chains) {
     Check(after.owner_rebuilds - before.owner_rebuilds <= 1, "one owner rebuild per structural edit");
 }
 
+static void HostParityAndSceneCapture() {
+    Compositor c;
+    c.Init(1280, 720);
+    Check(c.LoadFont("font.ttf"), "host LoadFont records font path");
+    Check(c.SetText("msg", "hello", 24, 0xffffff, 400, {{"align", "left"}}),
+          "host SetText creates text layer");
+    c.SetProps("msg", {{"clickablethreshold", "128"}});
+    Check(c.FindLayerById("msg") && c.FindLayerById("msg")->clickable_threshold == 128,
+          "SetProps parses clickablethreshold in host mode too");
+    // CaptureScene must emit exactly one font + one print per text layer.
+    std::vector<artc::SavedCommand> scene;
+    std::string error;
+    Check(c.CaptureScene(scene, error), "CaptureScene succeeds for text layer");
+    int font_cmds = 0, print_cmds = 0;
+    for (const auto& cmd : scene) {
+        if (cmd.name == "font") ++font_cmds;
+        if (cmd.name == "print") ++print_cmds;
+    }
+    Check(font_cmds == 1 && print_cmds == 1,
+          "CaptureScene emits single font+print per text layer (no duplicate)");
+    // Empty SetText clears the layer cleanly in host mode as well as GL mode.
+    Check(c.SetText("msg", "", 24, 0xffffff, 400), "empty SetText clears text layer");
+    Check(c.FindLayerById("msg") && c.FindLayerById("msg")->text.empty() &&
+          c.FindLayerById("msg")->texture == 0,
+          "empty SetText resets text and texture handle");
+    // Video layers survive CaptureScene cleanly.
+    c.SetProps("vid", {{"left", "0"}, {"top", "0"}});
+    c.SetVideoSource("vid", "movie/op.ogv", true);
+    scene.clear();
+    Check(c.CaptureScene(scene, error), "CaptureScene succeeds for video layer");
+    bool saw_video = false;
+    for (const auto& cmd : scene)
+        if (cmd.name == "video" && cmd.attrs.at("id") == "vid" &&
+            cmd.attrs.at("file") == "movie/op.ogv" && cmd.attrs.at("loop") == "1")
+            saw_video = true;
+    Check(saw_video, "CaptureScene emits video command for restored/pending video layers");
+}
+
 int main() {
     Equivalence();
     Invalidation();
     OwnerInvalidation();
     HitSetMatchesReference();
+    HostParityAndSceneCapture();
     // 783 layers at depth 20 (the Mac save-load scene) and a quarter of it:
     // the per-layer counters must not depend on the number of layers.
     Complexity(39);

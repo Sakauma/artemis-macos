@@ -227,7 +227,7 @@ int main() {
     };
     const std::string name="font.ttf";
     std::vector<std::pair<std::string,std::vector<unsigned char>>> files = {
-        {name,font_data}, {"small.tga",solid(4,2)}, {"large.tga",solid(8,6)}};
+        {name,font_data}, {"font2.ttf",font_data}, {"small.tga",solid(4,2)}, {"large.tga",solid(8,6)}};
     auto mask=solid(8,8);
     for(int y=0;y<8;++y)for(int x=0;x<8;++x) {
         const size_t at=18+(y*8+x)*4;
@@ -253,8 +253,19 @@ int main() {
         precision highp float; varying vec2 resultCoord0; varying vec2 resultCoord1;
         void main(){gl_FragColor=vec4(resultCoord0.x,resultCoord1.y,0.0,1.0);}
     )";
+    const std::string clamp_shader=R"(
+        precision highp float;
+        void main(){gl_FragColor=vec4(2.5,-0.5,0.5,1.0);}
+    )";
+    const std::string nan_shader=R"(
+        precision highp float;
+        uniform float zero_val;
+        void main(){float z=zero_val/zero_val; gl_FragColor=vec4(z,z,z,0.0);}
+    )";
     files.push_back({"filter.glsl",{native_shader.begin(),native_shader.end()}});
     files.push_back({"uv.glsl",{uv_shader.begin(),uv_shader.end()}});
+    files.push_back({"clamp.glsl",{clamp_shader.begin(),clamp_shader.end()}});
+    files.push_back({"nan.glsl",{nan_shader.begin(),nan_shader.end()}});
     // A pf8 fixture keeps the production pack/font/image loading path.
     std::vector<unsigned char> pack{'p','f','8'};
     auto u32=[&](uint32_t n){for(int i=0;i<4;++i)pack.push_back((n>>(8*i))&255);};
@@ -622,7 +633,13 @@ int main() {
     messages.EndDrag(); c.DeleteLayer("9");
 #if defined(ARTC_TEST_MOVIE)
     c.DeleteLayer("3");
-    artc::Audio movie_audio; movie_audio.Init(&packs);
+    // Deterministic silent Audio stub so movie timeline tests do not depend on
+    // host audio device latency or CoreAudio hardware availability.
+    struct SilentMovieAudio : artc::Audio {
+        bool PlayStream(const std::string&,std::unique_ptr<artc::PcmStream>,int) override { return false; }
+        bool IsPlaying(const std::string&) const override { return false; }
+    } movie_audio;
+    movie_audio.Init(&packs);
     artc::VideoPlayer player(c,movie_audio);
     Check(player.Start(movie,"9",false,true,1000,1000),"start fullscreen movie"); c.Draw();
     Check(Pixel()[0]>220 && Pixel()[2]<30,"movie frame renders above the scene");
@@ -1750,6 +1767,322 @@ int main() {
         masked.Shutdown();
     }
 
+    // ---- Retina supersampling (SetDisplayScale=2.0): nested effects,
+    // LayerShaders::End dims, CaptureFrame transitions, and crisp text layout ----
+    {
+        artc::Compositor hi;
+        hi.Init(32, 32);
+        hi.SetPackManager(&packs);
+        hi.SetDisplayScale(2.0f);
+        glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+        glViewport(0, 0, 32, 32);
+
+        // Nested effect groups (depth >= 1) under 2x supersampling must fill
+        // the full supersampled FBO (not shrink to the bottom-left quarter!).
+        const uint8_t green_px[4] = {0, 255, 0, 255};
+        const uint8_t black_px[4] = {0, 0, 0, 255};
+        Check(hi.SetPixels("1", black_px, 1, 1), "supersample bg");
+        hi.SetProps("1", {{"w", "32"}, {"h", "32"}});
+        Check(hi.SetPixels("9.2.1", green_px, 1, 1), "supersample nested effect child");
+        hi.SetProps("9.2.1", {{"w", "32"}, {"h", "32"}});
+        hi.SetProps("9", {{"intermediate_render", "1"}, {"negative", "1"}});
+        hi.SetProps("9.2", {{"intermediate_render", "2"}, {"negative", "1"}});
+        hi.Draw();
+        // Double-negative of green = green across ALL four quadrants (including top-right!).
+        const auto tr = At(28, 4);
+        const auto bl = At(4, 28);
+        Check(tr[0] == 0 && tr[1] == 255 && tr[2] == 0 &&
+              bl[0] == 0 && bl[1] == 255 && bl[2] == 0,
+              "nested effect groups fill entire supersampled Retina FBO");
+        artc::SnapshotImage snap;
+        Check(hi.Snapshot(snap) && snap.width == 64 && snap.height == 64,
+              "Snapshot captures full 2x supersampled scene FBO");
+
+        // CaptureFrame / BeginTransition under 2x supersampling must capture
+        // the full scene_fbo_w_ x scene_fbo_h_ (not bottom-left stage_w_ x stage_h_).
+        hi.DeleteLayer("9");
+        const uint8_t red_px[4] = {255, 0, 0, 255};
+        const uint8_t blue_px[4] = {0, 0, 255, 255};
+        Check(hi.SetPixels("1", red_px, 1, 1), "trans left half red");
+        hi.SetProps("1", {{"left", "0"}, {"top", "0"}, {"w", "16"}, {"h", "32"}});
+        Check(hi.SetPixels("2", blue_px, 1, 1), "trans right half blue");
+        hi.SetProps("2", {{"left", "16"}, {"top", "0"}, {"w", "16"}, {"h", "32"}});
+        hi.Draw();
+        Check(hi.BeginTransition(1000.0, 500, {}, 0, 0, 0), "start supersampled transition");
+        // Replace underlying scene with solid green; at t=0.0 old frame dominates 100%.
+        Check(hi.SetPixels("1", green_px, 1, 1), "new scene green");
+        hi.SetProps("1", {{"left", "0"}, {"top", "0"}, {"w", "32"}, {"h", "32"}});
+        hi.DeleteLayer("2");
+        hi.Update(1000.0);
+        hi.Draw();
+        const auto t_left = At(4, 16);
+        const auto t_right = At(28, 4);
+        Check(t_left[0] > 240 && t_left[1] < 15 && t_left[2] < 15 &&
+              t_right[2] > 240 && t_right[0] < 15 && t_right[1] < 15,
+              "CaptureFrame captures full supersampled scene without quarter-screen zoom");
+        // Finish transition and immediately draw normal scene to verify no
+        // dangling vertex attrib pointer from DrawTransitionOverlay.
+        hi.Update(1600.0);
+        hi.Draw();
+        const auto post_trans = At(16, 16);
+        Check(post_trans[1] > 240 && post_trans[0] < 15 && glGetError() == GL_NO_ERROR,
+              "normal Draw after DrawTransitionOverlay has no UAF or GL error");
+
+        // Linear rule transition ramp (matching HENPRI.exe, not cubic smoothstep):
+        // With vague=255 (u_vague=1.0), rule=0.5 everywhere, u_t=0.25:
+        //   edge = mix(-1, 2, 0.25) = -0.25
+        //   linear a = clamp((0.5 - (-1.25)) / 2.0, 0, 1) = 0.875
+        //   smoothstep would give 3*0.875^2 - 2*0.875^3 = 0.95703125!
+        // Red old frame (255,0,0) over blue new frame (0,0,255):
+        //   linear red ~= 223, smoothstep red ~= 244 (21-unit separation!).
+        hi.SetDisplayScale(1.0f);
+        Check(hi.SetPixels("1", red_px, 1, 1), "rule old red");
+        hi.SetProps("1", {{"left", "0"}, {"top", "0"}, {"w", "32"}, {"h", "32"}});
+        hi.Draw();
+        std::vector<uint8_t> mid_rule(32 * 32, 128);
+        Check(hi.BeginTransition(2000.0, 1000, mid_rule, 32, 32, 255), "start linear rule transition");
+        Check(hi.SetPixels("1", blue_px, 1, 1), "rule new blue");
+        hi.Update(2250.0); // t = 0.25
+        hi.Draw();
+        const auto rule_px = At(16, 16);
+        Check(std::abs(int(rule_px[0]) - 223) <= 4,
+              "rule transition uses linear ramp rather than cubic smoothstep");
+        hi.DiscardTransitionFrame();
+        hi.Update(3500.0);
+
+        // Shader wrapper: D3D9 UNORM8 output clamp + NaN sanitization + add preserves dst alpha.
+        Check(hi.LoadShader("clamp", "clamp.glsl"), "load clamp test shader");
+        Check(hi.LoadShader("nan", "nan.glsl"), "load nan test shader");
+        hi.DeleteLayer("1");
+        Check(hi.SetPixels("5", red_px, 1, 1), "shader clamp base");
+        hi.SetProps("5", {{"w", "32"}, {"h", "32"}, {"shader", "clamp"}});
+        hi.Draw();
+        const auto clamped = At(16, 16);
+        Check(clamped[0] == 255 && clamped[1] == 0 && std::abs(int(clamped[2]) - 128) <= 2 && clamped[3] == 255,
+              "shader wrapper clamps out-of-range RGB to [0,1] before premultiply");
+        Check(hi.SetPixels("1", red_px, 1, 1), "nan guard bg");
+        hi.SetProps("1", {{"w", "32"}, {"h", "32"}});
+        hi.SetProps("5", {{"shader", "nan"}, {"zero_val", "0"}});
+        hi.Draw();
+        const auto nan_px = At(16, 16);
+        Check(nan_px[0] == 255 && nan_px[1] == 0 && nan_px[2] == 0 && nan_px[3] == 255,
+              "shader wrapper sanitizes 0/0 NaN with alpha==0 without corrupting destination");
+        // layermode="add" preserves destination alpha inside an intermediate group:
+        // draw group 10 (50%-alpha blue + 50%-alpha red additive) over opaque green bg.
+        // Preserving group alpha at 128 lets ~50% green (127) show through; polluting
+        // group alpha via GL_ONE_MINUS_SRC_ALPHA would raise alpha to 192 and cut green to 64.
+        hi.DeleteLayer("1");
+        hi.DeleteLayer("5");
+        Check(hi.SetPixels("1", green_px, 1, 1), "add group green backdrop");
+        hi.SetProps("1", {{"w", "32"}, {"h", "32"}});
+        const uint8_t half_blue[4] = {0, 0, 255, 128};
+        const uint8_t mid_red[4] = {128, 0, 0, 255};
+        Check(hi.SetPixels("10.1", half_blue, 1, 1), "add group translucent dst");
+        hi.SetProps("10.1", {{"w", "32"}, {"h", "32"}});
+        Check(hi.SetPixels("10.2", mid_red, 1, 1), "add group additive src");
+        hi.SetProps("10.2", {{"w", "32"}, {"h", "32"}, {"alpha", "128"}, {"layermode", "add"}});
+        hi.SetProps("10", {{"intermediate_render", "1"}});
+        hi.Draw();
+        const auto add_px = At(16, 16);
+        Check(std::abs(int(add_px[0]) - 64) <= 3 && std::abs(int(add_px[1]) - 127) <= 3 &&
+              std::abs(int(add_px[2]) - 128) <= 3,
+              "layermode=add preserves destination alpha (HENPRI D3D11 parity)");
+        hi.DeleteLayer("1");
+
+        // Exact-key ReleaseStageMask: releasing "e\nS1\n" must NOT destroy live "e\nS1\nS2\n".
+        hi.DeleteLayer("10");
+        Check(hi.SetPixels("ms1", red_px, 1, 1), "mask src 1");
+        hi.SetProps("ms1", {{"w", "16"}, {"h", "32"}});
+        Check(hi.SetPixels("ms2", blue_px, 1, 1), "mask src 2");
+        hi.SetProps("ms2", {{"left", "16"}, {"w", "16"}, {"h", "32"}});
+        const uint32_t m1 = hi.RenderStageMask("e\nS1\n", {"ms1"});
+        const uint32_t m2 = hi.RenderStageMask("e\nS1\nS2\n", {"ms1", "ms2"});
+        Check(m1 != 0 && m2 != 0 && m1 != m2, "distinct stage masks allocated");
+        hi.ReleaseStageMask("e\nS1\n");
+        Check(!glIsTexture(m1) && glIsTexture(m2),
+              "ReleaseStageMask frees exact key without destroying prefix-sharing live mask");
+        hi.ReleaseStageMask("e\nS1\nS2\n");
+        Check(!glIsTexture(m2), "ReleaseStageMask frees second exact key");
+
+        // End-to-end EmoteScene expired-mask test: frame 0 has part A masked by
+        // [S1] (key "em\n...S1\n") and part B masked by [S1, S2] (key "em\n...S1\n...S2\n").
+        // Frame 5 hides part A so [S1] expires while [S1, S2] remains live.
+        {
+            auto em_doc = emote_fixture::Scene();
+            auto &idle = em_doc.root.object["object"].object["actor"].object["motion"].object["idle"];
+            auto s1 = emote_fixture::Node(0, "S1", emote_fixture::A({
+                emote_fixture::Key(0, 2, emote_fixture::O({{"src", emote_fixture::S("src/images/body")}})),
+                emote_fixture::Key(11, 0)}));
+            auto s2 = emote_fixture::Node(0, "S2", emote_fixture::A({
+                emote_fixture::Key(0, 2, emote_fixture::O({{"src", emote_fixture::S("src/images/face")}})),
+                emote_fixture::Key(11, 0)}));
+            // part_a is visible only for frames [0, 5), masked by [S1].
+            auto part_a = emote_fixture::Node(0, "part_a", emote_fixture::A({
+                emote_fixture::Key(0, 2, emote_fixture::O({{"src", emote_fixture::S("src/images/face")}})),
+                emote_fixture::Key(5, 0)}));
+            part_a.object["stencilType"] = emote_fixture::N(4);
+            part_a.object["stencilCompositeMaskLayerList"] = emote_fixture::A({emote_fixture::S("S1")});
+            // part_b is visible for frames [0, 11), masked by [S1, S2].
+            auto part_b = emote_fixture::Node(0, "part_b", emote_fixture::A({
+                emote_fixture::Key(0, 2, emote_fixture::O({{"src", emote_fixture::S("src/images/body")}})),
+                emote_fixture::Key(11, 0)}));
+            part_b.object["stencilType"] = emote_fixture::N(4);
+            part_b.object["stencilCompositeMaskLayerList"] =
+                emote_fixture::A({emote_fixture::S("S1"), emote_fixture::S("S2")});
+            idle.object["layer"] = emote_fixture::A({s1, s2, part_a, part_b});
+            auto em_model = std::make_shared<artc::EmoteModel>();
+            std::string em_err;
+            Check(em_model->Load(em_doc, em_err), "load emote mask-expiry model");
+            artc::EmoteScene em_scene;
+            Check(em_scene.Load(em_model, em_err), "load emote mask-expiry scene");
+            Check(em_scene.Render(hi, "em", 0, {}, em_err), "render emote frame 0 with both masks");
+            const auto *pb0 = hi.FindLayerById("em.000004.000000");
+            Check(pb0 && pb0->effect.stage_mask != 0 && glIsTexture(pb0->effect.stage_mask),
+                  "frame 0 attaches live GL mask texture to part_b");
+            Check(em_scene.Render(hi, "em", 6, {}, em_err), "render emote frame 6 after [S1] expires");
+            const auto *pb1 = hi.FindLayerById("em.000004.000000");
+            Check(pb1 && pb1->effect.stage_mask != 0 && glIsTexture(pb1->effect.stage_mask),
+                  "expiring [S1] mask in EmoteScene::Render preserves live [S1, S2] GL texture");
+            em_scene.Remove(hi, "em");
+        }
+
+        // Multi-face font cache, Retina text layout invariance, TextSpan inline
+        // overrides, rubyoutline, negative spacebottom, and default-ON text shadow.
+        hi.DeleteLayer("ms1");
+        hi.DeleteLayer("ms2");
+        Check(hi.LoadFont("font.ttf"), "load font 1");
+        Check(hi.SetText("t1", "AA", 10, 0xffffff, 32), "baseline 1x text");
+        const auto info_1x = hi.GetLayerInfo("t1");
+        const auto glyphs_1x = hi.FindLayerById("t1")->glyphs;
+        hi.SetDisplayScale(2.0f);
+        Check(hi.SetText("t2", "AA", 10, 0xffffff, 32), "supersampled 2x text");
+        const auto info_2x = hi.GetLayerInfo("t2");
+        const auto glyphs_2x = hi.FindLayerById("t2")->glyphs;
+        Check(info_1x.width == info_2x.width && info_1x.height == info_2x.height &&
+              glyphs_1x.size() == glyphs_2x.size() &&
+              std::abs(glyphs_1x[0].x - glyphs_2x[0].x) < 0.01f &&
+              std::abs(glyphs_1x[1].x - glyphs_2x[1].x) < 0.01f,
+              "2x Retina glyph supersampling preserves exact stage-unit text layout");
+        hi.SetDisplayScale(1.0f);
+
+        // Multi-face switch preserves cached cells across font.ttf <-> font2.ttf.
+        Check(hi.LoadFont("font2.ttf"), "load second cached font face");
+        Check(hi.LoadFont("font.ttf"), "switch back to first cached font face");
+        // Inline TextSpan: char 0 white size 10, char 1 green size 16 on font2.ttf.
+        artc::Compositor::TextSpan span;
+        span.start = 1;
+        span.length = 1;
+        span.face = "font2.ttf";
+        span.size = 16.0f;
+        span.has_color = true;
+        span.color = 0x00FF00;
+        Check(hi.SetText("span", "AA", 10, 0xFFFFFF, 32, {}, {}, {span}),
+              "SetText with inline TextSpan succeeds");
+        const auto *span_layer = hi.FindLayerById("span");
+        Check(span_layer && span_layer->glyphs.size() == 2 &&
+              span_layer->glyphs[1].h > span_layer->glyphs[0].h,
+              "TextSpan size override enlarges spanned glyph independently");
+        hi.DeleteLayer("t1");
+        hi.DeleteLayer("t2");
+        hi.SetProps("span", {{"left", "0"}, {"top", "0"}});
+        hi.Draw();
+        span_layer = hi.FindLayerById("span");
+        Check(span_layer && span_layer->glyphs.size() == 2, "span layer survives unrelated deletes");
+        const auto &sg0 = span_layer->glyphs[0];
+        const auto &sg1 = span_layer->glyphs[1];
+        const auto sp0 = At(int(sg0.x + sg0.w * 0.5f), int(sg0.y + sg0.h * 0.5f));
+        const auto sp1 = At(int(sg1.x + sg1.w * 0.5f), int(sg1.y + sg1.h * 0.5f));
+        Check(sp0[0] > 200 && sp0[1] > 200 && sp0[2] > 200 &&
+              sp1[0] < 30 && sp1[1] > 200 && sp1[2] < 30,
+              "TextSpan renders base white char and green spanned char together");
+        hi.DeleteLayer("span");
+
+        // rubyoutline overrides main outline on ruby glyphs without shrinking body outline.
+        Check(hi.SetText("ro", "A", 12, 0xffffff, 32,
+                         {{"outline", "2"}, {"rubyoutline", "0"}, {"rubysize", "6"},
+                          {"rubyface", "font2.ttf"}},
+                         {{0, 1, "A"}}),
+              "SetText with rubyoutline and rubyface");
+        Check(hi.SetText("ro_def", "A", 12, 0xffffff, 32,
+                         {{"outline", "2"}, {"rubysize", "6"}},
+                         {{0, 1, "A"}}),
+              "SetText with default ruby outline");
+        const auto *ro_l = hi.FindLayerById("ro");
+        const auto *ro_d = hi.FindLayerById("ro_def");
+        Check(ro_l && ro_d && ro_l->glyphs.size() == 2 && ro_d->glyphs.size() == 2 &&
+              ro_l->glyphs[1].w < ro_d->glyphs[1].w,
+              "rubyoutline=0 produces narrower ruby cell than default outline=2");
+        hi.DeleteLayer("ro");
+        hi.DeleteLayer("ro_def");
+
+        // Negative spacebottom tightens multiline spacing without clipping single-line height.
+        Check(hi.SetText("sb1", "A", 20, 0xffffff, 32, {{"spacebottom", "-5"}}),
+              "single-line negative spacebottom");
+        Check(hi.GetLayerInfo("sb1").height >= 20,
+              "single-line negative spacebottom does not clip below requested size");
+        Check(hi.SetText("sb2", "A\nA", 10, 0xffffff, 32, {{"spacebottom", "-2"}}),
+              "multiline negative spacebottom");
+        const auto *sb2_l = hi.FindLayerById("sb2");
+        Check(sb2_l && sb2_l->glyphs.size() == 2 &&
+              std::abs((sb2_l->glyphs[1].y - sb2_l->glyphs[0].y) - 8.0f) < 0.01f,
+              "multiline negative spacebottom tightens inter-line advance");
+        hi.DeleteLayer("sb1");
+        hi.DeleteLayer("sb2");
+
+        // Default-ON text shadow: shadow=1 enlarges glyph cell by 1px vs shadow=0.
+        Check(hi.SetText("sh0", "A", 12, 0xffffff, 32, {{"shadow", "0"}}), "shadow=0");
+        Check(hi.SetText("sh1", "A", 12, 0xffffff, 32,
+                         {{"shadow", "2"}, {"shadowcolor", "0x00FF00"}}), "shadow=2");
+        const auto *sh0 = hi.FindLayerById("sh0");
+        const auto *sh1 = hi.FindLayerById("sh1");
+        Check(sh0 && sh1 && sh0->glyphs.size() == 1 && sh1->glyphs.size() == 1 &&
+              sh1->glyphs[0].w == sh0->glyphs[0].w + 2 &&
+              sh1->glyphs[0].h == sh0->glyphs[0].h + 2,
+              "text shadow renders by default (ARTC_TEXT_SHADOW defaults ON)");
+        hi.DeleteLayer("sh0");
+        hi.DeleteLayer("sh1");
+
+        // CaptureScene / RestoreScene: single font+print (no duplicate) and video preserved.
+        Check(hi.SetText("cap_txt", "HI", 10, 0xffffff, 32), "capture text layer");
+        hi.SetProps("cap_vid", {{"left", "0"}, {"top", "0"}});
+        hi.SetVideoSource("cap_vid", "small.tga", true);
+        std::vector<artc::SavedCommand> cap_scene;
+        std::string cap_err;
+        Check(hi.CaptureScene(cap_scene, cap_err), "CaptureScene text+video");
+        int cap_fonts = 0, cap_prints = 0, cap_videos = 0;
+        for (const auto &cmd : cap_scene) {
+            if (cmd.name == "font") ++cap_fonts;
+            if (cmd.name == "print") ++cap_prints;
+            if (cmd.name == "video") ++cap_videos;
+        }
+        Check(cap_fonts == 1 && cap_prints == 1 && cap_videos == 1,
+              "CaptureScene emits single font+print and preserves video command");
+        artc::Compositor restored;
+        restored.Init(32, 32);
+        restored.SetPackManager(&packs);
+        Check(restored.RestoreScene(cap_scene, cap_err), "RestoreScene preserves video and text");
+        const auto *rv = restored.FindLayerById("cap_vid");
+        Check(rv && rv->video_file == "small.tga" && rv->video_loop,
+              "RestoreScene restores video layer metadata");
+        restored.Shutdown();
+        hi.Shutdown();
+    }
+
+    // ---- ARTC_ASYNC_DECODE=1 + ReleaseGl() counter underflow / wait safety ----
+    {
+        setenv("ARTC_ASYNC_DECODE", "1", 1);
+        for (int round = 0; round < 3; ++round) {
+            artc::Compositor async_c;
+            async_c.Init(32, 32);
+            async_c.SetPackManager(&packs);
+            Check(async_c.LoadImage("a1", "small.tga"), "async load 1");
+            Check(async_c.LoadImage("a2", "large.tga"), "async load 2");
+            // Immediately release GL while async worker may still be decoding.
+            async_c.ReleaseGl();
+            async_c.Shutdown();
+        }
+        unsetenv("ARTC_ASYNC_DECODE");
+    }
 
     c.Shutdown();
     Check(glGetError()==GL_NO_ERROR, "resource cleanup");

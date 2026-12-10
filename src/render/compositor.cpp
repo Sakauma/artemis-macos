@@ -48,9 +48,11 @@ static void BuildAlphaGrid(Layer &l, const uint8_t *rgba, int w, int h) {
 
 // Glyph raster supersampling: the stage is authored at 1600x900 but Retina
 // backing stores are ~1.8x larger, so text is upscaled and looks soft. With
-// ARTC_TEXT_SCALE=1.8 the glyph atlas rasterizes at that multiple while the
-// layout and the drawn quads stay in stage units (divide the cell metrics by
-// the same factor), so text stays crisp without moving a pixel.
+// ARTC_GLYPH_SCALE=1.8 (or automatically via RenderScale() on Retina displays)
+// the glyph atlas rasterizes at that multiple while the layout and drawn quads
+// stay in stage units (divide cell metrics by the same factor), so text stays
+// crisp without moving a pixel. Layout font-size calibration uses the separate
+// ARTC_TEXT_SCALE variable inside SetText().
 // Supersampled stage: ARTC_RENDER_SCALE=2 renders the whole scene at twice
 // the authored 1600x900 (Retina backing is ~1.8x) so glyphs rasterized at the
 // same multiple stay sharp when the window shows the stage scaled down.
@@ -58,7 +60,7 @@ static void BuildAlphaGrid(Layer &l, const uint8_t *rgba, int w, int h) {
 // Retina window supersamples and a small window does not.
 float Compositor::GlyphScale() const {
     static const float env_scale = [] {
-        const char *env = std::getenv("ARTC_TEXT_SCALE");
+        const char *env = std::getenv("ARTC_GLYPH_SCALE");
         return (float)(env ? std::atof(env) : 0.0);
     }();
     return env_scale > 0.0f ? std::clamp(env_scale, 1.0f, 3.0f) : RenderScale();
@@ -72,6 +74,27 @@ float Compositor::RenderScale() const {
     const float base = env_scale > 0.0f ? env_scale : display_scale_;
     return std::clamp(base, 1.0f, 2.5f);
 }
+
+#if defined(ARTC_HAS_GLES)
+namespace {
+bool LayerTraceEnabled() {
+    static const bool enabled = std::getenv("ARTC_LAYER_TRACE") != nullptr;
+    return enabled;
+}
+bool FrameTraceEnabled() {
+    static const bool enabled = std::getenv("ARTC_FRAME_TRACE") != nullptr;
+    return enabled;
+}
+bool EffectTraceEnabled() {
+    static const bool enabled = std::getenv("ARTC_EFFECT_TRACE") != nullptr;
+    return enabled;
+}
+bool DrawTraceEnabled() {
+    static const bool enabled = std::getenv("ARTC_DRAW_TRACE") != nullptr;
+    return enabled;
+}
+} // namespace
+#endif
 
 
 namespace {
@@ -452,8 +475,18 @@ Compositor::TransformCache::TransformCache(const Compositor& c) : c_(c) {
 Compositor::TransformCache::~TransformCache() { --c_.world_scope_; }
 
 const Compositor::LayerIndex& Compositor::Index() const {
-    if(!layer_index_.valid || layer_index_.data!=layers_.data() || layer_index_.size!=layers_.size())
+    if (!layer_index_.id_valid || layer_index_.size != layers_.size() || layer_index_.data != layers_.data()) {
         RebuildLayerIndex();
+    } else if (!layer_index_.parents_valid) {
+        RebuildLayerParents();
+    }
+    return layer_index_;
+}
+
+const Compositor::LayerIndex& Compositor::IdIndex() const {
+    if (!layer_index_.id_valid || layer_index_.size != layers_.size()) {
+        RebuildLayerIndex();
+    }
     return layer_index_;
 }
 
@@ -465,6 +498,24 @@ uint32_t Compositor::LookupIn(const LayerIndex& ix, const std::vector<Layer>& la
         h=(h+1)&ix.mask;
     }
     return kNoLayer;
+}
+
+void Compositor::RebuildLayerParents() const {
+    ++counters_.index_rebuilds;
+    auto& ix=layer_index_;
+    const size_t n=layers_.size();
+    ix.parent.assign(n,kNoLayer);
+    for(uint32_t i=0;i<n;++i) {
+        const std::string_view id=layers_[i].id;
+        size_t end=id.size();
+        for(;;) {
+            const size_t dot=id.substr(0,end).rfind('.');
+            if(dot==std::string_view::npos)break;
+            end=dot;
+            if(const uint32_t found=LookupIn(ix,layers_,id.substr(0,dot));found!=kNoLayer){ix.parent[i]=found;break;}
+        }
+    }
+    ix.data=layers_.data();ix.size=n;ix.parents_valid=true;
 }
 
 void Compositor::RebuildLayerIndex() const {
@@ -501,12 +552,50 @@ void Compositor::RebuildLayerIndex() const {
             if(const uint32_t found=LookupIn(ix,layers_,id.substr(0,dot));found!=kNoLayer){ix.parent[i]=found;break;}
         }
     }
-    ix.data=layers_.data();ix.size=n;ix.valid=true;ix.owners_valid=false;
+    ix.data=layers_.data();ix.size=n;ix.id_valid=true;ix.parents_valid=true;ix.owners_valid=false;
+}
+
+uint32_t Compositor::PushLayer(Layer&& layer) {
+    const uint32_t idx=static_cast<uint32_t>(layers_.size());
+    const Layer* old_data=layers_.data();
+    layers_.push_back(std::move(layer));
+    auto& ix=layer_index_;
+    if(layers_.data()!=old_data)ix.owners_valid=false;
+    ix.parents_valid=false;
+    if(ix.id_valid && ix.size==idx && ix.slots.size()>=layers_.size()*2) {
+        ix.next_same.push_back(kNoLayer);
+        ix.tail.push_back(idx);
+        const std::string_view id=layers_[idx].id;
+        uint32_t h=uint32_t(std::hash<std::string_view>()(id))&ix.mask;
+        bool duplicate=false;
+        while(const uint32_t slot=ix.slots[h]) {
+            const uint32_t first=slot-1;
+            if(layers_[first].id==id) {
+                ix.next_same[ix.tail[first]]=idx;
+                ix.tail[first]=idx;
+                duplicate=true;
+                break;
+            }
+            h=(h+1)&ix.mask;
+        }
+        if(!duplicate)ix.slots[h]=idx+1;
+        ix.size=layers_.size();
+        ix.data=layers_.data();
+    } else {
+        ix.id_valid=false;
+        ix.owners_valid=false;
+    }
+    return idx;
 }
 
 uint32_t Compositor::FindLayer(std::string_view id) const {
     ++counters_.index_lookups;
-    return LookupIn(Index(),layers_,id);
+    return LookupIn(IdIndex(),layers_,id);
+}
+
+const Layer* Compositor::FindLayerById(std::string_view id) const {
+    const uint32_t found=FindLayer(id);
+    return found==kNoLayer?nullptr:&layers_[found];
 }
 
 uint32_t Compositor::NearestAncestor(std::string_view id) const {
@@ -586,12 +675,11 @@ bool Compositor::ParentDelta(const std::string& id, float dx, float dy, float* x
 
 bool Compositor::HomeLayerToTextPen(const std::string& text_id,
                                     const std::string& glyph_id) {
-    const Layer* text = nullptr;
-    for (const auto& l : layers_)
-        if (l.id == text_id) { text = &l; break; }
-    if (!text) return false;
-    const auto tm = EffectiveTransform(*text);
-    const auto pen = tm.Point(text->text_pen_x, text->text_pen_y);
+    const uint32_t text_idx = FindLayer(text_id);
+    if (text_idx == kNoLayer) return false;
+    const Layer& text = layers_[text_idx];
+    const auto tm = EffectiveTransform(text);
+    const auto pen = tm.Point(text.text_pen_x, text.text_pen_y);
     // An identity probe with the glyph's id collects exactly its ancestors,
     // so the stage-space pen converts back into the glyph's parent space.
     Layer probe; probe.id = glyph_id;
@@ -602,8 +690,8 @@ bool Compositor::HomeLayerToTextPen(const std::string& text_id,
     const float lx = (gm.d * dx - gm.c * dy) / det;
     const float ly = (gm.a * dy - gm.b * dx) / det;
     ++revision_;
-    for (auto& l : layers_) {
-        if (l.id != glyph_id) continue;
+    if (const uint32_t glyph_idx = FindLayer(glyph_id); glyph_idx != kNoLayer) {
+        Layer& l = layers_[glyph_idx];
         l.x = lx; l.y = ly; l.own_pos = true;
         return true;
     }
@@ -612,8 +700,7 @@ bool Compositor::HomeLayerToTextPen(const std::string& text_id,
     Layer g;
     g.id = glyph_id;
     g.x = lx; g.y = ly; g.own_pos = true;
-    InvalidateLayerIndex();
-    layers_.push_back(g);
+    PushLayer(std::move(g));
     return true;
 }
 
@@ -756,6 +843,7 @@ Compositor::~Compositor() {
     for (auto &worker : decode_pool_)
         if (worker.joinable()) worker.join();
     decode_pool_.clear();
+    ClearFontCache();
 }
 
 
@@ -816,18 +904,18 @@ void Compositor::SetIndentRules(const std::string &id, const std::string &pair,
 
 void Compositor::SetLayerMesh(const std::string &id, const std::vector<float> &vertices) {
     if (id.empty()) return;
-    for (auto &l : layers_)
-        if (l.id == id) {
-            if (l.mesh != vertices) { l.mesh = vertices; ++revision_; }
-            return;
-        }
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
+        if (l.mesh != vertices) { l.mesh = vertices; ++revision_; }
+    }
 }
 
 bool Compositor::SetLayerAffine(const std::string& id, float a, float b, float c, float d,
                                float tx, float ty) {
     if(!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) ||
        !std::isfinite(d) || !std::isfinite(tx) || !std::isfinite(ty))return false;
-    for(auto& l:layers_)if(l.id==id) {
+    if(const uint32_t found=FindLayer(id);found!=kNoLayer) {
+        auto& l=layers_[found];
         if(!l.affine || l.affine_a!=a || l.affine_b!=b || l.affine_c!=c || l.affine_d!=d ||
            l.x!=tx || l.y!=ty || !l.own_pos) {
             l.affine=true;l.affine_a=a;l.affine_b=b;l.affine_c=c;l.affine_d=d;
@@ -839,19 +927,284 @@ bool Compositor::SetLayerAffine(const std::string& id, float a, float b, float c
 }
 
 bool Compositor::ClearLayerAffine(const std::string& id) {
-    for(auto& l:layers_)if(l.id==id) {
+    if(const uint32_t found=FindLayer(id);found!=kNoLayer) {
+        auto& l=layers_[found];
         if(l.affine){l.affine=false;++revision_;}
         return true;
     }
     return false;
 }
 
+void Compositor::SetLayerStageMask(const std::string &id, uint32_t texture) {
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
+        if (l.effect.stage_mask == texture) return;
+        l.effect.stage_mask = texture;
+        ++revision_;
+    }
+}
+
+void Compositor::SetLayerPaint(const std::string &id, int paint) {
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
+        if (l.effect.paint == paint) return;
+        l.effect.paint = paint;
+        ++revision_;
+    }
+}
+
+void Compositor::SetLayerEmoteTree(const std::string &id, bool on) {
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
+        if (l.effect.emote_tree == on) return;
+        l.effect.emote_tree = on;
+        ++revision_;
+    }
+}
+
+void Compositor::SetVideoSource(const std::string& id, const std::string& file, bool loop) {
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto& l = layers_[found];
+        l.video_file = file; l.video_loop = loop; l.video_companion = false;
+        ++revision_;
+    }
+}
+
+void Compositor::SetVideoCompanion(const std::string& id) {
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        layers_[found].video_companion = true;
+        ++revision_;
+    }
+}
+
+bool Compositor::SetLayerAnchorCenter(const std::string &id) {
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
+        l.ax = l.tex_w * 0.5f;
+        l.ay = l.tex_h * 0.5f;
+        return true;
+    }
+    return false;
+}
+
+void Compositor::DiscardTransitionFrame() {
+    trans_active_ = false;
+    trans_have_frame_ = false;
+    trans_start_ms_ = 0;
+    trans_time_ms_ = 0;
+    ++revision_;
+}
+
+void Compositor::SetProps(const std::string &id,
+                          const std::map<std::string, std::string> &attrs) {
+    ++revision_;
+#if defined(ARTC_HAS_GLES)
+    if (auto mask = attrs.find("intermediate_render_mask"); mask != attrs.end())
+        LoadMask(mask->second);
+#endif
+    uint32_t idx = FindLayer(id);
+    if (idx == kNoLayer) {
+        // lyprop may target a pure group layer never created by lyc — materialize
+        // it as a texture-less holder so children inherit its transform.
+        Layer g;
+        g.id = id;
+        g.visible = true;
+        g.z = 0;
+        idx = PushLayer(std::move(g));
+    }
+    Layer &l = layers_[idx];
+    l.effect.Set(attrs);
+    if (attrs.count("rotate") || attrs.count("xscale") || attrs.count("yscale") ||
+        attrs.count("zoom") || attrs.count("reversex") || attrs.count("reversey"))
+        l.affine = false;
+    if (const auto zoom = attrs.find("zoom"); zoom != attrs.end())
+        l.sx = l.sy = ToF(zoom->second, 100) / 100.f;
+    for (const auto &kv : attrs) {
+        if (kv.first == "x" || kv.first == "left") { l.x = ToF(kv.second); l.own_pos = true; }
+        else if (kv.first == "y" || kv.first == "top") { l.y = ToF(kv.second); l.own_pos = true; }
+        else if (kv.first == "w") { l.w = ToF(kv.second); }
+        else if (kv.first == "h") l.h = ToF(kv.second);
+        else if (kv.first == "alpha") {
+            const float a = ToF(kv.second, 255);
+            l.alpha = std::clamp(a / 255.0f, 0.0f, 1.0f);   // script uses 0-255
+        }
+        else if (kv.first == "rotate") l.rotate = ToF(kv.second);
+        else if (kv.first == "reversex") l.reverse_x = ToF(kv.second) != 0;
+        else if (kv.first == "reversey") l.reverse_y = ToF(kv.second) != 0;
+        else if (kv.first == "anchorx") l.ax = ToF(kv.second);
+        else if (kv.first == "xscale") { const float v = ToF(kv.second, 100); l.sx = v / 100.0f; }
+        else if (kv.first == "yscale") { const float v = ToF(kv.second, 100); l.sy = v / 100.0f; }
+        else if (kv.first == "ownpos") l.own_pos = true;
+        else if (kv.first == "anchory") l.ay = ToF(kv.second);
+        else if (kv.first == "visible") l.visible = (kv.second != "0");
+        else if (kv.first == "z") l.z = ToI(kv.second);
+        else if (kv.first == "draggable") l.draggable = (kv.second != "0");
+        else if (kv.first == "clickablethreshold") {
+            // 0-255 alpha threshold for hit testing (0 = rect only).
+            const int t = ToI(kv.second);
+            l.clickable_threshold = t < 0 ? 0 : (t > 255 ? 255 : t);
+        }
+        else if (kv.first == "dragarea") {
+            // {left, top, right, bottom} — offsets in stage units
+            if (std::sscanf(kv.second.c_str(), "%f,%f,%f,%f",
+                            &l.drag_l, &l.drag_t, &l.drag_r, &l.drag_b) == 4) {
+                l.has_dragarea = true;
+            }
+        }
+        else if (kv.first == "clip") {
+            // "x,y,w,h" — the original splits on commas into exactly four
+            // segments and atof's each (0x140114c0f), storing
+            // {l, t, w, h, right=l+w-1, bottom=t+h-1} with no positivity
+            // or render-mode gate. We keep the normalized-UV form.
+            float cx = 0, cy = 0, cw = 0, chh = 0;
+            const char *cs = kv.second.c_str();
+            char *ce = nullptr;
+            bool parsed = true;
+            float vals[4];
+            for (int k = 0; k < 4; ++k) {
+                vals[k] = std::strtof(cs, &ce);
+                if (ce == cs) { parsed = false; break; }
+                cs = ce;
+                if (k < 3) {
+                    if (*cs != ',') { parsed = false; break; }
+                    ++cs;
+                }
+            }
+            if (parsed && *cs != '\0') parsed = false;
+            if (parsed) { cx = vals[0]; cy = vals[1]; cw = vals[2]; chh = vals[3]; }
+            if (parsed && cw > 0 && chh > 0) {
+                if (l.tex_w > 0 && l.tex_h > 0) {
+                    l.pending_clip.clear();
+                    l.u0 = (float)cx / l.tex_w;        l.v0 = (float)cy / l.tex_h;
+                    l.u1 = (float)(cx + cw) / l.tex_w; l.v1 = (float)(cy + chh) / l.tex_h;
+                    l.w = (float)cw;   // clip defines the displayed sub-image size
+                    l.h = (float)chh;
+                } else {
+                    // No image yet (a format whose header we cannot peek):
+                    // remember it so the decoded size can apply the crop.
+                    l.pending_clip = kv.second;
+                }
+            }
+        }
+    }
+    l.z = 0;   // leading id number is the authoritative z
+}
+
+void Compositor::SetEmoteNodeProps(const std::string &id, bool visible) {
+    uint32_t idx = FindLayer(id);
+    bool created = false;
+    if (idx == kNoLayer) {
+        Layer g;
+        g.id = id;
+        g.visible = visible;
+        g.z = 0;
+        idx = PushLayer(std::move(g));
+        created = true;
+    }
+    Layer &l = layers_[idx];
+    const bool changed = created || l.x != 0.f || l.y != 0.f || !l.own_pos ||
+                         l.rotate != 0.f || l.sx != 1.f || l.sy != 1.f ||
+                         l.reverse_x || l.reverse_y || l.ax != 0.f || l.ay != 0.f ||
+                         l.alpha != 1.f || l.visible != visible || l.affine;
+    if (!changed) return;
+    l.x = 0.f; l.y = 0.f; l.own_pos = true;
+    l.rotate = 0.f; l.sx = 1.f; l.sy = 1.f;
+    l.reverse_x = false; l.reverse_y = false;
+    l.ax = 0.f; l.ay = 0.f;
+    l.alpha = 1.f; l.visible = visible;
+    l.affine = false; l.z = 0;
+    ++revision_;
+}
+
+void Compositor::SetEmoteShapeProps(const std::string &id, float alpha_01, bool visible) {
+    const float a = std::clamp(alpha_01, 0.0f, 1.0f);
+    uint32_t idx = FindLayer(id);
+    bool created = false;
+    if (idx == kNoLayer) {
+        Layer g;
+        g.id = id;
+        g.visible = visible;
+        g.z = 0;
+        idx = PushLayer(std::move(g));
+        created = true;
+    }
+    Layer &l = layers_[idx];
+    const bool changed = created || l.alpha != a || l.visible != visible ||
+                         l.ax != 0.f || l.ay != 0.f;
+    if (!changed) return;
+    l.alpha = a; l.visible = visible;
+    l.ax = 0.f; l.ay = 0.f;
+    l.z = 0;
+    ++revision_;
+}
+
+void Compositor::SetEmotePartProps(const std::string &id, bool visible, float alpha_01,
+                                   float grayscale, const std::string &blend, uint32_t multiply) {
+    const float a = std::clamp(alpha_01, 0.0f, 1.0f);
+    const float gs = std::clamp(grayscale, 0.0f, 1.0f);
+    static const std::string kNormal("normal");
+    const std::string &eff_blend = blend.empty() ? kNormal : blend;
+    const uint32_t mult = multiply & 0xFFFFFFu;
+    uint32_t idx = FindLayer(id);
+    bool created = false;
+    if (idx == kNoLayer) {
+        Layer g;
+        g.id = id;
+        g.visible = visible;
+        g.z = 0;
+        idx = PushLayer(std::move(g));
+        created = true;
+    }
+    Layer &l = layers_[idx];
+    const bool changed = created || l.visible != visible || l.ax != 0.f || l.ay != 0.f ||
+                         l.alpha != a || l.effect.grayscale != gs ||
+                         l.effect.blend != eff_blend || l.effect.multiply != mult;
+    if (!changed) return;
+    l.visible = visible;
+    l.ax = 0.f; l.ay = 0.f;
+    l.alpha = a;
+    l.effect.grayscale = gs;
+    l.effect.blend = eff_blend;
+    l.effect.multiply = mult;
+    l.z = 0;
+    ++revision_;
+}
+
+void Compositor::SetEmoteContainerProps(const std::string &id, float left, float top,
+                                        float rotate, float xscale_pct, float yscale_pct,
+                                        float alpha_01, bool visible, bool reverse_x) {
+    const float sx = xscale_pct / 100.0f;
+    const float sy = yscale_pct / 100.0f;
+    const float a = std::clamp(alpha_01, 0.0f, 1.0f);
+    uint32_t idx = FindLayer(id);
+    bool created = false;
+    if (idx == kNoLayer) {
+        Layer g;
+        g.id = id;
+        g.visible = visible;
+        g.z = 0;
+        idx = PushLayer(std::move(g));
+        created = true;
+    }
+    Layer &l = layers_[idx];
+    const bool changed = created || l.x != left || l.y != top || !l.own_pos ||
+                         l.rotate != rotate || l.sx != sx || l.sy != sy ||
+                         l.alpha != a || l.visible != visible ||
+                         l.reverse_x != reverse_x || l.affine;
+    if (!changed) return;
+    l.x = left; l.y = top; l.own_pos = true;
+    l.rotate = rotate; l.sx = sx; l.sy = sy;
+    l.alpha = a; l.visible = visible;
+    l.reverse_x = reverse_x; l.affine = false;
+    l.z = 0;
+    ++revision_;
+}
+
 void Compositor::SetMessageLayered(const std::string& id, bool layered) {
     if (id.empty()) return;
     SetProps(id, {});
-    for (auto& l : layers_) if (l.id == id) {
-        l.message_overlay = !layered;
-        return;
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        layers_[found].message_overlay = !layered;
     }
 }
 
@@ -860,7 +1213,8 @@ void Compositor::SetTextTween(const std::string& id, const std::map<std::string,
     const auto get = [&](const char* key) { const auto it=attrs.find(key); return it==attrs.end() ? std::string() : it->second; };
     if (get("type") != "in") return;
     SetProps(id, {});
-    for (auto& l : layers_) if (l.id == id) {
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto& l = layers_[found];
         if (get("mode") == "init") l.text_in.clear();
         else if (get("mode") == "add") {
             const auto param=get("param");
@@ -868,7 +1222,6 @@ void Compositor::SetTextTween(const std::string& id, const std::map<std::string,
                 l.text_in.push_back({param, std::max(0.f,ToF(get("delay"))),
                     std::max(0.f,ToF(get("time"))), ToF(get("diff")), ParseEase(get("ease"))});
         }
-        return;
     }
 }
 
@@ -1004,8 +1357,10 @@ void Compositor::AddTween(const std::string &id,
     // The original writes `from` on every frame, including the delay window
     // (0x1400ee5b0), so a delayed fade-in starts from its declared value.
     if (!tw.from_current && tw.delay_ms > 0) {
-        for (auto &l : layers_)
-            if (l.id == tw.id) { ApplyParam(l, tw.param, tw.from); ++revision_; break; }
+        if (const uint32_t found = FindLayer(tw.id); found != kNoLayer) {
+            ApplyParam(layers_[found], tw.param, tw.from);
+            ++revision_;
+        }
     }
 }
 
@@ -1025,9 +1380,10 @@ void Compositor::QueueTween(Tween tw, bool replace) {
             return old.id == tw.id && old.param == tw.param;
         }), tweens_.end());
     }
-    bool found = false;
-    for (auto &l : layers_) if (l.id == tw.id) { found = true; break; }
-    if (!found) { Layer g; g.id = tw.id; InvalidateLayerIndex(); layers_.push_back(g); }
+    if (FindLayer(tw.id) == kNoLayer) {
+        Layer g; g.id = tw.id;
+        PushLayer(std::move(g));
+    }
     // Even zero-duration segments enter the queue, so a later segment can
     // resolve its implicit start from the preceding segment's final value.
     tweens_.push_back(tw);
@@ -1066,7 +1422,9 @@ void Compositor::DeleteTweens(const std::string &id) {
             // once their visual purpose is served, e.g. reveal done) and run
             // the completion action: the original's cancel path goes through
             // the same vtable slot (+0x18 = 0x1400ee520) that fires +0x78.
-            for (auto &l : layers_) if (l.id == it->id) ApplyParam(l, it->param, it->FinalValue());
+            const auto& ix = IdIndex();
+            for (uint32_t f = FindLayer(it->id); f != kNoLayer; f = ix.next_same[f])
+                ApplyParam(layers_[f], it->param, it->FinalValue());
             if (it->delete_layer || !it->handler.empty() || !it->file.empty() ||
                 !it->label.empty()) {
                 TweenCompletion done;
@@ -1125,9 +1483,7 @@ void Compositor::AdvanceAnime(double now_ms, bool *changed) {
     for (auto &entry : anime_) {
         AnimeState &st = entry.second;
         if (st.frames.empty() || st.total_ms <= 0) continue;
-        bool exists = false;
-        for (const auto &l : layers_) if (l.id == entry.first) { exists = true; break; }
-        if (!exists) { gone.push_back(entry.first); continue; }
+        if (FindLayer(entry.first) == kNoLayer) { gone.push_back(entry.first); continue; }
         const double elapsed = now_ms - st.start_ms;
         double t;
         if (st.loop < 0) {
@@ -1359,7 +1715,8 @@ void main() {
     if (u_use_rule == 1) {
         float r = texture2D(u_rule, vec2(v_uv.x, 1.0 - v_uv.y)).r;
         float edge = mix(-u_vague, 1.0 + u_vague, u_t);
-        a = smoothstep(edge - u_vague, edge + u_vague, r);
+        // Linear transition ramp matching HENPRI.exe rule blend (0x1401190ff).
+        a = clamp((r - (edge - u_vague)) / max(2.0 * u_vague, 0.0001), 0.0, 1.0);
     } else {
         a = 1.0 - u_t;
     }
@@ -1404,17 +1761,22 @@ bool Compositor::InitGl() {
     uint32_t tfs = CompileShader(GL_FRAGMENT_SHADER, kTransFs);
     glAttachShader(tprog_.program, tvs);
     glAttachShader(tprog_.program, tfs);
+    glBindAttribLocation(tprog_.program, 0, "a_pos");
+    glBindAttribLocation(tprog_.program, 1, "a_uv");
+    glBindAttribLocation(tprog_.program, 2, "a_opacity");
     glLinkProgram(tprog_.program);
     glDeleteShader(tvs);
     glDeleteShader(tfs);
     tprog_.a_pos = glGetAttribLocation(tprog_.program, "a_pos");
     tprog_.a_uv = glGetAttribLocation(tprog_.program, "a_uv");
     tprog_.u_screen = glGetUniformLocation(tprog_.program, "u_screen");
+    tprog_.u_top_down = glGetUniformLocation(tprog_.program, "u_top_down");
     tprog_.u_tex = glGetUniformLocation(tprog_.program, "u_tex");
     tprog_.u_rule = glGetUniformLocation(tprog_.program, "u_rule");
     tprog_.u_t = glGetUniformLocation(tprog_.program, "u_t");
     tprog_.u_vague = glGetUniformLocation(tprog_.program, "u_vague");
     tprog_.u_use_rule = glGetUniformLocation(tprog_.program, "u_use_rule");
+    EnsureDecodeMode();
     gl_ready_ = true;
     return true;
 }
@@ -1437,10 +1799,12 @@ void Compositor::CaptureFrame() {
     } else {
         glBindTexture(GL_TEXTURE_2D, last_frame_tex_);
     }
-    // GLES2 rejects copying more components than the framebuffer stores:
-    // pick RGB when the surface has no alpha plane.
+    // Capture the full scene FBO dimensions (including Retina supersampling)
+    // so transitions never crop/zoom into the bottom-left corner.
+    const int cap_w = scene_fbo_w_ > 0 ? scene_fbo_w_ : stage_w_;
+    const int cap_h = scene_fbo_h_ > 0 ? scene_fbo_h_ : stage_h_;
     glGetError();   // clear any stale error before the copy
-    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, stage_w_, stage_h_, 0);
+    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, cap_w, cap_h, 0);
     trans_have_frame_ = glGetError() == GL_NO_ERROR;
     glBindFramebuffer(GL_FRAMEBUFFER, previous_fbo);
 }
@@ -1491,13 +1855,14 @@ bool Compositor::LoadImageMasked(const std::string &id, const std::string &file,
     stbi_image_free(mask);
     const uint32_t tex = CreateTexture(base, bw, bh);
     // Replace or create, mirroring the inline LoadImage path.
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
         if (l.texture) glDeleteTextures(1, &l.texture);
         l.texture = tex;
         l.tex_w = bw; l.tex_h = bh;
         l.content_x = l.content_y = 0;
         l.glyphs.clear(); l.text.clear();
+        l.pending_clip.clear();
         l.source_file = file;
         l.w = (float)bw; l.h = (float)bh;
         l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
@@ -1514,17 +1879,8 @@ bool Compositor::LoadImageMasked(const std::string &id, const std::string &file,
     l.z = 0;
     BuildAlphaGrid(l, base, bw, bh);
     stbi_image_free(base);
-    InvalidateLayerIndex();
-    layers_.push_back(std::move(l));
+    PushLayer(std::move(l));
     return true;
-}
-
-void Compositor::DiscardTransitionFrame() {
-    trans_active_ = false;
-    trans_have_frame_ = false;
-    trans_start_ms_ = 0;
-    trans_time_ms_ = 0;
-    ++revision_;
 }
 
 bool Compositor::BeginTransition(double now_ms, int time_ms, const std::vector<uint8_t> &rule,
@@ -1560,6 +1916,7 @@ void Compositor::DrawTransitionOverlay() {
     if (t > 1) t = 1;
     glUseProgram(tprog_.program);
     glUniform2f(tprog_.u_screen, (float)stage_w_, (float)stage_h_);
+    if (tprog_.u_top_down >= 0) glUniform1f(tprog_.u_top_down, 0.0f);
     glUniform1i(tprog_.u_tex, 0);
     glUniform1i(tprog_.u_rule, 1);
     glUniform1f(tprog_.u_t, t);
@@ -1577,11 +1934,17 @@ void Compositor::DrawTransitionOverlay() {
         0, 0, 0, 1,   W, 0, 1, 1,
         0, H, 0, 0,   W, H, 1, 0,
     };
-    glVertexAttribPointer(tprog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
-    glEnableVertexAttribArray(tprog_.a_pos);
-    glVertexAttribPointer(tprog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
-    glEnableVertexAttribArray(tprog_.a_uv);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (tprog_.a_pos >= 0 && tprog_.a_uv >= 0) {
+        glVertexAttribPointer(tprog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
+        glEnableVertexAttribArray(tprog_.a_pos);
+        glVertexAttribPointer(tprog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
+        glEnableVertexAttribArray(tprog_.a_uv);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        // Disable client-side vertex attrib arrays before `verts` leaves scope
+        // so subsequent draws can never dereference a dangling stack pointer.
+        glDisableVertexAttribArray(tprog_.a_pos);
+        glDisableVertexAttribArray(tprog_.a_uv);
+    }
     glDisable(GL_BLEND);
     glUseProgram(prog_.program);
 }
@@ -1598,8 +1961,8 @@ uint32_t Compositor::CreateTexture(const uint8_t *pixels, int w, int h) {
     return tex;
 }
 
-// Glyph cache GL side. A page uploads once on first use and re-uploads only
-// when its generation advanced (new cells were placed since); repeat text
+// Glyph cache GL side. A page uploads once on first use and thereafter uploads
+// only the dirty bounding sub-rectangle of newly placed glyphs; repeat text
 // (typewriter re-sets, page flips, repeated UI strings) costs no upload.
 uint32_t Compositor::GlyphPageTexture(size_t page) {
     const auto &pages = glyph_atlas_.Pages();
@@ -1611,11 +1974,31 @@ uint32_t Compositor::GlyphPageTexture(size_t page) {
     if (!tex) {
         tex = CreateTexture(p.pixels.data(), GlyphAtlas::Page::kWidth,
                             GlyphAtlas::Page::kHeight);
+        glyph_atlas_.ClearDirty(page);
     } else {
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GlyphAtlas::Page::kWidth,
-                        GlyphAtlas::Page::kHeight, GL_RGBA, GL_UNSIGNED_BYTE,
-                        p.pixels.data());
+        const auto dirty = p.Dirty();
+        if (!dirty.Empty()) {
+            glBindTexture(GL_TEXTURE_2D, tex);
+            const uint8_t *upload_ptr = nullptr;
+            if (dirty.x == 0 && dirty.w == GlyphAtlas::Page::kWidth) {
+                upload_ptr = p.pixels.data() +
+                             static_cast<size_t>(dirty.y) * GlyphAtlas::Page::kWidth * 4u;
+            } else {
+                const size_t row_bytes = static_cast<size_t>(dirty.w) * 4u;
+                glyph_upload_scratch_.resize(row_bytes * static_cast<size_t>(dirty.h));
+                for (int row = 0; row < dirty.h; ++row) {
+                    const size_t src_off =
+                        (static_cast<size_t>(dirty.y + row) * GlyphAtlas::Page::kWidth +
+                         static_cast<size_t>(dirty.x)) * 4u;
+                    std::copy_n(p.pixels.data() + src_off, row_bytes,
+                                glyph_upload_scratch_.data() + static_cast<size_t>(row) * row_bytes);
+                }
+                upload_ptr = glyph_upload_scratch_.data();
+            }
+            glTexSubImage2D(GL_TEXTURE_2D, 0, dirty.x, dirty.y, dirty.w, dirty.h,
+                            GL_RGBA, GL_UNSIGNED_BYTE, upload_ptr);
+            glyph_atlas_.ClearDirty(page);
+        }
     }
     uploaded = p.generation;
     return tex;
@@ -1684,6 +2067,15 @@ static bool PeekImageSize(const std::vector<uint8_t> &bytes, int *w, int *h) {
     return false;
 }
 
+void Compositor::EnsureDecodeMode() {
+    if (decode_mode_ready_) return;
+    const char *async_v = std::getenv("ARTC_ASYNC_DECODE");
+    async_decode_ = async_v && *async_v == '1';   // superseded by parallel path; A/B only
+    const char *par_v = std::getenv("ARTC_PARALLEL_DECODE");
+    parallel_decode_ = !async_decode_ && !(par_v && *par_v == '0');
+    decode_mode_ready_ = true;
+}
+
 void Compositor::EnsureDecodePool() {
     if (!decode_pool_.empty()) return;
     int workers = 4;
@@ -1715,7 +2107,7 @@ void Compositor::DecodeWorkerLoop() {
                                                 &w, &h, &channels, 4);
         job.bytes.clear();
         job.bytes.shrink_to_fit();
-        if (std::getenv("ARTC_FRAME_TRACE")) {
+        if (FrameTraceEnabled()) {
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - started).count();
             if (ms >= 8)
@@ -1727,19 +2119,25 @@ void Compositor::DecodeWorkerLoop() {
             std::lock_guard<std::mutex> lock(decode_mutex_);
             decode_inflight_.erase(job.key);
             decode_waiters_.erase(job.key);
-        }
-        {
-            std::lock_guard<std::mutex> lock(decode_mutex_);
-            if (pixels) {
-                DecodedImage done;
-                done.id = job.id; done.key = job.key; done.file = job.file; done.seq = job.seq;
-                done.w = w; done.h = h;
-                done.rgba.assign(pixels, pixels + (size_t)w * h * 4);
-                decode_done_.push_back(std::move(done));
-            }
             --decode_outstanding_;
+        } else {
+            // Copy decoded RGBA pixels and free stb buffer OUTSIDE decode_mutex_
+            // so sibling workers and the main thread are not stalled during multi-MB copies.
+            DecodedImage done;
+            done.id = std::move(job.id);
+            done.key = std::move(job.key);
+            done.file = std::move(job.file);
+            done.seq = job.seq;
+            done.w = w;
+            done.h = h;
+            done.rgba.assign(pixels, pixels + (size_t)w * (size_t)h * 4u);
+            stbi_image_free(pixels);
+            {
+                std::lock_guard<std::mutex> lock(decode_mutex_);
+                decode_done_.push_back(std::move(done));
+                --decode_outstanding_;
+            }
         }
-        if (pixels) stbi_image_free(pixels);
         decode_barrier_cv_.notify_all();
     }
 }
@@ -1781,7 +2179,7 @@ Compositor::CachedImage *Compositor::TakeDecodedImage(const std::string &key,
         auto oldest = image_cache_.begin();
         for (auto it = image_cache_.begin(); it != image_cache_.end(); ++it)
             if (it->second.stamp < oldest->second.stamp) oldest = it;
-        if (std::getenv("ARTC_LAYER_TRACE"))
+        if (LayerTraceEnabled())
             Log(kLogInfo, "layer-trace: cache-evict " + oldest->first + " " +
                               std::to_string(oldest->second.rgba.size() / 1024) + "K total=" +
                               std::to_string(image_cache_bytes_ / (1024 * 1024)) + "M");
@@ -1793,7 +2191,7 @@ Compositor::CachedImage *Compositor::TakeDecodedImage(const std::string &key,
     slot.rgba = std::move(rgba);
     slot.w = w; slot.h = h; slot.stamp = image_cache_tick_;
     image_cache_bytes_ += slot.rgba.size();
-    if (std::getenv("ARTC_LAYER_TRACE"))
+    if (LayerTraceEnabled())
         Log(kLogInfo, "layer-trace: cache-in " + key + " " + std::to_string(bytes / 1024) +
                           "K total=" + std::to_string(image_cache_bytes_ / (1024 * 1024)) + "M");
     return &slot;
@@ -1809,8 +2207,8 @@ bool Compositor::AttachDecoded(const std::string &id, const std::string &file, i
                                const uint8_t *pixels) {
     uint32_t tex = CreateTexture(pixels, w, h);
     if (!tex) return false;
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
         if (l.texture) glDeleteTextures(1, &l.texture);
         l.texture = tex;
         l.tex_w = w; l.tex_h = h;
@@ -1908,7 +2306,7 @@ void Compositor::WaitForDecodeBatch() {
     for (auto &done : batch) {
         const auto want = layer_decode_seq_.find(done.id);
         const bool superseded = want != layer_decode_seq_.end() && want->second != done.seq;
-        if (std::getenv("ARTC_LAYER_TRACE"))
+        if (LayerTraceEnabled())
             Log(kLogInfo, "layer-trace: decode-done " + done.id + " " + std::to_string(done.w) +
                               "x" + std::to_string(done.h) + " seq=" + std::to_string(done.seq) + " " + done.file +
                               (superseded ? " (superseded)" : ""));
@@ -1922,7 +2320,7 @@ void Compositor::WaitForDecodeBatch() {
         }
         if (ApplyDecodedImage(done)) ++applied;
     }
-    if (std::getenv("ARTC_FRAME_TRACE") && batch.size() > 1) {
+    if (FrameTraceEnabled() && batch.size() > 1) {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - started).count();
         Log(kLogInfo, "decode-batch: jobs=" + std::to_string(batch.size()) + " applied=" +
@@ -1933,7 +2331,7 @@ void Compositor::WaitForDecodeBatch() {
 
 bool Compositor::LoadImage(const std::string &id, const std::string &file) {
     ++revision_;
-    if (std::getenv("ARTC_LAYER_TRACE")) Log(kLogInfo, "layer-trace: lyc " + id + " file=" + file);
+    if (LayerTraceEnabled()) Log(kLogInfo, "layer-trace: lyc " + id + " file=" + file);
     if (!gl_ready_ || !packs_) return false;
     // Scripts usually omit extensions (:bg/black); the real engine matches
     // packed assets by trying the common image extensions.
@@ -1984,16 +2382,17 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
         cached->second.stamp = ++image_cache_tick_;
         uint32_t tex = CreateTexture(cached->second.rgba.data(), cached->second.w, cached->second.h);
         if (tex) {
-            for (auto &l : layers_) {
-                if (l.id != id) continue;
+            if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+                auto &l = layers_[found];
                 if (l.texture) glDeleteTextures(1, &l.texture);
                 l.texture = tex; l.tex_w = cached->second.w; l.tex_h = cached->second.h;
                 l.content_x = l.content_y = 0; l.glyphs.clear(); l.text.clear();
+                l.pending_clip.clear();
                 l.source_file = file;
                 l.w = (float)cached->second.w; l.h = (float)cached->second.h;
                 l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
                 BuildAlphaGrid(l, cached->second.rgba.data(), cached->second.w, cached->second.h);
-                if (std::getenv("ARTC_LAYER_TRACE"))
+                if (LayerTraceEnabled())
                     Log(kLogInfo, "layer-trace: cache-hit " + id + " " + std::to_string(cached->second.w) +
                                       "x" + std::to_string(cached->second.h) + " " + cache_key);
                 Log(kLogDebug, "lyc: cached " + cache_key);
@@ -2003,9 +2402,8 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
             nc.tex_w = cached->second.w; nc.tex_h = cached->second.h;
             nc.w = (float)cached->second.w; nc.h = (float)cached->second.h;
             BuildAlphaGrid(nc, cached->second.rgba.data(), cached->second.w, cached->second.h);
-            InvalidateLayerIndex();
-            layers_.push_back(std::move(nc));
-            if (std::getenv("ARTC_LAYER_TRACE"))
+            PushLayer(std::move(nc));
+            if (LayerTraceEnabled())
                 Log(kLogInfo, "layer-trace: cache-hit-new " + id + " " + std::to_string(cached->second.w) +
                                   "x" + std::to_string(cached->second.h) + " " + cache_key);
             Log(kLogDebug, "lyc: cached new " + cache_key);
@@ -2014,17 +2412,7 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
     }
     // Large images decode off-thread (ARTC_ASYNC_DECODE=1): the layer appears
     // one or two frames later instead of stalling the frame for 20-30 ms.
-    // On by default with two guards: a stale completion is dropped, and a
-    // request older than a few frames is decoded synchronously as a fallback,
-    // so a layer can neither keep the previous image nor stay empty.
-    async_decode_ = [] {
-        const char *v = std::getenv("ARTC_ASYNC_DECODE");
-        return v && *v == '1';   // superseded by the parallel path; A/B only
-    }();
-    parallel_decode_ = !async_decode_ && [] {
-        const char *v = std::getenv("ARTC_PARALLEL_DECODE");
-        return !(v && *v == '0');   // default on; 0 restores inline decode
-    }();
+    EnsureDecodeMode();
     if (async_decode_ && bytes.size() > 120000) {
         EnsureDecodePool();
         {
@@ -2041,6 +2429,7 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
             pending.bytes = bytes;
             pending_decodes_[id] = std::move(pending);
             job.bytes = bytes;
+            ++decode_outstanding_;
             decode_jobs_.push_back(std::move(job));
         }
         decode_cv_.notify_one();
@@ -2050,9 +2439,8 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
         // wrongly and the layer stayed misaligned once the texture arrived.
         int peek_w = 0, peek_h = 0;
         const bool have_size = PeekImageSize(bytes, &peek_w, &peek_h);
-        bool placed = false;
-        for (auto &l : layers_) {
-            if (l.id != id) continue;
+        if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+            auto &l = layers_[found];
             if (l.texture) { glDeleteTextures(1, &l.texture); l.texture = 0; }
             l.tex_w = have_size ? peek_w : 0;
             l.tex_h = have_size ? peek_h : 0;
@@ -2061,13 +2449,14 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
             l.source_file = file;
             l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
             l.glyphs.clear(); l.text.clear();
-            placed = true;
-            break;
-        }
-        if (!placed) {
+            l.pending_clip.clear();
+        } else {
             Layer nc; nc.id = id; nc.source_file = file;
-            InvalidateLayerIndex();
-            layers_.push_back(std::move(nc));
+            if (have_size) {
+                nc.tex_w = peek_w; nc.tex_h = peek_h;
+                nc.w = (float)peek_w; nc.h = (float)peek_h;
+            }
+            PushLayer(std::move(nc));
         }
         Log(kLogDebug, "lyc: async decode queued " + cache_key);
         return true;
@@ -2081,7 +2470,6 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
         EnsureDecodePool();
         int peek_w = 0, peek_h = 0;
         const bool have_size = PeekImageSize(bytes, &peek_w, &peek_h);
-        uint64_t seq_now = 0;
         bool queued = false;
         {
             std::lock_guard<std::mutex> lock(decode_mutex_);
@@ -2094,7 +2482,6 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
                 job.id = id; job.key = cache_key; job.file = file;
                 job.seq = seq;
                 job.bytes = std::move(bytes);
-                seq_now = job.seq;
                 decode_inflight_[cache_key] = job.seq;
                 ++decode_outstanding_;
                 decode_jobs_.push_back(std::move(job));
@@ -2102,7 +2489,7 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
             }
         }
         if (queued) decode_cv_.notify_one();
-        if (std::getenv("ARTC_LAYER_TRACE"))
+        if (LayerTraceEnabled())
             Log(kLogInfo, std::string("layer-trace: ") + (queued ? "queued " : "join ") + id +
                               " seq=" + std::to_string(seq) +
                               " peek=" + (have_size ? std::to_string(peek_w) + "x" + std::to_string(peek_h)
@@ -2112,35 +2499,31 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
         // Everything the inline path did to the layer right after decoding is
         // done here instead, so a tag sequence that follows the lyc in this
         // same frame (lyprop clip, print, ...) sees the same starting state.
-        bool placed = false;
-        for (auto &l : layers_) {
-            if (l.id != id) continue;
+        if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+            auto &l = layers_[found];
             l.source_file = file;
             l.content_x = l.content_y = 0;
             l.glyphs.clear(); l.text.clear();
+            l.pending_clip.clear();
             if (have_size) {
                 l.tex_w = peek_w; l.tex_h = peek_h;
                 l.w = (float)peek_w; l.h = (float)peek_h;
             }
             l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
-            placed = true;
-            break;
-        }
-        if (!placed) {
+        } else {
             Layer nc;
             nc.id = id; nc.source_file = file;
             if (have_size) {
                 nc.tex_w = peek_w; nc.tex_h = peek_h;
                 nc.w = (float)peek_w; nc.h = (float)peek_h;
             }
-            InvalidateLayerIndex();
-            layers_.push_back(std::move(nc));
+            PushLayer(std::move(nc));
         }
         Log(kLogDebug, "lyc: parallel decode queued " + cache_key);
         return true;
     }
     uint8_t *pixels = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &channels, 4);
-    if (std::getenv("ARTC_FRAME_TRACE")) {
+    if (FrameTraceEnabled()) {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - decode_start).count();
         if (ms >= 8) Log(kLogInfo, "slow-decode: " + std::to_string((long long)ms) + " ms " +
@@ -2151,35 +2534,33 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
         return false;
     }
     uint32_t tex = CreateTexture(pixels, w, h);
-    if (std::getenv("ARTC_LAYER_TRACE"))
+    if (LayerTraceEnabled())
         Log(kLogInfo, "layer-trace: applied " + id + " " + std::to_string(w) + "x" +
                           std::to_string(h) + " " + file);
     CacheDecodedImage(cache_key, pixels, w, h, (size_t)w * (size_t)h * 4u);
     stbi_image_free(pixels);
 
     // replace or create layer
-    for (auto &l : layers_) {
-        if (l.id == id) {
-            if (l.texture) glDeleteTextures(1, &l.texture);
-            l.texture = tex;
-            l.tex_w = w; l.tex_h = h;
-            l.content_x = l.content_y = 0;
-            l.glyphs.clear(); l.text.clear();
-            l.source_file = file;
-            // A replacement is a new image surface. Face differences often
-            // have different bounding boxes; retaining the previous surface's
-            // size stretches the new eyes/mouth away from their scripted origin.
-            // Keep the layer transform, but reset image-local geometry. A lyprop
-            // following lyc can apply a new sprite-sheet crop/display size.
-            l.w = (float)w; l.h = (float)h;
-            l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
-#if 1
-            if (const auto ci = image_cache_.find(cache_key); ci != image_cache_.end())
-                BuildAlphaGrid(l, ci->second.rgba.data(), ci->second.w, ci->second.h);
-#endif
-            Log(kLogDebug, "lyc: replaced " + id);
-            return true;
-        }
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
+        if (l.texture) glDeleteTextures(1, &l.texture);
+        l.texture = tex;
+        l.tex_w = w; l.tex_h = h;
+        l.content_x = l.content_y = 0;
+        l.glyphs.clear(); l.text.clear();
+        l.pending_clip.clear();
+        l.source_file = file;
+        // A replacement is a new image surface. Face differences often
+        // have different bounding boxes; retaining the previous surface's
+        // size stretches the new eyes/mouth away from their scripted origin.
+        // Keep the layer transform, but reset image-local geometry. A lyprop
+        // following lyc can apply a new sprite-sheet crop/display size.
+        l.w = (float)w; l.h = (float)h;
+        l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
+        if (const auto ci = image_cache_.find(cache_key); ci != image_cache_.end())
+            BuildAlphaGrid(l, ci->second.rgba.data(), ci->second.w, ci->second.h);
+        Log(kLogDebug, "lyc: replaced " + id);
+        return true;
     }
     Layer l;
     l.id = id;
@@ -2190,21 +2571,9 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
     l.z = 0;
     if (const auto ci = image_cache_.find(cache_key); ci != image_cache_.end())
         BuildAlphaGrid(l, ci->second.rgba.data(), ci->second.w, ci->second.h);
-    InvalidateLayerIndex();
-    layers_.push_back(l);
+    PushLayer(std::move(l));
     Log(kLogDebug, "lyc: added " + id + " " + std::to_string(w) + "x" + std::to_string(h));
     return true;
-}
-
-void Compositor::SetVideoSource(const std::string& id, const std::string& file, bool loop) {
-    for (auto& l : layers_) if (l.id == id) {
-        l.video_file = file; l.video_loop = loop; l.video_companion = false;
-        ++revision_; return;
-    }
-}
-
-void Compositor::SetVideoCompanion(const std::string& id) {
-    for (auto& l : layers_) if (l.id == id) { l.video_companion = true; ++revision_; return; }
 }
 
 void Compositor::LoadMask(const std::string& file) {
@@ -2222,31 +2591,54 @@ void Compositor::LoadMask(const std::string& file) {
     mask={CreateTexture(pixels,w,h),w,h};stbi_image_free(pixels);
 }
 
-bool Compositor::LoadFont(const std::string &file) {
-    if (!gl_ready_ || !packs_) return false;
-    if (font_ready_ && file == font_path_) return true;
+void Compositor::ClearFontCache() {
+    for (auto &kv : font_cache_) {
+        delete static_cast<stbtt_fontinfo *>(kv.second.info);
+        kv.second.info = nullptr;
+    }
+    font_cache_.clear();
+    font_info_ = nullptr;
+    font_path_.clear();
+    font_ready_ = false;
+}
+
+const Compositor::CachedFont *Compositor::LoadFontCached(const std::string &file) {
+    if (file.empty() || !gl_ready_ || !packs_) return nullptr;
+    if (auto it = font_cache_.find(file); it != font_cache_.end()) return &it->second;
     std::vector<uint8_t> data;
     if (!packs_->Read(file, data)) {
         Log(kLogWarn, "font not found in packs: " + file);
-        return false;
+        return nullptr;
     }
+    auto [it, inserted] = font_cache_.emplace(file, CachedFont{});
+    CachedFont &entry = it->second;
+    entry.data = std::move(data);
     auto *info = new stbtt_fontinfo;
-    const int offset = stbtt_GetFontOffsetForIndex(data.data(), 0);
-    if (offset < 0 || !stbtt_InitFont(info, data.data(), offset)) {
+    const int offset = stbtt_GetFontOffsetForIndex(entry.data.data(), 0);
+    if (offset < 0 || !stbtt_InitFont(info, entry.data.data(), offset)) {
         Log(kLogError, "font init failed: " + file);
         delete info;
-        return false;
+        font_cache_.erase(it);
+        return nullptr;
     }
-    delete static_cast<stbtt_fontinfo *>(font_info_);
-    font_data_ = std::move(data);
+    entry.info = info;
+    entry.generation = next_font_generation_++;
+    Log(kLogInfo, "font loaded: " + file + " (" + std::to_string(entry.data.size()) + " B)");
+    return &entry;
+}
+
+bool Compositor::LoadFont(const std::string &file) {
+    if (!gl_ready_ || !packs_) return false;
+    if (font_ready_ && file == font_path_) return true;
+    const CachedFont *cached = LoadFontCached(file);
+    if (!cached) return false;
     font_path_ = file;
-    font_info_ = info;
+    font_info_ = cached->info;
+    // Keep previously rasterised cells alive: each cached face retains a
+    // stable generation id so switching faces reuses both the parsed face
+    // and its cached atlas cells without re-reading the PFS archive.
+    font_generation_ = cached->generation;
     font_ready_ = true;
-    // Glyph indices belong to the previous face — cached cells are stale.
-    // Keep previously rasterised cells alive: the glyph key carries the face
-    // id, so old text keeps its pages and new glyphs get fresh cells.
-    ++font_generation_;
-    Log(kLogInfo, "font loaded: " + file + " (" + std::to_string(font_data_.size()) + " B)");
     return true;
 }
 
@@ -2259,7 +2651,8 @@ bool Compositor::SetPixels(const std::string& id, const uint8_t* rgba, int width
         layer_decode_seq_[id] = ++decode_seq_;
     }
     SetProps(id,{});
-    for(auto& l:layers_) if(l.id==id) {
+    if(const uint32_t found=FindLayer(id);found!=kNoLayer) {
+        auto& l=layers_[found];
         if(!l.texture || l.w==l.tex_w) l.w=width;
         if(!l.texture || l.h==l.tex_h) l.h=height;
         if(l.texture && l.tex_w==width && l.tex_h==height) {
@@ -2282,9 +2675,19 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
                          float size, uint32_t color, float wrapWidth,
                          const std::map<std::string, std::string>& style,
                          const std::vector<TextRuby>& ruby) {
+    return SetText(id, text, size, color, wrapWidth, style, ruby, {});
+}
+
+bool Compositor::SetText(const std::string &id, const std::string &text,
+                         float size, uint32_t color, float wrapWidth,
+                         const std::map<std::string, std::string>& style,
+                         const std::vector<TextRuby>& ruby,
+                         const std::vector<TextSpan>& spans) {
     ++revision_;
     if (text.empty()) {
-        for (auto& l : layers_) if (l.id == id) {
+        const auto &ix = IdIndex();
+        for (uint32_t f = FindLayer(id); f != kNoLayer; f = ix.next_same[f]) {
+            auto &l = layers_[f];
             l.glyphs.clear(); l.text.clear();
             l.text_size = 0; l.text_color = 0; l.text_wrap_width = 0;
             l.text_style.clear(); l.text_ruby.clear();
@@ -2304,67 +2707,80 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
         layer.text_style = style;
         layer.text_ruby = ruby;
     };
-    auto *info = static_cast<stbtt_fontinfo *>(font_info_);
+    struct FaceMetrics {
+        stbtt_fontinfo *info = nullptr;
+        uint32_t generation = 0;
+        int font_height = 0;
+        int ascent = 0, descent = 0, linegap = 0;
+        bool ok = false;
+    };
+    const auto resolve_face = [](stbtt_fontinfo *fi, uint32_t gen) -> FaceMetrics {
+        FaceMetrics fm;
+        if (!fi) return fm;
+        // [font size] requests the ascender-to-descender pixel height, not
+        // pixels per em. Some fonts leave hhea metrics empty and provide their
+        // height in OS/2; resolve a positive height before dividing.
+        int ha = 0, hd = 0;
+        stbtt_GetFontVMetrics(fi, &ha, &hd, nullptr);
+        int fh = ha - hd;
+        if (fh <= 0 && stbtt_GetFontVMetricsOS2(fi, &ha, &hd, nullptr))
+            fh = ha - hd;
+        if (fh <= 0) return fm;
+        // CJK fonts often keep a much taller hhea clipping box than their
+        // typographic em box. Prefer OS/2 metrics for baseline when present.
+        int asc = 0, desc = 0, lg = 0;
+        stbtt_GetFontVMetrics(fi, &asc, &desc, &lg);
+        stbtt_GetFontVMetricsOS2(fi, &asc, &desc, &lg);
+        fm.info = fi;
+        fm.generation = gen;
+        fm.font_height = fh;
+        fm.ascent = asc;
+        fm.descent = desc;
+        fm.linegap = lg;
+        fm.ok = true;
+        return fm;
+    };
+    const FaceMetrics base_face = resolve_face(
+        static_cast<stbtt_fontinfo *>(font_info_), font_generation_);
+    if (!base_face.ok) return false;
+    auto *info = base_face.info;
     const auto number = [&](const char* name, float fallback) {
         const auto it = style.find(name);
         return it == style.end() ? fallback : std::atof(it->second.c_str());
     };
     size = std::clamp(size, 1.0f, 256.0f);
-    // [font size] requests the ascender-to-descender pixel height, not
-    // pixels per em. Tall vertical metrics otherwise enlarge glyphs and
-    // change wrapping. Keep the OS/2 baseline and layout below intact.
-    // Some fonts leave hhea metrics empty and provide their height in
-    // OS/2. Resolve a positive height before dividing; rejecting an unusable
-    // font is preferable to feeding infinity into glyph layout or the atlas.
-    int height_ascent = 0, height_descent = 0;
-    stbtt_GetFontVMetrics(info, &height_ascent, &height_descent, nullptr);
-    int font_height = height_ascent - height_descent;
-    if (font_height <= 0 &&
-        stbtt_GetFontVMetricsOS2(info, &height_ascent, &height_descent, nullptr))
-        font_height = height_ascent - height_descent;
-    if (font_height <= 0) return false;
     // GDI (the original engine maps `size` onto lfHeight, a character height)
     // and this rasteriser disagree about what "size" means by the ratio between
     // a font's ascender-to-descender span and its em. ARTC_TEXT_SCALE lets the
     // two be matched against the PC build without a rebuild; 1.0 keeps the
-    // current layout.
+    // current layout. (Retina glyph supersampling uses ARTC_GLYPH_SCALE.)
     static const float text_scale = [] {
         const char *v = std::getenv("ARTC_TEXT_SCALE");
         const float parsed = v ? std::atof(v) : 0.0f;
         return (parsed > 0.2f && parsed < 5.0f) ? parsed : 1.0f;
     }();
-    const auto height_scale = [font_height](float pixels) {
-        return pixels * text_scale / static_cast<float>(font_height);
+    const auto height_scale = [](const FaceMetrics &fm, float pixels) {
+        return pixels * text_scale / static_cast<float>(fm.font_height);
     };
     const int units_per_em = static_cast<int>(std::lround(1.0 / stbtt_ScaleForMappingEmToPixels(info, 1.0f)));
-    const float scale = height_scale(size);
+    const float scale = height_scale(base_face, size);
     if (!std::isfinite(scale) || scale <= 0) return false;
     const int outline = std::clamp(static_cast<int>(number("outline", 0)), 0, 8);
+    const int ruby_outline = std::clamp(
+        static_cast<int>(number("rubyoutline", static_cast<float>(outline))), 0, 8);
     const float tracking = number("kerning", 0);
     const float ruby_tracking = number("rubykerning", 0);
     const int shadow = std::clamp(static_cast<int>(number("shadow", 0)), 0, 256);
-    // Layout uses the character surface width, including effect padding.
-    // Keep the verified pixel-height raster scale; tracking is in stage pixels.
-    const auto character_advance = [&](int glyph, float glyph_scale, float spacing) {
-        int advance = 0, bearing = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        stbtt_GetGlyphHMetrics(info, glyph, &advance, &bearing);
-        stbtt_GetGlyphBitmapBox(info, glyph, glyph_scale, glyph_scale, &x0, &y0, &x1, &y1);
-        const int natural = std::max(static_cast<int>(std::lround(advance * glyph_scale)),
-                                     std::max(0, x0) + x1 - x0);
-        return static_cast<int>(std::lround(natural + 2 * outline + shadow + spacing));
-    };
     const auto alignment = style.find("align");
     const std::string align = alignment == style.end() ? "left" : alignment->second;
     const auto stroke = style.find("outlinecolor");
     const uint32_t outline_color = stroke == style.end() ? 0 :
         static_cast<uint32_t>(strtoul(stroke->second.c_str(), nullptr, 16));
-    // Text shadow is opt-in until it has been compared with the original build
-    // on a real window (the project rule: an unverified render change never
-    // becomes the default). ARTC_TEXT_SHADOW=1 turns the atlas shadow on; the
-    // tag's shadow/shadowcolor then decide the offset and colour.
+    // Text shadow defaults ON to match the Windows engine (HENPRI shadow=1
+    // dialogue/menu text); ARTC_TEXT_SHADOW=0 opts out for A/B diagnostics.
     static const bool text_shadow = [] {
         const char *v = std::getenv("ARTC_TEXT_SHADOW");
-        return v && *v == '1';
+        return !(v && *v == '0');
     }();
     const auto stroke_shadow = style.find("shadowcolor");
     const uint32_t shadow_color = !text_shadow ? 0 :
@@ -2372,84 +2788,193 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
          static_cast<uint32_t>(strtoul(stroke_shadow->second.c_str(), nullptr, 16)));
     const int shadow_px = text_shadow ? shadow : 0;
 
-    int ascent = 0, descent = 0, linegap = 0;
-    stbtt_GetFontVMetrics(info, &ascent, &descent, &linegap);
-    // CJK fonts often keep a much taller hhea clipping box than their
-    // typographic em box. Using it as a baseline pushes centered button
-    // captions below their scripted top and inflates every line's spacing.
-    stbtt_GetFontVMetricsOS2(info, &ascent, &descent, &linegap);
-    if (std::getenv("ARTC_LAYER_TRACE"))
+    if (LayerTraceEnabled())
         Log(kLogInfo, "text-metrics: size=" + std::to_string((int)size) +
-                          " font_height=" + std::to_string(font_height) +
+                          " font_height=" + std::to_string(base_face.font_height) +
                           " scale_h=" + std::to_string(scale) +
                           " scale_em=" + std::to_string(stbtt_ScaleForMappingEmToPixels(info, 1.0f)) +
-                          " em_px=" + std::to_string(EmPixelsForSize(size, text_scale, font_height, units_per_em)) +
-                          " em_gain=" + std::to_string(EmToSpanRatio(font_height, units_per_em)) +
-                          " linegap=" + std::to_string(linegap) +
+                          " em_px=" + std::to_string(EmPixelsForSize(size, text_scale, base_face.font_height, units_per_em)) +
+                          " em_gain=" + std::to_string(EmToSpanRatio(base_face.font_height, units_per_em)) +
+                          " linegap=" + std::to_string(base_face.linegap) +
                           " shadow=" + std::to_string(shadow) +
                           " shadow_color=" + std::to_string(shadow_color));
-    const float sascent = ascent * scale;
-    // spacemiddle separates the reserved ruby row from the main glyph row.
-    // It is often negative; omitting rubysize makes adjacent lines overlap.
-    const float ruby_row = std::max(0.0, number("rubysize", ruby.empty() ? 0 : size/2));
-    const float row_top = number("spacetop", 0) + ruby_row + number("spacemiddle", 0);
-    const int baseline = static_cast<int>(std::ceil(sascent + row_top)) + outline;
-    // A character's layout cell retains the requested height even when
-    // OS/2 typographic metrics are shorter than the CELL sizing metrics.
-    // Effect padding is part of that cell, as it is for horizontal advance.
-    // Keep the verified raster scale and first-line baseline unchanged.
-    // spacebottom tightens the gap after a line; it must not shrink the line
-    // cell below the glyph height or the raster clips the glyphs (the save
-    // slot's name line: size 22, spacebottom -5 => a 17 px cell cut the text).
-    const float cell_h = size + 2 * outline + shadow + row_top;
-    const float advance_h = cell_h + std::max(0.0f, (float)number("spacebottom", 0));
 
     // UTF-8 → codepoints → glyphs, then two-pass word layout:
     //   pass 1 measures every glyph's advance;
     //   pass 2 places them into lines, wrapping whenever pen_x would exceed
     //   wrapWidth (>0). Line width = max over the line; total height = #lines.
-    const auto decode = [](const std::string& text) {
-    std::vector<uint32_t> cps;
-    for (size_t i = 0; i < text.size();) {
-        const unsigned char c = text[i];
-        uint32_t cp = c; int len = 1;
-        if ((c & 0xE0) == 0xC0 && i + 1 < text.size()) { cp = c & 0x1F; len = 2; cp = (cp << 6) | (text[i + 1] & 0x3F); }
-        else if ((c & 0xF0) == 0xE0 && i + 2 < text.size()) { cp = c & 0x0F; len = 3; cp = (cp << 6) | (text[i + 1] & 0x3F); cp = (cp << 6) | (text[i + 2] & 0x3F); }
-        else if ((c & 0xF8) == 0xF0 && i + 3 < text.size()) { cp = c & 0x07; len = 4; cp = (cp << 6) | (text[i + 1] & 0x3F); cp = (cp << 6) | (text[i + 2] & 0x3F); cp = (cp << 6) | (text[i + 3] & 0x3F); }
-        i += len; cps.push_back(cp);
-    }
-    return cps;
+    const auto decode_with_offsets = [](const std::string& s,
+                                        std::vector<size_t> *offsets) {
+        std::vector<uint32_t> cps;
+        cps.reserve(s.size());
+        if (offsets) { offsets->clear(); offsets->reserve(s.size() + 1); }
+        for (size_t i = 0; i < s.size();) {
+            if (offsets) offsets->push_back(i);
+            const unsigned char c = s[i];
+            uint32_t cp = c; int len = 1;
+            if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) { cp = c & 0x1F; len = 2; cp = (cp << 6) | (s[i + 1] & 0x3F); }
+            else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) { cp = c & 0x0F; len = 3; cp = (cp << 6) | (s[i + 1] & 0x3F); cp = (cp << 6) | (s[i + 2] & 0x3F); }
+            else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) { cp = c & 0x07; len = 4; cp = (cp << 6) | (s[i + 1] & 0x3F); cp = (cp << 6) | (s[i + 2] & 0x3F); cp = (cp << 6) | (s[i + 3] & 0x3F); }
+            i += len; cps.push_back(cp);
+        }
+        if (offsets) offsets->push_back(s.size());
+        return cps;
     };
-    auto cps=decode(text);
-    const size_t base_count=cps.size();
+    std::vector<size_t> byte_offsets;
+    auto cps = decode_with_offsets(text, &byte_offsets);
+    const size_t base_count = cps.size();
+    if (base_count == 0) return false;
+
+    struct GlyphStyle {
+        FaceMetrics face;
+        float px_size = 0;
+        float scale = 0;
+        uint32_t color = 0xFFFFFF;
+        int outline = 0;
+        uint32_t outline_color = 0;
+        int shadow_layout = 0;
+        int shadow_px = 0;
+        uint32_t shadow_color = 0;
+        float kerning = 0;
+        bool is_ruby = false;
+    };
+    const GlyphStyle base_style{
+        base_face, size, scale, color, outline, outline_color,
+        shadow, shadow_px, shadow_color, tracking, false
+    };
+    std::vector<GlyphStyle> gstyles(base_count, base_style);
+    if (!spans.empty()) {
+        std::unordered_map<std::string, FaceMetrics> span_faces;
+        for (const auto &sp : spans) {
+            if (sp.length == 0 || sp.start >= text.size()) continue;
+            const size_t end_byte = std::min(text.size(), sp.start + sp.length);
+            FaceMetrics sp_face;
+            if (!sp.face.empty()) {
+                auto it = span_faces.find(sp.face);
+                if (it == span_faces.end()) {
+                    const CachedFont *cf = LoadFontCached(sp.face);
+                    FaceMetrics resolved = cf ? resolve_face(
+                        static_cast<stbtt_fontinfo *>(cf->info), cf->generation) : FaceMetrics{};
+                    it = span_faces.emplace(sp.face, resolved).first;
+                }
+                sp_face = it->second;
+            }
+            const size_t k0 = static_cast<size_t>(
+                std::lower_bound(byte_offsets.begin(), byte_offsets.end(), sp.start) -
+                byte_offsets.begin());
+            for (size_t k = k0; k < base_count && byte_offsets[k] < end_byte; ++k) {
+                auto &gs = gstyles[k];
+                if (sp_face.ok) {
+                    gs.face = sp_face;
+                    gs.scale = height_scale(gs.face, gs.px_size);
+                }
+                if (sp.size > 0) {
+                    gs.px_size = std::clamp(sp.size, 1.0f, 256.0f);
+                    gs.scale = height_scale(gs.face, gs.px_size);
+                }
+                if (sp.has_color) gs.color = sp.color;
+                if (sp.outline >= 0) gs.outline = std::clamp(sp.outline, 0, 8);
+                if (sp.has_outline_color) gs.outline_color = sp.outline_color;
+                if (sp.shadow >= 0) {
+                    gs.shadow_layout = std::clamp(sp.shadow, 0, 256);
+                    gs.shadow_px = text_shadow ? gs.shadow_layout : 0;
+                }
+                if (sp.has_shadow_color) gs.shadow_color = text_shadow ? sp.shadow_color : 0u;
+                if (sp.has_kerning) gs.kerning = sp.kerning;
+            }
+        }
+    }
+
+    float max_size = size;
+    float max_sascent = base_face.ascent * scale;
+    int max_outline = outline;
+    int max_shadow = shadow;
+    for (size_t k = 0; k < base_count; ++k) {
+        const auto &gs = gstyles[k];
+        if (!std::isfinite(gs.scale) || gs.scale <= 0) return false;
+        max_size = std::max(max_size, gs.px_size);
+        max_sascent = std::max(max_sascent, gs.face.ascent * gs.scale);
+        max_outline = std::max(max_outline, gs.outline);
+        max_shadow = std::max(max_shadow, gs.shadow_layout);
+    }
+
+    // spacemiddle separates the reserved ruby row from the main glyph row.
+    // It is often negative; omitting rubysize makes adjacent lines overlap.
+    const float ruby_row = std::max(0.0, number("rubysize", ruby.empty() ? 0 : size/2));
+    const float row_top = number("spacetop", 0) + ruby_row + number("spacemiddle", 0);
+    const int baseline = static_cast<int>(std::ceil(max_sascent + row_top)) + max_outline;
+    // A character's layout cell retains the requested height even when
+    // OS/2 typographic metrics are shorter than the CELL sizing metrics.
+    // Effect padding is part of that cell, as it is for horizontal advance.
+    // Negative spacebottom tightens inter-line spacing (matching HENPRI.exe
+    // and font_style_regressions) while `bottom` below preserves at least one
+    // full cell_h so single-line slots with negative spacebottom never clip.
+    const float cell_h = max_size + 2 * max_outline + max_shadow + row_top;
+    const float advance_h = std::max(1.0f, cell_h + (float)number("spacebottom", 0));
+
+    // Layout uses the character surface width, including effect padding.
+    // Keep the verified pixel-height raster scale; tracking is in stage pixels.
+    const auto character_advance = [](const GlyphStyle &gs, int glyph) {
+        int advance = 0, bearing = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        stbtt_GetGlyphHMetrics(gs.face.info, glyph, &advance, &bearing);
+        stbtt_GetGlyphBitmapBox(gs.face.info, glyph, gs.scale, gs.scale, &x0, &y0, &x1, &y1);
+        const int natural = std::max(static_cast<int>(std::lround(advance * gs.scale)),
+                                     std::max(0, x0) + x1 - x0);
+        return static_cast<int>(std::lround(natural + 2 * gs.outline + gs.shadow_layout + gs.kerning));
+    };
+
     std::vector<int> glyphs;
     std::vector<int> advances;
-    glyphs.reserve(cps.size()); advances.reserve(cps.size());
-    for (uint32_t cp : cps) {
-        const int gi = stbtt_FindGlyphIndex(info, static_cast<int>(cp));
+    glyphs.reserve(base_count); advances.reserve(base_count);
+    for (size_t k = 0; k < base_count; ++k) {
+        const int gi = stbtt_FindGlyphIndex(gstyles[k].face.info, static_cast<int>(cps[k]));
         glyphs.push_back(gi);
-        advances.push_back(character_advance(gi, scale, tracking));
+        advances.push_back(character_advance(gstyles[k], gi));
     }
-    if (glyphs.empty()) return false;
     struct RubyGroup { size_t first, last, glyph_first, glyph_last; int base_width, width; };
     std::vector<RubyGroup> ruby_groups;
+    FaceMetrics ruby_face = base_face;
+    if (!ruby.empty()) {
+        auto try_ruby_face = [&](const char *key, bool require_path) {
+            const auto it = style.find(key);
+            if (it == style.end() || it->second.empty()) return false;
+            if (require_path && it->second.find('.') == std::string::npos &&
+                it->second.find('/') == std::string::npos) return false;
+            const CachedFont *cf = LoadFontCached(it->second);
+            if (!cf) return false;
+            FaceMetrics fm = resolve_face(static_cast<stbtt_fontinfo *>(cf->info), cf->generation);
+            if (!fm.ok) return false;
+            ruby_face = fm;
+            return true;
+        };
+        if (!try_ruby_face("rubyface", false)) try_ruby_face("ruby", true);
+    }
     const float ruby_size=std::clamp(number("rubysize",size/2),1.0,256.0);
-    const float ruby_scale=height_scale(ruby_size);
+    const float ruby_scale=height_scale(ruby_face, ruby_size);
     if (!std::isfinite(ruby_scale) || ruby_scale <= 0) return false;
+    const GlyphStyle ruby_style{
+        ruby_face, ruby_size, ruby_scale, color, ruby_outline, outline_color,
+        shadow, shadow_px, shadow_color, ruby_tracking, true
+    };
     for(const auto& r:ruby) {
         if(r.start>text.size() || r.length>text.size()-r.start || r.text.empty()) continue;
-        const size_t first=decode(text.substr(0,r.start)).size();
-        const size_t last=first+decode(text.substr(r.start,r.length)).size();
+        const size_t first = static_cast<size_t>(
+            std::lower_bound(byte_offsets.begin(), byte_offsets.end(), r.start) -
+            byte_offsets.begin());
+        const size_t last = static_cast<size_t>(
+            std::lower_bound(byte_offsets.begin(), byte_offsets.end(), r.start + r.length) -
+            byte_offsets.begin());
         if(first>=last || last>base_count) continue;
         if(!ruby_groups.empty() && first<ruby_groups.back().last) continue;
         if(std::find(cps.begin()+first,cps.begin()+last,'\n')!=cps.begin()+last) continue;
         int base_width=0, ruby_width=0;
         for(size_t k=first;k<last;++k) base_width+=advances[k];
         const size_t glyph_first=glyphs.size();
-        for(uint32_t cp:decode(r.text)) {
-            int gi=stbtt_FindGlyphIndex(info,static_cast<int>(cp));
+        for(uint32_t cp:decode_with_offsets(r.text, nullptr)) {
+            int gi=stbtt_FindGlyphIndex(ruby_face.info,static_cast<int>(cp));
             cps.push_back(cp); glyphs.push_back(gi);
-            advances.push_back(character_advance(gi, ruby_scale, ruby_tracking));
+            gstyles.push_back(ruby_style);
+            advances.push_back(character_advance(ruby_style, gi));
             ruby_width+=advances.back();
         }
         const int width=std::max(base_width,ruby_width);
@@ -2537,19 +3062,21 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
     int tex_w = 0;
     for (int w : line_w) tex_w = w > tex_w ? w : tex_w;
     if (wrapWidth > 0) tex_w = std::max(tex_w, static_cast<int>(std::ceil(wrapWidth)));
-    tex_w += outline * 2;
+    tex_w += max_outline * 2;
     if (tex_w <= 0 || tex_w > 4096) {
         Log(kLogWarn, "SetText: degenerate width " + std::to_string(tex_w));
         return false;
     }
     const int line_h = std::max(1, static_cast<int>(std::ceil(advance_h)));
-    int bottom = line_h * n_lines + outline * 2;
+    int bottom = std::max(line_h * n_lines,
+                          static_cast<int>(std::ceil(cell_h)) + line_h * (n_lines - 1)) +
+                 max_outline * 2;
     for (size_t k = 0; k < glyphs.size(); ++k) {
         if (lx[k] < 0) continue;
         int x0, y0, x1, y1;
-        const float gs=k<base_count ? scale : ruby_scale;
-        stbtt_GetGlyphBitmapBox(info, glyphs[k], gs, gs, &x0, &y0, &x1, &y1);
-        bottom = std::max(bottom, baseline + ly[k] * line_h + y1 + outline);
+        const auto &gs = gstyles[k];
+        stbtt_GetGlyphBitmapBox(gs.face.info, glyphs[k], gs.scale, gs.scale, &x0, &y0, &x1, &y1);
+        bottom = std::max(bottom, baseline + ly[k] * line_h + y1 + gs.outline + gs.shadow_px);
     }
     const int tex_h = bottom;
     if (tex_h <= 0 || tex_h > 4096) return false;
@@ -2557,7 +3084,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
     // [glyph homing=1] — where the next character would go: the end of the
     // final line, including that line's alignment shift (matching the glyph
     // placement below). A trailing newline parks the pen on the fresh line.
-    const int end_free = tex_w - 2 * outline - line_w[line];
+    const int end_free = tex_w - 2 * max_outline - line_w[line];
     const float pen_x = static_cast<float>(pen) +
         (align == "center" ? end_free / 2.0f
                            : (align == "right" ? static_cast<float>(end_free) : 0.0f));
@@ -2570,30 +3097,32 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
     // rasterization, CPU compositing and the GPU upload entirely.
     std::vector<TextGlyph> positioned;
     std::vector<const GlyphAtlas::Entry *> cells;
+    const float rs = GlyphScale();
+    const float inv = 1.0f / rs;
+    const float ruby_baseline = max_outline + number("spacetop", 0) + ruby_face.ascent * ruby_scale;
     for (int attempt = 0;; ++attempt) {
         bool evicted = false;
         positioned.clear();
         cells.clear();
         for (size_t k = 0; k < glyphs.size(); ++k) {
             if (lx[k] < 0) continue;
-            const float gs = k < base_count ? scale : ruby_scale;
-            const float rs = GlyphScale();
+            const auto &gs = gstyles[k];
+            const int outline_rs = (int)std::lround((double)gs.outline * (double)rs);
+            const int shadow_rs = (int)std::lround((double)gs.shadow_px * (double)rs);
             const auto *cell = glyph_atlas_.Lookup(
-                info, {glyphs[k], font_generation_, gs * rs,
-                       (int)std::lround((double)outline * (double)rs),
-                       color, outline_color,
-                       (int)std::lround((double)shadow_px * (double)rs), shadow_color});
+                gs.face.info, {glyphs[k], gs.face.generation, gs.scale * rs,
+                               outline_rs, gs.color, gs.outline_color,
+                               shadow_rs, gs.shadow_color});
             if (!cell) return false; // degenerate cell (legacy failure)
             if (glyph_atlas_.WasReset()) { evicted = true; break; }
-            const int free_width=tex_w-2*outline-line_w[ly[k]];
+            const int free_width=tex_w-2*max_outline-line_w[ly[k]];
             const int shift=align=="center" ? free_width/2 : (align=="right" ? free_width : 0);
             TextGlyph g;
             g.order=k;
             for(const auto& r:ruby_groups) if(k>=r.glyph_first && k<r.glyph_last) g.order=r.first;
-            const float glyph_baseline=k<base_count ? baseline : outline+number("spacetop",0)+ascent*ruby_scale;
-            const float inv = 1.0f / GlyphScale();
-            g.x=lx[k]+cell->xoff*inv+shift;
-            g.y=glyph_baseline+ly[k]*line_h+cell->yoff*inv-outline;
+            const float glyph_baseline = gs.is_ruby ? ruby_baseline : static_cast<float>(baseline);
+            g.x=lx[k]+cell->xoff*inv+(max_outline-outline_rs*inv)+shift;
+            g.y=glyph_baseline+ly[k]*line_h+cell->yoff*inv-outline_rs*inv;
             g.w=cell->w*inv; g.h=cell->h*inv;
             g.u0=cell->u0; g.v0=cell->v0; g.u1=cell->u1; g.v1=cell->v1;
             positioned.push_back(g);
@@ -2619,27 +3148,26 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
 
     // upsert layer; message-layer default position = bottom-left. Text
     // layers reference the shared atlas pages, not a per-SetText texture.
-    for (auto &l : layers_) {
-        if (l.id == id) {
-            if (l.texture) glDeleteTextures(1, &l.texture);
-            l.texture = 0;
-            l.tex_w = tex_w; l.tex_h = tex_h;
-            SetGlyphTimes(l, positioned, text);
-            // The placeholder layer may carry a degenerate (0-sized) rect
-            // from its ghost creation — the new raster defines the display
-            // size, otherwise the quad collapses and nothing is drawn.
-            l.w = (float)tex_w;
-            l.h = (float)tex_h;
-            l.content_x = number("left", 0);
-            l.content_y = number("top", 0);
-            l.text_pen_x = pen_x;
-            l.text_pen_y = pen_y;
-            save_style(l);
-            Log(kLogInfo, "SetText: replaced " + id + " " +
-                              std::to_string(tex_w) + "x" + std::to_string(tex_h) +
-                              " (glyphs " + std::to_string(l.glyphs.size()) + ")");
-            return true;
-        }
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
+        if (l.texture) glDeleteTextures(1, &l.texture);
+        l.texture = 0;
+        l.tex_w = tex_w; l.tex_h = tex_h;
+        SetGlyphTimes(l, positioned, text);
+        // The placeholder layer may carry a degenerate (0-sized) rect
+        // from its ghost creation — the new raster defines the display
+        // size, otherwise the quad collapses and nothing is drawn.
+        l.w = (float)tex_w;
+        l.h = (float)tex_h;
+        l.content_x = number("left", 0);
+        l.content_y = number("top", 0);
+        l.text_pen_x = pen_x;
+        l.text_pen_y = pen_y;
+        save_style(l);
+        Log(kLogInfo, "SetText: replaced " + id + " " +
+                          std::to_string(tex_w) + "x" + std::to_string(tex_h) +
+                          " (glyphs " + std::to_string(l.glyphs.size()) + ")");
+        return true;
     }
     Layer l;
     l.id = id;
@@ -2653,109 +3181,10 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
     l.text_pen_y = pen_y;
     save_style(l);
     l.z = 100; // above scene layers
-    InvalidateLayerIndex();
-    layers_.push_back(l);
+    PushLayer(std::move(l));
     Log(kLogInfo, "SetText: " + id + " " + std::to_string(tex_w) + "x" +
                       std::to_string(tex_h) + " '" + text.substr(0, 24) + "'");
     return true;
-}
-
-void Compositor::SetProps(const std::string &id,
-                          const std::map<std::string, std::string> &attrs) {
-    ++revision_;
-    if(auto mask=attrs.find("intermediate_render_mask");mask!=attrs.end())LoadMask(mask->second);
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
-        l.effect.Set(attrs);
-        if(attrs.count("rotate") || attrs.count("xscale") || attrs.count("yscale") ||
-           attrs.count("zoom") || attrs.count("reversex") || attrs.count("reversey"))l.affine=false;
-        if (const auto zoom=attrs.find("zoom"); zoom!=attrs.end())
-            l.sx=l.sy=ToF(zoom->second,100)/100.f;
-        for (const auto &kv : attrs) {
-            if (kv.first == "x" || kv.first == "left") { l.x = ToF(kv.second); l.own_pos = true; }
-            else if (kv.first == "y" || kv.first == "top") { l.y = ToF(kv.second); l.own_pos = true; }
-            else if (kv.first == "w") { l.w = ToF(kv.second); }
-            else if (kv.first == "h") l.h = ToF(kv.second);
-            else if (kv.first == "alpha") {
-                const float a = ToF(kv.second, 255);
-                l.alpha = std::clamp(a / 255.0f, 0.0f, 1.0f);   // script uses 0-255
-            }
-            else if (kv.first == "rotate") l.rotate = ToF(kv.second);
-            else if (kv.first == "reversex") l.reverse_x = ToF(kv.second)!=0;
-            else if (kv.first == "reversey") l.reverse_y = ToF(kv.second)!=0;
-            else if (kv.first == "anchorx") l.ax = ToF(kv.second);
-            else if (kv.first == "xscale") { const float v = ToF(kv.second, 100); l.sx = v / 100.0f; }
-            else if (kv.first == "yscale") { const float v = ToF(kv.second, 100); l.sy = v / 100.0f; }
-            else if (kv.first == "ownpos") l.own_pos = true;
-            else if (kv.first == "anchory") l.ay = ToF(kv.second);
-            else if (kv.first == "visible") l.visible = (kv.second != "0");
-            else if (kv.first == "z") l.z = ToI(kv.second);
-            else if (kv.first == "draggable") l.draggable = (kv.second != "0");
-            else if (kv.first == "clickablethreshold") {
-                // 0-255 alpha threshold for hit testing (0 = rect only).
-                const int t = ToI(kv.second);
-                l.clickable_threshold = t < 0 ? 0 : (t > 255 ? 255 : t);
-            }
-            else if (kv.first == "clickablethreshold") {
-                // 0-255 alpha threshold for hit testing (0 = rect only).
-                const int t = ToI(kv.second);
-                l.clickable_threshold = t < 0 ? 0 : (t > 255 ? 255 : t);
-            }
-            else if (kv.first == "dragarea") {
-                // {left, top, right, bottom} — offsets in stage units
-                if (std::sscanf(kv.second.c_str(), "%f,%f,%f,%f",
-                                &l.drag_l, &l.drag_t, &l.drag_r, &l.drag_b) == 4) {
-                    l.has_dragarea = true;
-                }
-            }
-            else if (kv.first == "clip") {
-                // "x,y,w,h" — the original splits on commas into exactly four
-                // segments and atof's each (0x140114c0f), storing
-                // {l, t, w, h, right=l+w-1, bottom=t+h-1} with no positivity
-                // or render-mode gate. We keep the normalized-UV form.
-                float cx = 0, cy = 0, cw = 0, chh = 0;
-                const char *cs = kv.second.c_str();
-                char *ce = nullptr;
-                bool parsed = true;
-                float vals[4];
-                for (int k = 0; k < 4; ++k) {
-                    vals[k] = std::strtof(cs, &ce);
-                    if (ce == cs) { parsed = false; break; }
-                    cs = ce;
-                    if (k < 3) {
-                        if (*cs != ',') { parsed = false; break; }
-                        ++cs;
-                    }
-                }
-                if (parsed && *cs != '\0') parsed = false;
-                if (parsed) { cx = vals[0]; cy = vals[1]; cw = vals[2]; chh = vals[3]; }
-                if (parsed && cw > 0 && chh > 0) {
-                    if (l.tex_w > 0 && l.tex_h > 0) {
-                        l.pending_clip.clear();
-                        l.u0 = (float)cx / l.tex_w;      l.v0 = (float)cy / l.tex_h;
-                        l.u1 = (float)(cx + cw) / l.tex_w; l.v1 = (float)(cy + chh) / l.tex_h;
-                        l.w = (float)cw;   // clip defines the displayed sub-image size
-                        l.h = (float)chh;
-                    } else {
-                        // No image yet (a format whose header we cannot peek):
-                        // remember it so the decoded size can apply the crop.
-                        l.pending_clip = kv.second;
-                    }
-                }
-            }
-        }
-        l.z = 0;   // leading id number is the authoritative z
-        return;
-    }
-    // lyprop may target a pure group layer never created by lyc — materialize
-    // it as a texture-less holder so children inherit its transform.
-    Layer g;
-    g.id = id;
-    g.visible = true;
-    g.z = 0;
-    InvalidateLayerIndex();
-    layers_.push_back(g);
-    SetProps(id, attrs);
 }
 
 void Compositor::DeleteLayer(const std::string &id) {
@@ -2787,7 +3216,6 @@ void Compositor::DeleteLayer(const std::string &id) {
 // already running: a texture decoded for the old scene must never be attached
 // to a layer of the next one (checkpoint restore rebuilds the whole layer list).
 void Compositor::DiscardPendingDecodes() {
-    if (decode_pool_.empty()) return;
     {
         std::lock_guard<std::mutex> lock(decode_mutex_);
         decode_outstanding_ -= (int)decode_jobs_.size();
@@ -2795,7 +3223,9 @@ void Compositor::DiscardPendingDecodes() {
         decode_done_.clear();
         decode_inflight_.clear();
         decode_waiters_.clear();
+        pending_decodes_.clear();
     }
+    if (decode_pool_.empty()) return;
     decode_cv_.notify_all();   // wake workers so they see the empty queue
     std::unique_lock<std::mutex> lock(decode_mutex_);
     decode_barrier_cv_.wait(lock, [this] { return decode_outstanding_ <= 0; });
@@ -2805,6 +3235,7 @@ void Compositor::DiscardPendingDecodes() {
 
 void Compositor::ReleaseGl() {
     DiscardPendingDecodes();
+    decode_mode_ready_ = false;
     shaders_.ReleaseGl();
     for(auto& mask:masks_)if(mask.second.texture)glDeleteTextures(1,&mask.second.texture);
     masks_.clear();
@@ -2821,6 +3252,7 @@ void Compositor::ReleaseGl() {
     if (last_frame_tex_) { glDeleteTextures(1, &last_frame_tex_); last_frame_tex_ = 0; }
     if (scene_fbo_) { glDeleteFramebuffers(1, &scene_fbo_); scene_fbo_ = 0; }
     if (scene_tex_) { glDeleteTextures(1, &scene_tex_); scene_tex_ = 0; }
+    scene_fbo_w_ = 0; scene_fbo_h_ = 0;
     ReleaseStageMaskGl();
     if (prog_.program) { glDeleteProgram(prog_.program); prog_.program = 0; }
     if (tprog_.program) { glDeleteProgram(tprog_.program); tprog_.program = 0; }
@@ -2835,27 +3267,33 @@ void Compositor::Shutdown() {
     {
         std::lock_guard<std::mutex> lock(decode_mutex_);
         decode_stop_ = true;
+        decode_outstanding_ -= (int)decode_jobs_.size();
         decode_jobs_.clear();
     }
     decode_cv_.notify_all();
     for (auto &worker : decode_pool_)
         if (worker.joinable()) worker.join();
     decode_pool_.clear();
+    {
+        std::lock_guard<std::mutex> lock(decode_mutex_);
+        decode_stop_ = false;
+        decode_outstanding_ = 0;
+        decode_done_.clear();
+        decode_inflight_.clear();
+        decode_waiters_.clear();
+        pending_decodes_.clear();
+    }
     decode_barrier_cv_.notify_all();
     ReleaseGl();
-    delete static_cast<stbtt_fontinfo *>(font_info_);
-    font_info_ = nullptr;
-    font_data_.clear();
-    font_path_.clear();
-    font_ready_ = false;
+    ClearFontCache();
     present_cb_ = nullptr;
 }
 
 bool Compositor::Snapshot(SnapshotImage& output) const {
     if(!gl_ready_ || !scene_fbo_ || stage_w_<1 || stage_h_<1)return false;
-    // The scene FBO may be supersampled (ARTC_RENDER_SCALE); capture it as is.
-    const int snap_w = std::max(1, (int)std::lround(stage_w_ * RenderScale()));
-    const int snap_h = std::max(1, (int)std::lround(stage_h_ * RenderScale()));
+    // The scene FBO may be supersampled (ARTC_RENDER_SCALE); capture its actual size.
+    const int snap_w = scene_fbo_w_ > 0 ? scene_fbo_w_ : std::max(1, (int)std::lround(stage_w_ * RenderScale()));
+    const int snap_h = scene_fbo_h_ > 0 ? scene_fbo_h_ : std::max(1, (int)std::lround(stage_h_ * RenderScale()));
     if (uint64_t(snap_w) * snap_h > 16777216) return false;
     SnapshotImage image;image.width=snap_w;image.height=snap_h;image.rgba.resize(size_t(snap_w)*snap_h*4);
     GLint framebuffer=0,alignment=0;
@@ -2877,8 +3315,8 @@ bool Compositor::SnapshotLayer(const std::string &id, SnapshotImage &output) con
     return false;   // GLES2 has no glGetTexImage
 #else
     if (!gl_ready_) return false;
-    for (const auto &l : layers_) {
-        if (l.id != id) continue;
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        const auto &l = layers_[found];
         if (!l.texture || l.tex_w < 1 || l.tex_h < 1) return false;
         SnapshotImage img;
         img.width = l.tex_w;
@@ -3110,6 +3548,8 @@ void Compositor::Draw() {
         glVertexAttribPointer(prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
         glEnableVertexAttribArray(prog_.a_uv);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDisableVertexAttribArray(prog_.a_pos);
+        glDisableVertexAttribArray(prog_.a_uv);
     };
     // Texture table for effect bindings: rebuilt only when a mutation bumped
     // the revision; the vector keeps its capacity so steady state is
@@ -3121,11 +3561,11 @@ void Compositor::Draw() {
         draw_textures_rev_ = revision_;
     }
     const std::vector<std::pair<std::string, uint32_t>> &textures = draw_textures_;
-    std::function<void(size_t,size_t,size_t,uint32_t,bool,float)> draw_range;
-    draw_range=[&](size_t first,size_t last,size_t depth,uint32_t target,bool top_down,float inherited) {
+    std::function<void(size_t,size_t,size_t,uint32_t,int,int,bool,float)> draw_range;
+    draw_range=[&](size_t first,size_t last,size_t depth,uint32_t target,int target_w,int target_h,bool top_down,float inherited) {
         for(size_t i=first;i<last;) {
             const auto* l=sorted[i];
-            if (std::getenv("ARTC_LAYER_TRACE") && l->id.find("bg.10.0") != std::string::npos)
+            if (LayerTraceEnabled() && l->id.find("bg.10.0") != std::string::npos)
                 Log(kLogInfo, "layer-trace: draw " + l->id + " xy=" + std::to_string(l->x) + "," +
                                   std::to_string(l->y) + " wh=" + std::to_string(l->w) + "x" +
                                   std::to_string(l->h) + " tex=" + std::to_string(l->tex_w) + "x" +
@@ -3141,14 +3581,13 @@ void Compositor::Draw() {
             }();
             if(l->effect.Active() && !skip_effects) {
                 while(next<last && IsStrictDescendant(l->id,sorted[next]->id))++next;
-                // Effect targets follow the parent's real size so a
-                // supersampled scene FBO composites 1:1 (a stage-sized capture
-                // copied only the bottom-left region of the frame).
-                const int parent_w = target == scene_fbo_ ? fbo_w : stage_w_;
-                const int parent_h = target == scene_fbo_ ? fbo_h : stage_h_;
+                // Effect targets follow the enclosing FBO's actual dimensions
+                // (including depth >= 1 nested effect groups under supersampling).
+                const int parent_w = target_w;
+                const int parent_h = target_h;
                 const auto intermediate=shaders_.Begin(depth,parent_w,parent_h,target,top_down);
                 if(intermediate) {
-                    if (std::getenv("ARTC_EFFECT_TRACE")) {
+                    if (EffectTraceEnabled()) {
                         GLint vp[4] = {0,0,0,0}; glGetIntegerv(GL_VIEWPORT, vp);
                         Log(kLogInfo, "effect-trace: after-begin depth=" + std::to_string(depth) +
                                           " target=" + std::to_string(intermediate) + " vp=" +
@@ -3156,7 +3595,7 @@ void Compositor::Draw() {
                                           " parent=" + std::to_string(parent_w) + "x" + std::to_string(parent_h));
                     }
                     draw_leaf(l,transform,transform.alpha,true);
-                    draw_range(i+1,next,depth+1,intermediate,true,transform.alpha);
+                    draw_range(i+1,next,depth+1,intermediate,parent_w,parent_h,true,transform.alpha);
                     LayerCoverage coverage;
                     const float det=transform.a*transform.d-transform.b*transform.c;
                     if(std::isfinite(det) && std::abs(det)>1e-8f) {
@@ -3184,18 +3623,10 @@ void Compositor::Draw() {
                             coverage.clip=false;
                         }
                     }
-                    // The composite in End() draws the effect texture into the
-                    // parent with the *current* viewport, which Begin() left at
-                    // the effect target's size. Reset it to the parent's first;
-                    // with a supersampled scene FBO a stage-sized viewport put
-                    // the whole frame in a 1600x900 corner.
                     glBindFramebuffer(GL_FRAMEBUFFER, target);
-                    if (target == scene_fbo_) glViewport(0, 0, fbo_w, fbo_h);
-                    else glViewport(0, 0, stage_w_, stage_h_);
+                    glViewport(0, 0, parent_w, parent_h);
                     shaders_.End(depth,l->effect,target,top_down,transform.alpha/inherited,textures,coverage,
-                                 target == scene_fbo_ ? fbo_w : stage_w_,
-                                 target == scene_fbo_ ? fbo_h : stage_h_,
-                                 stage_w_, stage_h_);
+                                 parent_w, parent_h, stage_w_, stage_h_);
                     i=next;continue;
                 }
             }
@@ -3203,7 +3634,7 @@ void Compositor::Draw() {
         }
     };
     {
-        if (std::getenv("ARTC_DRAW_TRACE")) {
+        if (DrawTraceEnabled()) {
             GLint vp[4];
             glGetIntegerv(GL_VIEWPORT, vp);
             Log(kLogInfo, "draw-trace: viewport=" + std::to_string(vp[0]) + "," +
@@ -3213,7 +3644,7 @@ void Compositor::Draw() {
         }
         // The layer table is read-only for the whole pass: memoize ancestors.
         const TransformCache transforms(*this);
-        draw_range(0,sorted.size(),0,scene_fbo_,false,1);
+        draw_range(0,sorted.size(),0,scene_fbo_,fbo_w,fbo_h,false,1);
     }
     // Device-side draw ground truth: every 300 frames dump what actually
     // rendered (drawn/total + first samples with effective rects) so layout
@@ -3260,6 +3691,8 @@ void Compositor::Draw() {
     glVertexAttribPointer(prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, screen + 2);
     glEnableVertexAttribArray(prog_.a_uv);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray(prog_.a_pos);
+    glDisableVertexAttribArray(prog_.a_uv);
     // [flip]: the composed frame is now the presentation candidate
     if (present_cb_) present_cb_();
 }
@@ -3285,6 +3718,15 @@ void Compositor::ReleaseStageMaskGl() {
 // layers. Distinct keys keep distinct masks alive until the next render.
 uint32_t Compositor::RenderStageMask(int key, const std::vector<std::string> &ids) {
     return RenderStageMask("#" + std::to_string(key), ids);
+}
+
+void Compositor::ReleaseStageMask(const std::string &key) {
+    if (!gl_ready_) return;
+    auto it = stage_masks_.find(key);
+    if (it == stage_masks_.end()) return;
+    if (it->second.fbo) glDeleteFramebuffers(1, &it->second.fbo);
+    if (it->second.texture) glDeleteTextures(1, &it->second.texture);
+    stage_masks_.erase(it);
 }
 
 void Compositor::ReleaseStageMasks(const std::string &prefix) {
@@ -3342,8 +3784,8 @@ uint32_t Compositor::RenderStageMask(const std::string &key, const std::vector<s
     glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     bool any = false;
     for (const auto &id : ids) {
-        const Layer *layer = nullptr;
-        for (const auto &l : layers_) if (l.id == id) { layer = &l; break; }
+        const uint32_t found = FindLayer(id);
+        const Layer *layer = found == kNoLayer ? nullptr : &layers_[found];
         if (!layer || !layer->texture) continue;
         const auto transform = EffectiveTransform(*layer);
         if (!transform.visible || transform.alpha <= 0) continue;
@@ -3375,6 +3817,8 @@ uint32_t Compositor::RenderStageMask(const std::string &key, const std::vector<s
             glVertexAttribPointer(prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, vertices.data() + 2);
             glEnableVertexAttribArray(prog_.a_uv);
             glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(count));
+            glDisableVertexAttribArray(prog_.a_pos);
+            glDisableVertexAttribArray(prog_.a_uv);
             any = true;
             continue;
         }
@@ -3391,6 +3835,8 @@ uint32_t Compositor::RenderStageMask(const std::string &key, const std::vector<s
         glVertexAttribPointer(prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
         glEnableVertexAttribArray(prog_.a_uv);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDisableVertexAttribArray(prog_.a_pos);
+        glDisableVertexAttribArray(prog_.a_uv);
         any = true;
     }
     glDisable(GL_BLEND);
@@ -3398,36 +3844,6 @@ uint32_t Compositor::RenderStageMask(const std::string &key, const std::vector<s
     glViewport(previous_viewport[0], previous_viewport[1], previous_viewport[2],
                previous_viewport[3]);
     return any ? target.texture : 0;
-}
-
-void Compositor::SetLayerStageMask(const std::string &id, uint32_t texture) {
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
-        if (l.effect.stage_mask == texture) return;
-        l.effect.stage_mask = texture;
-        ++revision_;
-        return;
-    }
-}
-
-void Compositor::SetLayerPaint(const std::string &id, int paint) {
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
-        if (l.effect.paint == paint) return;
-        l.effect.paint = paint;
-        ++revision_;
-        return;
-    }
-}
-
-void Compositor::SetLayerEmoteTree(const std::string &id, bool on) {
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
-        if (l.effect.emote_tree == on) return;
-        l.effect.emote_tree = on;
-        ++revision_;
-        return;
-    }
 }
 
 bool Compositor::LoadSolidImage(const std::string &id, int w, int h, uint32_t argb) {
@@ -3443,8 +3859,8 @@ bool Compositor::LoadSolidImage(const std::string &id, int w, int h, uint32_t ar
         }
         tex = CreateTexture(px.data(), w, h);
     }
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
         if (l.texture) glDeleteTextures(1, &l.texture);
         l.texture = tex;
         l.tex_w = w; l.tex_h = h;
@@ -3453,6 +3869,7 @@ bool Compositor::LoadSolidImage(const std::string &id, int w, int h, uint32_t ar
         l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
         l.source_file.clear();
         l.glyphs.clear(); l.text.clear();
+        l.pending_clip.clear();
         return true;
     }
     Layer nc;
@@ -3460,19 +3877,8 @@ bool Compositor::LoadSolidImage(const std::string &id, int w, int h, uint32_t ar
     nc.texture = tex;
     nc.tex_w = w; nc.tex_h = h;
     nc.w = (float)w; nc.h = (float)h;
-    InvalidateLayerIndex();
-    layers_.push_back(std::move(nc));
+    PushLayer(std::move(nc));
     return true;
-}
-
-bool Compositor::SetLayerAnchorCenter(const std::string &id) {
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
-        l.ax = l.tex_w * 0.5f;
-        l.ay = l.tex_h * 0.5f;
-        return true;
-    }
-    return false;
 }
 
 void Compositor::DeleteLayerExact(const std::string &id) {
@@ -3503,51 +3909,81 @@ bool Compositor::LoadImageMasked(const std::string &id, const std::string &file,
     ++revision_;
     if (!packs_) return false;
     static const char *exts[] = {"", ".png", ".jpg", ".jpeg"};
-    std::vector<uint8_t> bytes, mask;
+    std::vector<uint8_t> base_bytes, mask_bytes;
     auto read_image = [&](const std::string &name, std::vector<uint8_t> &out) {
         for (const char *e : exts)
-            if (packs_->Read(name + e, out)) return true;
+            if (packs_->Read(name + e, out) ||
+                ReadSaveFile(SavePath(save_directory_, name + e), out))
+                return true;
         return false;
     };
-    if (!read_image(file, bytes) || !read_image(mask_file, mask)) {
-        Log(kLogError, "lyc: image or mask not found: " + file);
+    if (!read_image(file, base_bytes)) {
+        Log(kLogWarn, "lyc: image not found: " + file);
         return false;
     }
-    int w = 0, h = 0, c = 0;
-    uint8_t *px = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &c, 4);
-    if (!px) return false;
-    stbi_image_free(px);
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
+    if (!read_image(mask_file, mask_bytes)) {
+        Log(kLogError, "lyc: mask not found: " + mask_file);
+        return false;
+    }
+    int bw = 0, bh = 0, bc = 0, mw = 0, mh = 0, mc = 0;
+    uint8_t *base = stbi_load_from_memory(base_bytes.data(), (int)base_bytes.size(),
+                                          &bw, &bh, &bc, 4);
+    uint8_t *mask = stbi_load_from_memory(mask_bytes.data(), (int)mask_bytes.size(),
+                                          &mw, &mh, &mc, 4);
+    if (!base || !mask || mw < 1 || mh < 1) {
+        if (base) stbi_image_free(base);
+        if (mask) stbi_image_free(mask);
+        Log(kLogError, "lyc: cannot decode mask for: " + file);
+        return false;
+    }
+    for (int y = 0; y < bh; ++y) {
+        const int my = std::min(mh - 1, (int)((int64_t)y * mh / bh));
+        for (int x = 0; x < bw; ++x) {
+            const int mx = std::min(mw - 1, (int)((int64_t)x * mw / bw));
+            uint8_t &a = base[((size_t)y * bw + x) * 4 + 3];
+            a = (uint8_t)((a * mask[((size_t)my * mw + mx) * 4 + 3]) / 255);
+        }
+    }
+    stbi_image_free(mask);
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
         l.texture = kHostTexture;
-        l.tex_w = w; l.tex_h = h;
-        l.w = (float)w; l.h = (float)h;
+        l.tex_w = bw; l.tex_h = bh;
+        l.content_x = l.content_y = 0;
+        l.glyphs.clear(); l.text.clear();
+        l.pending_clip.clear();
+        l.w = (float)bw; l.h = (float)bh;
         l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
         l.source_file = file;
+        BuildAlphaGrid(l, base, bw, bh);
+        stbi_image_free(base);
         return true;
     }
     Layer l;
     l.id = id;
     l.texture = kHostTexture;
-    l.tex_w = w; l.tex_h = h;
-    l.w = (float)w; l.h = (float)h;
+    l.tex_w = bw; l.tex_h = bh;
+    l.w = (float)bw; l.h = (float)bh;
     l.source_file = file;
-    InvalidateLayerIndex();
-    layers_.push_back(l);
+    BuildAlphaGrid(l, base, bw, bh);
+    stbi_image_free(base);
+    PushLayer(std::move(l));
     return true;
 }
 
 bool Compositor::LoadSolidImage(const std::string &id, int w, int h, uint32_t) {
     if (w < 1 || h < 1) return false;
     ++revision_;
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
         l.texture = kHostTexture;
         l.tex_w = w; l.tex_h = h;
+        l.content_x = l.content_y = 0;
         l.w = (float)w; l.h = (float)h;
         l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
         l.source_file.clear();
         l.glyphs.clear(); l.text.clear();
+        l.pending_clip.clear();
         return true;
     }
     Layer nc;
@@ -3555,19 +3991,8 @@ bool Compositor::LoadSolidImage(const std::string &id, int w, int h, uint32_t) {
     nc.texture = kHostTexture;
     nc.tex_w = w; nc.tex_h = h;
     nc.w = (float)w; nc.h = (float)h;
-    InvalidateLayerIndex();
-    layers_.push_back(std::move(nc));
+    PushLayer(std::move(nc));
     return true;
-}
-
-bool Compositor::SetLayerAnchorCenter(const std::string &id) {
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
-        l.ax = l.tex_w * 0.5f;
-        l.ay = l.tex_h * 0.5f;
-        return true;
-    }
-    return false;
 }
 
 void Compositor::DeleteLayerExact(const std::string &id) {
@@ -3582,14 +4007,17 @@ void Compositor::DeleteLayerExact(const std::string &id) {
 }
 
 bool Compositor::SetPixels(const std::string& id, const uint8_t* rgba, int width, int height) {
-    if(!rgba || width<=0 || height<=0) return false;
+    if(!rgba || width<=0 || height<=0 || width>8192 || height>8192) return false;
     SetProps(id,{});
-    for(auto& l:layers_) if(l.id==id) {
+    if(const uint32_t found=FindLayer(id);found!=kNoLayer) {
+        auto& l=layers_[found];
         if(!l.texture || l.w==l.tex_w) l.w=width;
         if(!l.texture || l.h==l.tex_h) l.h=height;
         l.texture=kHostTexture; l.tex_w=width; l.tex_h=height;
         l.source_file.clear();
-        l.glyphs.clear(); l.text.clear(); return true;
+        l.glyphs.clear(); l.text.clear(); l.content_x=l.content_y=0;
+        l.u0=l.v0=0; l.u1=l.v1=1;
+        return true;
     }
     return false;
 }
@@ -3602,7 +4030,9 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
     std::string resolved;
     for (const char *ext : kExtensions) {
         resolved = file + ext;
-        if (packs_->Read(resolved, bytes)) break;
+        if (packs_->Read(resolved, bytes) ||
+            ReadSaveFile(SavePath(save_directory_, resolved), bytes))
+            break;
     }
     if (bytes.empty()) {
         Log(kLogWarn, "lyc: image not found: " + file);
@@ -3615,17 +4045,19 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
         Log(kLogWarn, "lyc: decode failed: " + file);
         return false;
     }
-    stbi_image_free(pixels);
-    for (auto &l : layers_) {
-        if (l.id == id) {
-            l.source_file = file;
-            l.texture = kHostTexture;
-            l.tex_w = w; l.tex_h = h;
-            l.content_x = l.content_y = 0;
-            l.w = (float)w; l.h = (float)h;
-            l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
-            return true;
-        }
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
+        l.source_file = file;
+        l.texture = kHostTexture;
+        l.tex_w = w; l.tex_h = h;
+        l.content_x = l.content_y = 0;
+        l.glyphs.clear(); l.text.clear();
+        l.pending_clip.clear();
+        l.w = (float)w; l.h = (float)h;
+        l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
+        BuildAlphaGrid(l, pixels, w, h);
+        stbi_image_free(pixels);
+        return true;
     }
     Layer l;
     l.id = id;
@@ -3634,84 +4066,10 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
     l.tex_w = w; l.tex_h = h;
     l.w = (float)w; l.h = (float)h;
     l.z = 0;
-    InvalidateLayerIndex();
-    layers_.push_back(l);
+    BuildAlphaGrid(l, pixels, w, h);
+    stbi_image_free(pixels);
+    PushLayer(std::move(l));
     return true;
-}
-void Compositor::SetProps(const std::string &id,
-                          const std::map<std::string, std::string> &attrs) {
-    ++revision_;
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
-        l.effect.Set(attrs);
-        if(attrs.count("rotate") || attrs.count("xscale") || attrs.count("yscale") ||
-           attrs.count("zoom") || attrs.count("reversex") || attrs.count("reversey"))l.affine=false;
-        if (const auto zoom=attrs.find("zoom"); zoom!=attrs.end())
-            l.sx=l.sy=ToF(zoom->second,100)/100.f;
-        for (const auto &kv : attrs) {
-            if (kv.first == "x" || kv.first == "left") { l.x = ToF(kv.second); l.own_pos = true; }
-            else if (kv.first == "y" || kv.first == "top") { l.y = ToF(kv.second); l.own_pos = true; }
-            else if (kv.first == "w") { l.w = ToF(kv.second); }
-            else if (kv.first == "h") l.h = ToF(kv.second);
-            else if (kv.first == "alpha") {
-                const float a = ToF(kv.second, 255);
-                l.alpha = std::clamp(a / 255.0f, 0.0f, 1.0f);
-            }
-            else if (kv.first == "rotate") l.rotate = ToF(kv.second);
-            else if (kv.first == "reversex") l.reverse_x = ToF(kv.second)!=0;
-            else if (kv.first == "reversey") l.reverse_y = ToF(kv.second)!=0;
-            else if (kv.first == "anchorx") l.ax = ToF(kv.second);
-            else if (kv.first == "xscale") { const float v = ToF(kv.second, 100); l.sx = v / 100.0f; }
-            else if (kv.first == "yscale") { const float v = ToF(kv.second, 100); l.sy = v / 100.0f; }
-            else if (kv.first == "ownpos") l.own_pos = true;
-            else if (kv.first == "anchory") l.ay = ToF(kv.second);
-            else if (kv.first == "visible") l.visible = (kv.second != "0");
-            else if (kv.first == "z") l.z = ToI(kv.second);
-            else if (kv.first == "draggable") l.draggable = (kv.second != "0");
-            else if (kv.first == "dragarea") {
-                if (std::sscanf(kv.second.c_str(), "%f,%f,%f,%f",
-                                &l.drag_l, &l.drag_t, &l.drag_r, &l.drag_b) == 4) {
-                    l.has_dragarea = true;
-                }
-            }
-            else if (kv.first == "clip") {
-                // Same contract as the GL path: four comma-separated floats,
-                // no render-mode gate (0x140114c0f).
-                float cx = 0, cy = 0, cw = 0, chh = 0;
-                const char *cs = kv.second.c_str();
-                char *ce = nullptr;
-                bool parsed = true;
-                float vals[4];
-                for (int k = 0; k < 4; ++k) {
-                    vals[k] = std::strtof(cs, &ce);
-                    if (ce == cs) { parsed = false; break; }
-                    cs = ce;
-                    if (k < 3) {
-                        if (*cs != ',') { parsed = false; break; }
-                        ++cs;
-                    }
-                }
-                if (parsed && *cs != '\0') parsed = false;
-                if (parsed) { cx = vals[0]; cy = vals[1]; cw = vals[2]; chh = vals[3]; }
-                if (parsed && cw > 0 && chh > 0 && l.tex_w > 0 && l.tex_h > 0) {
-                    l.u0 = (float)cx / l.tex_w;      l.v0 = (float)cy / l.tex_h;
-                    l.u1 = (float)(cx + cw) / l.tex_w; l.v1 = (float)(cy + chh) / l.tex_h;
-                    l.w = (float)cw;
-                    l.h = (float)chh;
-                }
-            }
-        }
-        l.z = 0;
-        return;
-    }
-    // texture-less ghost layer for pure transform holders
-    Layer g;
-    g.id = id;
-    g.visible = true;
-    g.z = 0;
-    InvalidateLayerIndex();
-    layers_.push_back(g);
-    SetProps(id, attrs);
 }
 void Compositor::DeleteLayer(const std::string &id) {
     ++revision_;
@@ -3734,8 +4092,23 @@ void Compositor::DeleteLayer(const std::string &id) {
         }
     }
 }
+void Compositor::ClearFontCache() {
+    font_cache_.clear();
+    font_info_ = nullptr;
+    font_path_.clear();
+    font_ready_ = false;
+}
+const Compositor::CachedFont *Compositor::LoadFontCached(const std::string &file) {
+    if (file.empty()) return nullptr;
+    if (auto it = font_cache_.find(file); it != font_cache_.end()) return &it->second;
+    CachedFont entry;
+    entry.generation = next_font_generation_++;
+    return &font_cache_.emplace(file, std::move(entry)).first->second;
+}
 bool Compositor::LoadFont(const std::string &file) {
     Log(kLogInfo, "font (host, no raster): " + file);
+    if (const CachedFont *cf = LoadFontCached(file))
+        font_generation_ = cf->generation;
     font_path_ = file;
     font_ready_ = true;
     return true;
@@ -3744,8 +4117,34 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
                          float size, uint32_t color, float wrapWidth,
                          const std::map<std::string, std::string>& style,
                          const std::vector<TextRuby>& ruby) {
+    return SetText(id, text, size, color, wrapWidth, style, ruby, {});
+}
+bool Compositor::SetText(const std::string &id, const std::string &text,
+                         float size, uint32_t color, float wrapWidth,
+                         const std::map<std::string, std::string>& style,
+                         const std::vector<TextRuby>& ruby,
+                         const std::vector<TextSpan>& spans) {
+    (void)spans;
     ++revision_;
-    if (text.empty()) return false;
+    if (text.empty()) {
+        const auto &ix = IdIndex();
+        for (uint32_t f = FindLayer(id); f != kNoLayer; f = ix.next_same[f]) {
+            auto &l = layers_[f];
+            l.glyphs.clear(); l.text.clear();
+            l.text_size = 0; l.text_color = 0; l.text_wrap_width = 0;
+            l.text_style.clear(); l.text_ruby.clear();
+            l.text_pen_x = l.text_pen_y = 0;
+            l.texture = 0;
+            l.tex_w = l.tex_h = 0;
+            l.w = l.h = 0;
+        }
+        return true;
+    }
+    size = std::clamp(size, 1.0f, 256.0f);
+    const auto number = [&](const char* name, float fallback) {
+        const auto it = style.find(name);
+        return it == style.end() ? fallback : static_cast<float>(std::atof(it->second.c_str()));
+    };
     const auto save_style = [&](Layer& layer) {
         layer.text = text;
         layer.text_size = size;
@@ -3754,69 +4153,45 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
         layer.text_style = style;
         layer.text_ruby = ruby;
     };
-    (void)color;   // host mock ignores the baked-in color (no rasterization)
-    (void)wrapWidth;
     // fake-texture message layer: width ~ proportional to glyph count
     const int tw = std::max(1, static_cast<int>(size * text.size()));
     const int th = std::max(1, static_cast<int>(size * 1.5f));
-    for (auto &l : layers_) {
-        if (l.id == id) {
-            l.texture = kHostTexture;
-            l.tex_w = tw; l.tex_h = th;
-            l.w = (float)tw; l.h = (float)th;
-            l.text_pen_x = (float)tw; l.text_pen_y = 0;
-            save_style(l);
-            Log(kLogInfo, "SetText: replaced " + id + " " + std::to_string(tw) + "x" +
-                              std::to_string(th) + " '" + text.substr(0, 24) + "'");
-            return true;
-        }
+    if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+        auto &l = layers_[found];
+        l.texture = kHostTexture;
+        l.tex_w = tw; l.tex_h = th;
+        l.w = (float)tw; l.h = (float)th;
+        l.content_x = number("left", 0);
+        l.content_y = number("top", 0);
+        l.text_pen_x = (float)tw; l.text_pen_y = 0;
+        save_style(l);
+        Log(kLogInfo, "SetText: replaced " + id + " " + std::to_string(tw) + "x" +
+                          std::to_string(th) + " '" + text.substr(0, 24) + "'");
+        return true;
     }
     Layer l;
     l.id = id;
     l.texture = kHostTexture;
     l.tex_w = tw; l.tex_h = th;
     l.w = (float)tw; l.h = (float)th;
+    l.content_x = number("left", 0);
+    l.content_y = number("top", 0);
     l.text_pen_x = (float)tw; l.text_pen_y = 0;
     save_style(l);
     l.x = 40.0f;
     l.y = (float)stage_h_ - (float)th - 60.0f;
     l.z = 100;
-    InvalidateLayerIndex();
-    layers_.push_back(l);
+    PushLayer(std::move(l));
     Log(kLogInfo, "SetText: " + id + " " + std::to_string(tw) + "x" +
                       std::to_string(th) + " '" + text.substr(0, 24) + "'");
     return true;
 }
-void Compositor::Shutdown() { InvalidateLayerIndex(); layers_.clear(); present_cb_ = nullptr; }
+void Compositor::Shutdown() { InvalidateLayerIndex(); layers_.clear(); ClearFontCache(); present_cb_ = nullptr; }
 void Compositor::ReleaseGl() { ++revision_; InvalidateLayerIndex(); layers_.clear(); tweens_.clear(); tween_set_.clear(); collecting_tweens_ = false; trans_active_ = false; gl_ready_ = false; }
 uint32_t Compositor::RenderStageMask(const std::string &, const std::vector<std::string> &) { return 0; }
 uint32_t Compositor::RenderStageMask(int, const std::vector<std::string> &) { return 0; }
+void Compositor::ReleaseStageMask(const std::string &) {}
 void Compositor::ReleaseStageMasks(const std::string &) {}
-void Compositor::SetLayerStageMask(const std::string &id, uint32_t texture) {
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
-        l.effect.stage_mask = texture;
-        ++revision_;
-        return;
-    }
-}
-void Compositor::SetLayerPaint(const std::string &id, int paint) {
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
-        l.effect.paint = paint;
-        ++revision_;
-        return;
-    }
-}
-void Compositor::SetLayerEmoteTree(const std::string &id, bool on) {
-    for (auto &l : layers_) {
-        if (l.id != id) continue;
-        if (l.effect.emote_tree == on) return;
-        l.effect.emote_tree = on;
-        ++revision_;
-        return;
-    }
-}
 void Compositor::CaptureFrame() {}
 bool Compositor::Snapshot(SnapshotImage&) const {return false;}
 bool Compositor::SnapshotLayer(const std::string&, SnapshotImage&) const {return false;}
@@ -3827,19 +4202,9 @@ bool Compositor::BeginTransition(double now_ms, int time_ms, const std::vector<u
     trans_start_ms_ = now_ms; trans_time_ms_ = time_ms; trans_active_ = true; ++revision_;
     return true;
 }
-
-void Compositor::DiscardTransitionFrame() {
-    trans_active_ = false;
-    trans_have_frame_ = false;
-    trans_start_ms_ = 0;
-    trans_time_ms_ = 0;
-    ++revision_;
-}
 void Compositor::Draw() {}
 void Compositor::FlushPendingDecodes() {}
 void Compositor::DumpLayers(const char*) const {}
-void Compositor::SetVideoSource(const std::string&, const std::string&, bool) {}
-void Compositor::SetVideoCompanion(const std::string&) {}
 void Compositor::Init(int stage_w, int stage_h) {
     stage_w_ = stage_w;
     stage_h_ = stage_h;
@@ -3944,35 +4309,21 @@ bool Compositor::CaptureScene(std::vector<SavedCommand>& output, std::string& er
             return CheckpointError(error, "mesh or E-mote scene state is unsupported");
         }
         if (layer.video_companion) continue;  // full-screen video layout helper
-        if (layer.texture && layer.source_file.empty() && layer.text.empty()) {
+        if (!layer.video_file.empty() && layer.source_file.empty() && layer.text.empty()) {
             // Decoded [video] layers have no file-backed image of their own:
             // re-issue the tag so the restored scene restarts the clip.
-            if (layer.video_file.empty()) {
-                return CheckpointError(error, "pixel-only scene layer is unsupported: id=" + layer.id +
-                                              " tex=" + std::to_string(layer.tex_w) + "x" +
-                                              std::to_string(layer.tex_h));
-            }
             next.push_back({"video", {{"id", layer.id},
                                       {"file", layer.video_file},
                                       {"loop", layer.video_loop ? "1" : "0"}}});
+        } else if (layer.texture && layer.source_file.empty() && layer.text.empty()) {
+            return CheckpointError(error, "pixel-only scene layer is unsupported: id=" + layer.id +
+                                          " tex=" + std::to_string(layer.tex_w) + "x" +
+                                          std::to_string(layer.tex_h));
         }
         if (!layer.source_file.empty()) {
             next.push_back({"lyc", {{"id", layer.id}, {"file", layer.source_file}}});
         }
 
-        if (!layer.text.empty() && !font_path_.empty()) {
-            // Text layers carry rasterized glyphs, not a file: store the font
-            // style plus the exact string so RestoreScene can rebuild them.
-            SavedCommand font{"font", layer.text_style};
-            font.attrs["id"] = layer.id;
-            font.attrs["face"] = font_path_;
-            font.attrs["size"] = CheckpointFloat(layer.text_size);
-            font.attrs["color"] = std::to_string(layer.text_color);
-            next.push_back(std::move(font));
-            next.push_back({"print", {{"id", layer.id},
-                                      {"data", layer.text},
-                                      {"width", CheckpointFloat(layer.text_wrap_width)}}});
-        }
         SavedCommand props{"lyprop", layer.effect.parameters};
         auto& attrs = props.attrs;
         attrs["id"] = layer.id;
@@ -4180,16 +4531,17 @@ bool Compositor::RestoreScene(const std::vector<SavedCommand>& scene, std::strin
             if (!LoadImage(id, command.attrs.at("file"))) {
                 return CheckpointError(error, "failed to restore scene image");
             }
+        } else if (command.name == "video") {
+            SetProps(id, {});
+            SetVideoSource(id, command.attrs.at("file"), command.attrs.at("loop") == "1");
         } else if (command.name == "lyprop") {
             SetProps(id, command.attrs);
         } else if (command.name == "chgmsg") {
             SetMessageLayered(id, command.attrs.at("layered") != "0");
         } else if (command.name == "font") {
-#if defined(ARTC_HAS_GLES)
             if (!LoadFont(command.attrs.at("face"))) {
                 return CheckpointError(error, "failed to restore scene font");
             }
-#endif
             text_style = command.attrs;
         } else if (command.name == "print") {
             const float size = std::stof(text_style.at("size"));

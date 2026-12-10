@@ -58,11 +58,20 @@ public:
         int w = 0, h = 0;          // cell size incl. outline padding
         int xoff = 0, yoff = 0;    // stbtt glyph offset within the cell
     };
+    struct DirtyRect {
+        int x = 0, y = 0, w = 0, h = 0;
+        bool Empty() const { return w <= 0 || h <= 0; }
+    };
     struct Page {
         static constexpr int kWidth = 1024, kHeight = 1024;
         std::vector<uint8_t> pixels;   // kWidth*kHeight*4 RGBA, CPU copy
         uint64_t generation = 0;       // bumped on every placement
         int cursor_x = 1, cursor_y = 1, row_h = 0;
+        int dirty_x0 = kWidth, dirty_y0 = kHeight, dirty_x1 = 0, dirty_y1 = 0;
+        DirtyRect Dirty() const {
+            if (dirty_x1 <= dirty_x0 || dirty_y1 <= dirty_y0) return {};
+            return {dirty_x0, dirty_y0, dirty_x1 - dirty_x0, dirty_y1 - dirty_y0};
+        }
     };
 
     // Returns the cell for the key, rasterizing + packing on a miss.
@@ -72,6 +81,7 @@ public:
     const Entry *Lookup(const stbtt_fontinfo *info, const Key &key);
 
     const std::vector<Page> &Pages() const { return pages_; }
+    void ClearDirty(size_t page);
     // True when the last Lookup triggered the page-watermark eviction.
     // Entry copies held before it (layer glyphs, uploaded textures) are
     // stale: callers must drop them and re-resolve.
