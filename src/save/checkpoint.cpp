@@ -173,6 +173,20 @@ struct Reader {
         std::memcpy(&value, &bits, sizeof(value));
         return std::isfinite(value) || Fail(error, "non-finite checkpoint number");
     }
+    bool Float(float& value) {
+        double encoded = 0;
+        if (!Double(encoded)) return false;
+        constexpr double kMaxFloat = static_cast<double>(std::numeric_limits<float>::max());
+        if (encoded < -kMaxFloat || encoded > kMaxFloat) {
+            return Fail(error, "checkpoint float out of range");
+        }
+        const float narrowed = static_cast<float>(encoded);
+        if (!std::isfinite(narrowed)) {
+            return Fail(error, "non-finite checkpoint float");
+        }
+        value = narrowed;
+        return true;
+    }
     bool Count(uint32_t& value) {
         if (!U32(value)) return false;
         return value <= kMaxItems || Fail(error, "too many checkpoint entries");
@@ -321,19 +335,18 @@ bool GetBacklog(Reader& in, CheckpointBacklog& backlog) {
         !in.Bool(backlog.include_font) || !in.Bool(backlog.allow)) return false;
     uint32_t count = 0;
     if (!in.Count(count)) return false;
+    // Each serialized page is at least 4*8 (rect) + 4 (ann) + 4 (text) +
+    // 8 (offset) + 4 (font attr count) = 52 bytes.
+    if (count > (in.end - in.pos) / 52) return Fail(in.error, "truncated checkpoint");
     backlog.pages.clear();
     backlog.pages.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
         CheckpointBacklogPage page;
         for (float& value : page.rect) {
-            double encoded = 0;
-            if (!in.Double(encoded)) return false;
-            value = static_cast<float>(encoded);
+            if (!in.Float(value)) return false;
         }
         if (!in.String(page.annotation) || !in.String(page.text)) return false;
-        double offset = 0;
-        if (!in.Double(offset)) return false;
-        page.offset = static_cast<float>(offset);
+        if (!in.Float(page.offset)) return false;
         uint32_t attrs = 0;
         if (!in.Count(attrs)) return false;
         for (uint32_t a = 0; a < attrs; ++a) {

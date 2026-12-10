@@ -9,7 +9,59 @@
 #include <unistd.h>
 #include <cerrno>
 namespace artc {
-namespace {constexpr size_t max_bytes=64*1024*1024;}
+namespace {
+constexpr size_t max_bytes=64*1024*1024;
+constexpr int max_symlink_hops=16;
+
+// Resolve all existing components AND any dangling symlinks (intermediate or
+// leaf) so a symlink pointing outside `base` — even to a non-existent target —
+// can never escape the save directory.
+bool ResolveTargetPath(const std::filesystem::path& input,
+                       std::filesystem::path& resolved) {
+    namespace fs = std::filesystem;
+    fs::path cur = input;
+    for (int hop = 0; hop <= max_symlink_hops; ++hop) {
+        std::error_code ec;
+        cur = fs::weakly_canonical(cur, ec);
+        if (ec) return false;
+
+        bool followed = false;
+        fs::path prefix;
+        for (auto it = cur.begin(); it != cur.end(); ++it) {
+            prefix /= *it;
+            std::error_code st_ec;
+            const auto st = fs::symlink_status(prefix, st_ec);
+            if (st_ec) {
+                if (st_ec == std::errc::no_such_file_or_directory ||
+                    st_ec == std::errc::not_a_directory) {
+                    break;
+                }
+                return false;
+            }
+            if (fs::is_symlink(st)) {
+                if (hop == max_symlink_hops) return false;
+                std::error_code lnk_ec;
+                const fs::path link_target = fs::read_symlink(prefix, lnk_ec);
+                if (lnk_ec) return false;
+                fs::path next = link_target.is_absolute()
+                                    ? link_target
+                                    : prefix.parent_path() / link_target;
+                for (auto tail = std::next(it); tail != cur.end(); ++tail) {
+                    next /= *tail;
+                }
+                cur = std::move(next);
+                followed = true;
+                break;
+            }
+        }
+        if (!followed) {
+            resolved = std::move(cur);
+            return true;
+        }
+    }
+    return false;
+}
+}
 std::string SavePath(const std::string& directory,const std::string& file) {
     if(directory.empty()||file.empty())return {};
     // Resolve symlinks in the base so a chain directory whose savedata/ is a
@@ -18,25 +70,19 @@ std::string SavePath(const std::string& directory,const std::string& file) {
     auto base=std::filesystem::weakly_canonical(std::filesystem::path(directory),canon);
     if(canon) base=std::filesystem::path(directory).lexically_normal();
     const std::filesystem::path given(file);
-    if(given.is_absolute()) {
-        // Titles such as HENPRI build slot paths as "<absolute savedata>/x.dat".
-        // Accept them only when they already point inside the save directory.
-        std::error_code canon_file;
-        auto target=std::filesystem::weakly_canonical(given,canon_file);
-        if(canon_file) target=given.lexically_normal();
-        const auto relative=target.lexically_relative(base);
-        if(relative.empty() || relative=="." || *relative.begin()=="..")return {};
-        return target.string();
-    }
-    const auto path=(base/given).lexically_normal();
-    const auto relative=path.lexically_relative(base);
+    const std::filesystem::path candidate = given.is_absolute() ? given : (base / given);
+    std::filesystem::path target;
+    if(!ResolveTargetPath(candidate,target)) return {};
+    const auto relative=target.lexically_relative(base);
     if(relative.empty() || relative=="." || *relative.begin()=="..")return {};
-    return path.string();
+    return target.string();
 }
 bool ReadSaveFile(const std::string& path,std::vector<uint8_t>& out) {
     std::ifstream in(path,std::ios::binary|std::ios::ate);
-    if(!in || in.tellg()<0 || in.tellg()>max_bytes)return false;
-    std::vector<uint8_t> next(static_cast<size_t>(in.tellg()));in.seekg(0);
+    if(!in)return false;
+    const auto size=in.tellg();
+    if(size<0 || static_cast<size_t>(size)>max_bytes)return false;
+    std::vector<uint8_t> next(static_cast<size_t>(size));in.seekg(0);
     if(!next.empty() && !in.read(reinterpret_cast<char*>(next.data()),next.size()))return false;
     out=std::move(next);return true;
 }
