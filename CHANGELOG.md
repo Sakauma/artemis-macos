@@ -43,7 +43,7 @@
 - 新存档写为 `BOWS` 并内嵌 `ARCV` v2 检查点；修复读档后脚本位置、调用栈、表情与按钮事件恢复问题（8 组存档 SSIM `1.000000`）。
 - 修复脚本条件跳转、字体串色、裁切、透明度命中、动画补间、音量与影片回调；新增 8 帧固定时钟基线、存读档往返与输入巡检工具。
 
-详细记录见[《HENPRI》实测记录](docs/henpri-status.md)与[旧版更新记录](https://github.com/Sakauma/henpri-macos/blob/22af589c544725bda4961e634b578c15ad369204/CHANGELOG.md)。
+详细记录见[《HENPRI》实测记录](docs/henpri-status.md)与[旧版更新记录](https://github.com/Sakauma/artemis-macos/blob/22af589c544725bda4961e634b578c15ad369204/CHANGELOG.md)。
 
 ---
 

@@ -129,7 +129,7 @@ JNI 实现在 [jni_bridge.cpp](../src/jni/jni_bridge.cpp)。`OnReadyPlayAssetDel
 
 ### 设备测试
 
-Android 构建与导出检查通过，当前尚无设备游玩记录。`EmulateKeyEvent`、`OnFinishVideo` 仍是日志处理，`ExecuteTag` 使用 DebugBridge 会话。[原宿主接入记录](https://github.com/Sakauma/henpri-macos/blob/22af589/docs/embedding.md)保留了 Tyranor-Next 的加载路径、方法签名与音频桥细节。
+Android 构建与导出检查通过，当前尚无设备游玩记录。`EmulateKeyEvent`、`OnFinishVideo` 仍是日志处理，`ExecuteTag` 使用 DebugBridge 会话。[原宿主接入记录](https://github.com/Sakauma/artemis-macos/blob/22af589/docs/embedding.md)保留了 Tyranor-Next 的加载路径、方法签名与音频桥细节。
 
 <a id="reproducible-checks"></a>
 

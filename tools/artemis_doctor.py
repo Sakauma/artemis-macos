@@ -3,7 +3,7 @@
 
 Scans any Windows Artemis Engine game directory (or standalone `.pfs` archive
 and its `.000`–`.999` patch chain + loose-file overrides) in pure Python 3
-stdlib to assess macOS portability with this clean-room Artemis runtime.
+stdlib to assess macOS portability with this native Artemis runtime.
 
 Checks performed:
   1. Archive & Pack Chain   — PF6 / PF8 / loose-only discovery, patch chain,
@@ -1916,7 +1916,7 @@ def run_check_emote(vfs: ArtemisVfs) -> dict[str, Any]:
                 f"{', '.join(unsupported_files[:3])}"
             )
         warnings.append(
-            f"Active E-mote assets ({count} file(s)); clean-room runtime supports PSB v2-v4/mdf/lzfs "
+            f"Active E-mote assets ({count} file(s)); runtime supports PSB v2-v4/mdf/lzfs "
             f"(advanced unsupported channels degrade gracefully — see docs/emote-driver-contract.md "
             f"& src/render/emote_features.h)"
         )

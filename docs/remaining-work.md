@@ -16,7 +16,7 @@
 1. **更多作品实测与额外 `e:tag` 动词**：
    - 运行时目前已实现 130+ 核心 Artemis 标签与 Lua 桥接，但不同发行年份或引擎小版本的作品可能调用尚未实现的冷门标签或 `e:*` 方法。移植前请先运行 `python3 tools/artemis_doctor.py <game-dir>` 检查覆盖率。
 2. **E-mote 高级特性（`src/render/emote_features.h`）**：
-   - 净室 E-mote（`.psb`/`.mmo`）运行时已内置，但仍跟踪少数未实现的高级特性：`meshCombine.fallback`、`meshCombine.fallback.runtime`、`timeline.openEnded`，以及物理外力桩 `setOuterForce` / `setOuterRot`。遇到这些特性时引擎会记录日志并降级跳过，而非崩溃。
+   - 内置 E-mote（`.psb`/`.mmo`）运行时已支持核心特性，但仍跟踪少数未实现的高级特性：`meshCombine.fallback`、`meshCombine.fallback.runtime`、`timeline.openEnded`，以及物理外力桩 `setOuterForce` / `setOuterRot`。遇到这些特性时引擎会记录日志并降级跳过，而非崩溃。
 3. **DX11 HLSL（SM4/SM5）与 `.rft` 光栅字体**：
    - `src/render/hlsl_glsl.cpp` 目前翻译 D3D9 风格着色器（`pc/*.hlsl`，引擎通过 `s.windowsfeaturelevel="10.0"` 引导脚本选用该路径）；若某作品仅提供 DX11 语法（`cbuffer`、`Texture2D.Sample`）或依赖 `rft3` 光栅外字，仍需补充翻译器与字体加载器。
 4. **第三方原生 DLL 与加密/DRM**：

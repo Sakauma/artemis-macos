@@ -34,8 +34,8 @@ brew install cmake pkgconf ffmpeg
 获取源码并编译 Apple Silicon（arm64）原生播放器：
 
 ```sh
-git clone https://github.com/Sakauma/henpri-macos.git
-cd henpri-macos
+git clone https://github.com/Sakauma/artemis-macos.git
+cd artemis-macos
 bash tools/build-macos.sh
 ```
 

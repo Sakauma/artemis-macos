@@ -9,7 +9,7 @@
 
 ## 2026-12-10（`4f4bd60` — 原版 Windows 100% 对齐与功耗优化）
 
-本次升级以 `HENPRI.exe` 与 `iarsys64.dll` 净室逆向基线为对照，完成全部关键差异修复并实测通过：
+本次升级以 `HENPRI.exe` 与 `iarsys64.dll` 逆向分析基线为对照，完成全部关键差异修复并实测通过：
 
 - **未修改 Windows v1.0.2 原版直接启动**：直接挂载未修改的 Windows `pf6` 封包及非连续补丁链（`.000, .010..014, .020, .060, .061`），支持 `000..999` 补丁扫描与散文件优先覆盖；无需重命名补丁或修改 `system.ini` / `first.iet`，默认按 `[WINDOWS] 1600×900` 舞台启动。
 - **Retina 超采样与图形渲染对齐**：
@@ -51,4 +51,4 @@
 - 从槽 03 读档，存入槽 09，退出后重新读回：指定帧的 SHA-256 相同。
 - 默认、HEADLESS/NULL、ASan 三组回归各通过 36 项；CGL 回归通过。
 
-[存档测试的详细记录](notes/vm-save-semantics.md#4-验证2026-12-03) · [画面采样脚本](../tools/ab_check.sh) · [CI](https://github.com/Sakauma/henpri-macos/actions)
+[存档测试的详细记录](notes/vm-save-semantics.md#4-验证2026-12-03) · [画面采样脚本](../tools/ab_check.sh) · [CI](https://github.com/Sakauma/artemis-macos/actions)
