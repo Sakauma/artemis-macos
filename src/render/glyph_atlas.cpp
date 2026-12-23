@@ -3,7 +3,7 @@
 // compiled for every target (the cache itself is GL-free and regression-
 // tested without a context), so the rasterizer follows it here.
 #define STB_TRUETYPE_IMPLEMENTATION
-#include "render/stb_truetype.h"
+#include "stb/stb_truetype.h"
 
 #include <algorithm>
 #include <cmath>

@@ -256,9 +256,20 @@ public:
     void SetStopHandler(std::function<void(const std::string &tag)> cb) {
         stop_handler_ = std::move(cb);
     }
-    // [callnative module=… method=… param=… result=…] — optional host bridge
-    // for desktop window-toolkit helpers (e.g. iarsys64.dll on Windows/macOS).
-    // When unset, TagCallNative preserves the default "" response.
+    // [callnative module=… method=… param=… result=…] — modular per-DLL
+    // registry (case-insensitive normalized basename; optional `.dll` suffix
+    // tolerated on lookup). Hosts register built-in desktop bridges such as
+    // iarsys64.dll via RegisterNativeModule / RegisterBuiltinIarsysModule.
+    // SetNativeCallHandler remains as a catch-all fallback for legacy callers;
+    // when neither matches, TagCallNative warns once per unknown DLL and
+    // stores "".
+    using NativeModuleHandler = std::function<std::string(
+        const std::string &method, const std::string &param)>;
+    void RegisterNativeModule(const std::string &dll_name,
+                              NativeModuleHandler handler);
+    void UnregisterNativeModule(const std::string &dll_name);
+    bool HasNativeModule(const std::string &dll_name) const;
+
     using NativeCallHandler = std::function<std::string(
         const std::string &module, const std::string &method, const std::string &param)>;
     void SetNativeCallHandler(NativeCallHandler cb) {
@@ -951,8 +962,10 @@ private:
     std::function<void(const std::string &)> browser_handler_;  // [openbrowser]
     std::function<void(const std::string &)> window_command_handler_;
     std::function<std::string(const std::string &)> window_state_handler_;
+    const NativeModuleHandler *FindNativeModule(const std::string &dll_name) const;
+    std::map<std::string, NativeModuleHandler> native_modules_;
     NativeCallHandler native_call_handler_;
-    std::set<std::string> callnative_seen_;   // module!method already reported
+    std::set<std::string> callnative_seen_;   // unknown DLLs already warned
     int autosave_state_ = 0;                  // [autosave allow=0|1|2]
     bool skip_allowed_ = true;                // [skip allow=0|1] (default on)
     bool skip_mode_ = false;                  // command skip engaged

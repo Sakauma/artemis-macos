@@ -265,7 +265,10 @@ if(TARGET artemis-mac)
 endif()
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/artemis-runtime
-        FILES_MATCHING PATTERN "*.h")
+        FILES_MATCHING
+        PATTERN "*.h"
+        PATTERN "stb_*.h" EXCLUDE
+        PATTERN "host" EXCLUDE)
 # The vendored Lua headers ship too: embedders that drive scripts directly
 # need lua.h next to the engine headers.
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua-5.1.5/src/

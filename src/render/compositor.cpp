@@ -17,8 +17,8 @@
 #include "render/gles2_headers.h"
 #include "render/shader_compat.h"
 #define STB_IMAGE_IMPLEMENTATION
-#include "render/stb_image.h"
-#include "render/stb_truetype.h"   // implementations live in glyph_atlas.cpp
+#include "stb/stb_image.h"
+#include "stb/stb_truetype.h"   // implementations live in glyph_atlas.cpp
 #endif
 
 #include <algorithm>
@@ -3949,7 +3949,7 @@ void Compositor::DeleteLayerExact(const std::string &id) {
       // so `artc drive` can trace and click real UI without a GPU.
 
 #define STB_IMAGE_IMPLEMENTATION
-#include "stb_image.h"
+#include "stb/stb_image.h"
 
 bool Compositor::InitGl() { return false; }
 // A non-zero fake handle keeps Layer::texture a valid "has pixels" flag for

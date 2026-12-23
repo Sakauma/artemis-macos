@@ -166,7 +166,7 @@ add_test(NAME runtime_state_regressions COMMAND runtime_state_regressions)
 
 add_executable(glyph_atlas_regressions glyph_atlas_regressions.cpp)
 target_include_directories(glyph_atlas_regressions PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/render)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
 target_compile_definitions(glyph_atlas_regressions PRIVATE
     ARTC_TEST_DATA="${ARTC_TEST_DATA_DIR}")
 target_link_libraries(glyph_atlas_regressions PRIVATE artemis_core)
@@ -204,6 +204,8 @@ if(ARTC_TEST_GLES)
     add_test(NAME font_style_regressions COMMAND font_style_regressions)
 
     add_executable(compositor_regressions compositor_regressions.cpp)
+    target_include_directories(compositor_regressions PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
     if(ARTC_TEST_MOVIE)
         target_sources(compositor_regressions PRIVATE "${ARTC_TEST_MOVIE}")
         target_compile_definitions(compositor_regressions PRIVATE

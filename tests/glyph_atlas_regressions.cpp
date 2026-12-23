@@ -5,7 +5,7 @@
 // placement are exactly predictable. No commercial font data.
 
 #include "render/glyph_atlas.h"
-#include "stb_truetype.h"
+#include "stb/stb_truetype.h"
 
 #include <cstdint>
 #include <fstream>

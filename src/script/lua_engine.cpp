@@ -6,7 +6,7 @@
 #include "render/compositor.h"
 #include "render/video_player.h"
 #include "render/emote_player.h"
-#include "render/stb_image.h"
+#include "stb/stb_image.h"
 #include "audio/audio.h"
 #include "audio/audio_channels.h"
 #include "pack/pack_manager.h"

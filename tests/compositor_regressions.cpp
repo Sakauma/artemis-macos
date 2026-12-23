@@ -1,7 +1,7 @@
 #include "render/compositor.h"
 #include "render/layer_shader.h"
 #include "render/emote_scene.h"
-#include "render/stb_image.h"
+#include "stb/stb_image.h"
 #include "emote_scene_fixture.h"
 #include "pack/pack_manager.h"
 #include "script/lua_engine.h"

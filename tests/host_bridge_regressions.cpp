@@ -22,6 +22,7 @@
 #include "save/native_save.h"
 #include "script/asb_parser.h"
 #include "script/lua_engine.h"
+#include "script/native_modules.h"
 #include "util/save_storage.h"
 #include <zlib.h>
 
@@ -2418,6 +2419,133 @@ int main() {
               "callnative with host handler");
         Check(par.DoString("assert(e:var('t.nv') == 'iarsys64.dll:GetDllVersion:p')", "check-nv"),
               "SetNativeCallHandler writes result variable");
+
+        // --- Modular [callnative] registry & built-in iarsys64.dll module ---
+        Check(artc::NormalizeNativeModuleName("  C:\\Game\\DLL\\IARSYS64.DLL ") == "iarsys64.dll",
+              "NormalizeNativeModuleName strips whitespace, Windows path, and lowercases");
+        Check(artc::NormalizeNativeModuleName("plugins/CustomMod.dll") == "custommod.dll",
+              "NormalizeNativeModuleName strips POSIX path and lowercases");
+
+        artc::LuaEngine reg_lua;
+        Check(reg_lua.Init(&packs, ini, "windows", 1280, 720), "init lua for native registry");
+        int last_w = 0, last_h = 0, last_x = 0, last_y = 0;
+        artc::IarsysWindowHooks hooks;
+        hooks.get_desktop_size = [](int &w, int &h) { w = 1920; h = 1080; return true; };
+        hooks.get_window_position = [](artc::IarsysWindowHooks::Rect &r) {
+            r = {10, 20, 1280, 720};
+            return true;
+        };
+        hooks.set_window_size = [&](int w, int h) { last_w = w; last_h = h; return true; };
+        hooks.set_window_position = [&](int x, int y, int w, int h) {
+            last_x = x; last_y = y; last_w = w; last_h = h; return true;
+        };
+        hooks.get_exec_name = []() { return std::string("Sample.exe"); };
+        artc::RegisterBuiltinIarsysModule(reg_lua, hooks);
+        Check(reg_lua.HasNativeModule("IARSYS64.DLL"), "HasNativeModule matches case-insensitively");
+        Check(reg_lua.HasNativeModule("iarsys64"), "HasNativeModule matches without .dll suffix");
+        Check(reg_lua.HasNativeModule("dll/iarsys32.dll"), "HasNativeModule matches path-prefixed alias");
+
+        // Case-insensitive + path-prefixed + suffix-less lookups on built-in iarsys64.dll
+        for (const char *mod_name : {"iarsys64.dll", "IARSYS64.DLL", "dll\\Iarsys64.dll", "iarsys64", "iarsys32.dll", "iarsys.dll"}) {
+            Check(reg_lua.DispatchTag("callnative", {{"module", mod_name},
+                                                     {"method", "GetDllVersion"},
+                                                     {"result", "t.ver"}}, false),
+                  "iarsys GetDllVersion dispatch");
+            Check(reg_lua.DoString("assert(e:var('t.ver') == 'Ver.22.2.1623')", "check-iarsys-ver"),
+                  std::string("iarsys GetDllVersion matches for ") + mod_name);
+        }
+        Check(reg_lua.DispatchTag("callnative", {{"module", "iarsys64.dll"},
+                                                 {"method", "GetExecName"},
+                                                 {"result", "t.exe"}}, false),
+              "iarsys GetExecName dispatch");
+        Check(reg_lua.DoString("assert(e:var('t.exe') == 'Sample.exe')", "check-iarsys-exe"),
+              "iarsys GetExecName returns hook string");
+        Check(reg_lua.DispatchTag("callnative", {{"module", "iarsys64.dll"},
+                                                 {"method", "GetDesktopSize"},
+                                                 {"result", "t.desk"}}, false),
+              "iarsys GetDesktopSize dispatch");
+        Check(reg_lua.DoString("assert(e:var('t.desk') == '0,0,1920,1080')", "check-iarsys-desk"),
+              "iarsys GetDesktopSize formats 0,0,W,H");
+        Check(reg_lua.DispatchTag("callnative", {{"module", "iarsys64.dll"},
+                                                 {"method", "GetWindowPosition"},
+                                                 {"result", "t.pos"}}, false),
+              "iarsys GetWindowPosition dispatch");
+        Check(reg_lua.DoString("assert(e:var('t.pos') == '10,20,1280,720')", "check-iarsys-pos"),
+              "iarsys GetWindowPosition formats L,T,W,H");
+        Check(reg_lua.DispatchTag("callnative", {{"module", "iarsys64.dll"},
+                                                 {"method", "SetWindowSize"},
+                                                 {"param", "1600X900"},
+                                                 {"result", "t.sws"}}, false),
+              "iarsys SetWindowSize dispatch");
+        Check(last_w == 1600 && last_h == 900 &&
+                  reg_lua.DoString("assert(e:var('t.sws') == '1')", "check-iarsys-sws"),
+              "iarsys SetWindowSize parses WxH and returns 1");
+        Check(reg_lua.DispatchTag("callnative", {{"module", "iarsys64.dll"},
+                                                 {"method", "SetWindowSize"},
+                                                 {"param", "not-a-size"},
+                                                 {"result", "t.sws_bad"}}, false),
+              "iarsys malformed SetWindowSize dispatch");
+        Check(reg_lua.DoString("assert(e:var('t.sws_bad') == '')", "check-iarsys-sws-bad"),
+              "iarsys malformed SetWindowSize returns empty string");
+        Check(reg_lua.DispatchTag("callnative", {{"module", "iarsys64.dll"},
+                                                 {"method", "SetWindowPosition"},
+                                                 {"param", "50,60,1024,576"},
+                                                 {"result", "t.swp"}}, false),
+              "iarsys SetWindowPosition dispatch");
+        Check(last_x == 50 && last_y == 60 && last_w == 1024 && last_h == 576 &&
+                  reg_lua.DoString("assert(e:var('t.swp') == '1')", "check-iarsys-swp"),
+              "iarsys SetWindowPosition parses X,Y,W,H and returns 1");
+        Check(reg_lua.DispatchTag("callnative", {{"module", "iarsys64.dll"},
+                                                 {"method", "UnknownMethod"},
+                                                 {"result", "t.unkm"}}, false),
+              "iarsys unknown method dispatch");
+        Check(reg_lua.DoString("assert(e:var('t.unkm') == '')", "check-iarsys-unkm"),
+              "iarsys unknown method returns empty string");
+
+        // Custom module registration coexists with iarsys64.dll and takes
+        // precedence over legacy SetNativeCallHandler fallback.
+        reg_lua.RegisterNativeModule("CustomPlugin.DLL",
+            [](const std::string &method, const std::string &param) -> std::string {
+                return method + "=" + param;
+            });
+        Check(reg_lua.DispatchTag("callnative", {{"module", "customplugin.dll"},
+                                                 {"method", "Ping"},
+                                                 {"param", "42"},
+                                                 {"result", "t.plug"}}, false),
+              "custom native module dispatch");
+        Check(reg_lua.DoString("assert(e:var('t.plug') == 'Ping=42')", "check-custom-plug"),
+              "custom native module returns expected value");
+        reg_lua.UnregisterNativeModule("CUSTOMPLUGIN.DLL");
+        Check(!reg_lua.HasNativeModule("customplugin.dll"),
+              "UnregisterNativeModule removes registered module");
+
+        // Unknown DLL emits exactly ONE kLogWarn diagnostic per normalized DLL name.
+        int warn_count = 0;
+        std::string last_warn;
+        artc::SetLogSink([&](int level, const std::string &msg) {
+            if (level == artc::kLogWarn && msg.find("unknown_drm.dll") != std::string::npos) {
+                ++warn_count;
+                last_warn = msg;
+            }
+        });
+        Check(reg_lua.DispatchTag("callnative", {{"module", "unknown_drm.dll"},
+                                                 {"method", "Init"},
+                                                 {"result", "t.drm1"}}, false),
+              "unknown DLL first call");
+        Check(reg_lua.DispatchTag("callnative", {{"module", "UNKNOWN_DRM.DLL"},
+                                                 {"method", "Verify"},
+                                                 {"result", "t.drm2"}}, false),
+              "unknown DLL second call (uppercase, different method)");
+        Check(reg_lua.DispatchTag("callnative", {{"module", "sub/unknown_drm.dll"},
+                                                 {"method", "Init"},
+                                                 {"result", "t.drm3"}}, false),
+              "unknown DLL third call (path-prefixed)");
+        artc::SetLogSink({});
+        Check(warn_count == 1,
+              "unknown DLL emits exactly one diagnostic warning across repeated/case-varied calls");
+        Check(reg_lua.DoString("assert(e:var('t.drm1') == '' and e:var('t.drm2') == '' and e:var('t.drm3') == '')",
+                               "check-unknown-drm-empty"),
+              "unknown DLL calls all return empty string");
     }
 
     fs::remove_all(dir);

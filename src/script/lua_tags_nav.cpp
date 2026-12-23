@@ -8,6 +8,7 @@
 // bridge stub, external-browser handoff, the autosave flag and the dynamic
 // [tag data="name,k,v,…"] dispatcher.
 #include "script/lua_engine.h"
+#include "script/native_modules.h"
 #include "render/compositor.h"
 #include "render/video_player.h"
 #include "audio/audio_channels.h"
@@ -370,20 +371,61 @@ bool LuaEngine::TagNoOp(const std::string &tag, TagAttrs &m) {
 // empty string. system/image/boot.lua branches on `ver == ""` and already
 // takes that path today (an unset `t.tmp` reads as "" through l_var), so this
 // handler makes the behaviour explicit and observable instead of incidental.
+void LuaEngine::RegisterNativeModule(const std::string &dll_name,
+                                     NativeModuleHandler handler) {
+    const std::string key = NormalizeNativeModuleName(dll_name);
+    if (key.empty()) return;
+    if (!handler) {
+        native_modules_.erase(key);
+        return;
+    }
+    native_modules_[key] = std::move(handler);
+}
+
+void LuaEngine::UnregisterNativeModule(const std::string &dll_name) {
+    const std::string key = NormalizeNativeModuleName(dll_name);
+    if (key.empty()) return;
+    native_modules_.erase(key);
+}
+
+const LuaEngine::NativeModuleHandler *
+LuaEngine::FindNativeModule(const std::string &dll_name) const {
+    const std::string key = NormalizeNativeModuleName(dll_name);
+    if (key.empty()) return nullptr;
+    auto it = native_modules_.find(key);
+    if (it != native_modules_.end()) return &it->second;
+    const bool has_dll = key.size() > 4 &&
+                         key.compare(key.size() - 4, 4, ".dll") == 0;
+    const std::string alt = has_dll ? key.substr(0, key.size() - 4) : (key + ".dll");
+    it = native_modules_.find(alt);
+    return it != native_modules_.end() ? &it->second : nullptr;
+}
+
+bool LuaEngine::HasNativeModule(const std::string &dll_name) const {
+    return FindNativeModule(dll_name) != nullptr;
+}
+
 bool LuaEngine::TagCallNative(const std::string &tag, TagAttrs &m) {
     const std::string module = m["module"], method = m["method"];
     const std::string param = m["param"];
     const std::string result = m["result"];
+    if (const NativeModuleHandler *handler = FindNativeModule(module)) {
+        const std::string answer = (*handler)(method, param);
+        if (!result.empty()) vars_[result] = answer;
+        return true;
+    }
     if (native_call_handler_) {
         const std::string answer = native_call_handler_(module, method, param);
         if (!result.empty()) vars_[result] = answer;
         return true;
     }
     if (!result.empty()) vars_[result] = "";
-    const std::string key = module + "!" + method;
-    if (callnative_seen_.insert(key).second)
-        Log(kLogInfo, "callnative: no native bridge on this host, " + key +
-                          " -> \"\"");
+    const std::string norm = NormalizeNativeModuleName(module);
+    const std::string warn_key = norm.empty() ? ("!" + method) : norm;
+    if (callnative_seen_.insert(warn_key).second) {
+        Log(kLogWarn, "callnative: unknown native module '" + module +
+                          "' (first method: '" + method + "') -> \"\"");
+    }
     return true;
 }
 

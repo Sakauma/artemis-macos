@@ -11,7 +11,7 @@
 #include "render/compositor.h"
 #include "render/emote_player.h"
 #include "render/video_player.h"
-#include "render/stb_image.h"
+#include "stb/stb_image.h"
 #include "log/logger.h"
 #include <cmath>
 #include <cstdlib>
