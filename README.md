@@ -21,8 +21,8 @@
 | **封包与目录挂载** | `pf6`（明文）与 `pf8`（SHA-1 XOR）封包；非连续 `.000–.999` 补丁链；散文件优先覆盖与纯散文件目录；自动识别 `root.pfs` → `<目录名>.pfs` → 含 `system.ini` 的主封包 |
 | **脚本与配置** | `.asb` / `.iet` / 内嵌 Lua 5.1.5 / 136+ Artemis 标签；`system.ini` `[WINDOWS]`/`[ANDROID]` 舞台尺寸、`BOOT`、`SAVEPATH`、`TITLE`、`FIXED_ASPECT_RATIO`；UTF-8 与 Shift-JIS/CP932 自动转码 |
 | **图形渲染与排版** | Retina 自动超采样（默认 `1.60x–1.80x`）、Windows Z-order 图层排序、线性规则转场、D3D9 HLSL → GLSL 翻译；多字体缓存、内联 `[font]`/`exfont`、注音 `ruby`/`rubyface`/`rubyoutline`、文字阴影、负 `spacebottom`；内置 E-mote（`.psb`/`.mmo`）核心运行时 |
-| **音频与视频** | RT-safe 无锁 Apple CoreAudio AudioUnit（`Ogg Vorbis` + `_a`/`_b` 无缝循环、DirectSound 居中直通声像）；FFmpeg 解码 WMV3/WMAv2/WMAPro/Theora/MP4 与伴生透明遮罩 `*_m.ogv` 特效影片 |
-| **宿主桥接与存档** | 原生 Cocoa 窗口、`iarsys64.dll` 窗口缩放桥接、修饰键（`Ctrl` 快进 / `Shift` / `Alt+Enter`）、滚轮 `136`/`137`；原生 `BOWS`/`BOWG`/`BOWX` 读写及 Win ↔ macOS 双向无损存档转换 |
+| **音频与视频** | RT-safe 无锁 Apple CoreAudio AudioUnit（`Ogg Vorbis` + `_a`/`_b` 无缝循环、DirectSound 居中直通声像）；基于 `PackManager` 范围流的 FFmpeg `AVIOContext` 流式解码 WMV3/WMAv2/WMAPro/Theora/MP4 与伴生透明遮罩 `*_m.ogv`（NEON 向量化 alpha 合并，零整文件大内存分配） |
+| **宿主桥接与存档** | 原生 Cocoa 窗口（`CADisplayLink` 60Hz/120Hz ProMotion 60fps 稳态调度、Finder 选择器、标准 `Window` 菜单、`Screenshots/` 截图管理）、原生 `GameController` 手柄热插拔、模块化 `[callnative]` 注册表（默认内置 `iarsys64.dll`）、修饰键（`Ctrl` 快进 / `Shift` / `Alt+Enter`）、滚轮 `136`/`137`；原生 `BOWS`/`BOWG`/`BOWX` 读写及 Win ↔ macOS 双向无损存档转换 |
 
 ### 已知边界（面向未实测的 Artemis 作品）
 
@@ -99,7 +99,7 @@ python3 tools/artemis_save_converter.py verify --win "/path/to/win/savedata"
 **Artemis Engine for macOS** is an open-source native runtime (`artemis-mac`), embeddable C++17 core library (`artemis::core`, plus Android JNI `libartemis.so`), and macOS porting toolkit for Artemis Engine visual novels.
 
 - **No game assets included**: Zero commercial game assets, scripts, `.pfs` packs, executables, icons, or saves are included in this repository. Users supply their own legally owned Windows copy.
-- **Flagship reference title**: **《HENPRI》** is 100%-verified on Apple Silicon macOS directly from an unmodified Windows v1.0.2 installation (full Retina supersampling, Windows Z-order, inline `exfont`/ruby/shadows, HLSL→GLSL shaders, `*_m.ogv` alpha video, WMV3/WMAPro playback, RT-safe CoreAudio, `iarsys64.dll` window bridge, and lossless bidirectional `BOWS`/`BOWG`/`BOWX` saves).
+- **Flagship reference title**: **《HENPRI》** is 100%-verified on Apple Silicon macOS directly from an unmodified Windows v1.0.2 installation (full Retina supersampling, `CADisplayLink` 60fps VSync pacing on 60Hz/120Hz ProMotion, native `GameController` gamepad hot-plug, streaming `PackManager` + FFmpeg `AVIOContext` WMV3/WMAPro & `*_m.ogv` alpha video, RT-safe CoreAudio, modular `[callnative]` `iarsys64.dll` bridge, and lossless bidirectional `BOWS`/`BOWG`/`BOWX` saves).
 - **Apple M4 efficiency**: ~**0.38–0.41 W** total SoC power (**+30–67 mW** over idle, `1.5–2.1%` CPU) during `1.80x` Retina reading (**12–15+ hours** battery life); ~**0.79–0.84 W** during `1600×900` WMV3+WMAPro OP playback.
 - **Honest scope for other titles**: Core PF6/PF8 + `.000–.999` packs, loose overrides/loose-only dirs, 136+ tags, D3D9 HLSL shaders, CoreAudio/FFmpeg, and built-in E-mote support are implemented generically; untested titles may rely on extra `e:tag` verbs, non-`iarsys` `callnative` DLLs, custom DRM/encryption, DX11-only HLSL, or advanced E-mote features tracked in [`src/render/emote_features.h`](src/render/emote_features.h).
 

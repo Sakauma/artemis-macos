@@ -1,0 +1,150 @@
+name: release
+
+# Build and package a clean-room artemis-macos toolkit archive (runtime binaries,
+# porting scripts, and docs — strictly zero commercial game assets).
+# Triggers only on version tags (v*) or manual workflow_dispatch.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: 'Archive version label (default: short commit SHA)'
+        required: false
+        default: ''
+      deployment_target:
+        description: 'macOS deployment target passed to build-macos.sh'
+        required: false
+        default: '12.0'
+
+permissions:
+  contents: write
+
+jobs:
+  package-macos-toolkit:
+    name: Build & package artemis-macos toolkit (arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: brew install pkgconf ffmpeg
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [ -n "${{ github.event.inputs.version_label }}" ]; then
+            TAG="${{ github.event.inputs.version_label }}"
+          else
+            TAG="dev-$(git rev-parse --short HEAD)"
+          fi
+          DEPLOY="${{ github.event.inputs.deployment_target }}"
+          DEPLOY="${DEPLOY:-12.0}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "deploy=${DEPLOY}" >> "$GITHUB_OUTPUT"
+          echo "archive=artemis-macos-${TAG}-macos-arm64.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Build Apple Silicon runtime and CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/build-macos.sh --with-cli --deployment-target "${{ steps.meta.outputs.deploy }}"
+          lipo build-macos/artemis-mac -verify_arch arm64
+          lipo build-macos/artc -verify_arch arm64
+          otool -l build-macos/artemis-mac | grep -A 5 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX'
+
+      - name: Run synthetic regression checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          FFMPEG_PREFIX=$(brew --prefix ffmpeg 2>/dev/null || true)
+          if [ -n "$FFMPEG_PREFIX" ] && [ -d "$FFMPEG_PREFIX/lib/pkgconfig" ]; then
+            export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          fi
+          cmake -S . -B build-release-test \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${{ steps.meta.outputs.deploy }}" \
+            -DARTC_BUILD_TESTS=ON \
+            -DARTC_BUILD_MAC_HOST=OFF \
+            -DARTC_AUDIO_BACKEND=APPLE \
+            -DARTC_ENABLE_FFMPEG=ON \
+            -DARTC_REQUIRE_FFMPEG=ON
+          cmake --build build-release-test --parallel 3
+          ctest --test-dir build-release-test --output-on-failure
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_emote_validation.py -v
+
+      - name: Assemble clean toolkit archive (zero game assets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/artemis-macos-${{ steps.meta.outputs.tag }}-macos-arm64"
+          rm -rf dist
+          mkdir -p "$STAGE/bin" "$STAGE/tools" "$STAGE/docs"
+
+          cp build-macos/artemis-mac "$STAGE/bin/artemis-mac"
+          cp build-macos/artc "$STAGE/bin/artc"
+          chmod 0755 "$STAGE/bin/artemis-mac" "$STAGE/bin/artc"
+
+          for f in \
+            artemis-pack-macos.py \
+            pe_icon.py \
+            artemis_doctor.py \
+            artemis_save_converter.py \
+            henpri_save_converter.py \
+            build-macos.sh \
+            build-henpri-macos.sh \
+            README-save-converter.md; do
+            cp "tools/$f" "$STAGE/tools/$f"
+          done
+          chmod 0755 "$STAGE/tools/build-macos.sh" "$STAGE/tools/build-henpri-macos.sh"
+
+          for f in macos.md porting-guide.md releasing.md; do
+            cp "docs/$f" "$STAGE/docs/$f"
+          done
+          cp README.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md "$STAGE/"
+
+          # Zero game-asset guard: ensure no commercial files or archives exist in stage.
+          BAD=$(find "$STAGE" -type f \( \
+            -iname '*.pfs' -o -iname '*.pfs.*' -o -iname '*.exe' -o \
+            -iname '*.dat' -o -iname '*.psb' -o -iname '*.ogg' -o -iname '*.mp4' \
+          \) -print)
+          if [ -n "$BAD" ]; then
+            echo "ERROR: forbidden asset file(s) in release stage: $BAD" >&2
+            exit 1
+          fi
+
+          tar -C dist -czf "dist/${{ steps.meta.outputs.archive }}" "$(basename "$STAGE")"
+          (cd dist && shasum -a 256 "${{ steps.meta.outputs.archive }}" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload toolkit artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: artemis-macos-${{ steps.meta.outputs.tag }}-macos-arm64
+          path: |
+            dist/${{ steps.meta.outputs.archive }}
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          ARCHIVE="dist/${{ steps.meta.outputs.archive }}"
+          SUMS="dist/SHA256SUMS.txt"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ARCHIVE" "$SUMS" --clobber
+          else
+            gh release create "$TAG" "$ARCHIVE" "$SUMS" \
+              --title "Artemis Engine for macOS ${TAG}" \
+              --generate-notes
+          fi

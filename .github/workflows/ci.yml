@@ -65,6 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           ctest --test-dir build --output-on-failure
+          ctest --test-dir build -N | grep -q 'mac_host_logic_regressions'
           ctest --test-dir build -N | grep -q 'artemis_doctor_regressions'
           ctest --test-dir build -N | grep -q 'artemis_packager_regressions'
           ctest --test-dir build -N | grep -q 'save_converter_regressions'
@@ -101,6 +102,9 @@ jobs:
           # The static engine library and the public headers must land.
           test -n "$(find "$RUNNER_TEMP/stage" -name 'libartemis_core.a' -print -quit)"
           test -n "$(find "$RUNNER_TEMP/stage/include" -name '*.h' -print -quit)"
+          # Vendored stb headers and private macOS host headers must never leak into install/.
+          test -z "$(find "$RUNNER_TEMP/stage/include" -name 'stb_*.h' -print -quit)"
+          test -z "$(find "$RUNNER_TEMP/stage/include" -path '*/host/*' -print -quit)"
 
       - name: Build the embedding example against the install
         shell: bash
@@ -150,6 +154,47 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
         run: ctest --test-dir build --output-on-failure
+
+  sanitizers-macos:
+    name: asan+ubsan (macos)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies (macOS)
+        run: brew install pkgconf ffmpeg
+      - name: Configure with sanitizers (Apple audio + FFmpeg)
+        shell: bash
+        run: |
+          set -euo pipefail
+          FFMPEG_PREFIX=$(brew --prefix ffmpeg 2>/dev/null || true)
+          if [ -n "$FFMPEG_PREFIX" ] && [ -d "$FFMPEG_PREFIX/lib/pkgconfig" ]; then
+            export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          fi
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DARTC_BUILD_TESTS=ON \
+            -DARTC_BUILD_MAC_HOST=OFF \
+            -DARTC_AUDIO_BACKEND=APPLE \
+            -DARTC_ENABLE_FFMPEG=ON \
+            -DARTC_REQUIRE_FFMPEG=ON \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_OBJCXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: cmake --build build --parallel 3
+      - name: Test
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: |
+          set -euo pipefail
+          ctest --test-dir build --output-on-failure
+          ctest --test-dir build -N | grep -q 'apple_audio_regressions'
+          ctest --test-dir build -N | grep -q 'video_decoder_regressions'
+          ctest --test-dir build -N | grep -q 'pf8_regressions'
+          ctest --test-dir build -N | grep -q 'mac_host_logic_regressions'
 
   tsan:
     name: tsan (linux)

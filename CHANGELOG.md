@@ -1,6 +1,33 @@
 # 更新记录
 
-## 未发布 — 通用 Artemis Engine macOS 运行时与移植工具包升级
+## 未发布 — macOS 运行时 v2 体验、流式视频 I/O、工程边界与 CI 升级
+
+### 构建部署目标与 `.app` 打包校验
+- 在顶层 `CMakeLists.txt`（独立 Darwin 构建且未显式指定时）与 `tools/build-macos.sh`（新增 `--deployment-target VER`，默认 `12.0`）中统一锁定 `CMAKE_OSX_DEPLOYMENT_TARGET`。
+- `tools/artemis-pack-macos.py` 新增 Mach-O 版本解析（`otool -l` 的 `LC_BUILD_VERSION` `minos` / `LC_VERSION_MIN_MACOSX` `version`），自动将 `Info.plist` 的 `LSMinimumSystemVersion` 设为 `artemis-mac` 及全部内嵌 `Contents/Frameworks/*.dylib` 中的最高最低版本（不低于 `11.0`），并在计划与打包日志中输出；补齐合成单元测试。
+- 更新 `.app` 生成的 `Contents/MacOS/run` 启动器：当游戏目录丢失时除输出 stderr 外，在非无头交互环境下自动交由 `artemis-mac --missing-game-dir` 弹出原生提示并引导重新定位（二进制缺失时回退 `osascript` 提示），避免 Finder 双击静默退出。
+
+### macOS 宿主模块化、开箱交互、手柄与 VSync 帧调度（`src/host/`）
+- 将近 2000 行的 `src/host/mac_main.mm` 拆分为 `mac_main.mm`、`mac_dev_script.{h,cpp}`、`mac_host_bridge.{h,mm}`、`mac_gamepad.{h,mm}` 四个清晰模块，新增跨平台纯合成测试 `mac_host_logic_regressions`。
+- **Finder 无参启动与路径兜底**：交互模式下无参启动 `artemis-mac`（自动过滤 Finder `-psn_*`，不影响 `--help` 或非交互 CLI 错误码契约）弹出原生 `NSOpenPanel` 选择游戏目录或 `.pfs` 文件；打开失败时提供重新选择弹窗。
+- **原生手柄热插拔（`GameController.framework`）**：支持 Xbox / PlayStation / Switch Pro / MFi 等主流手柄连接与断开事件，映射南键确认（`13`）、东键返回（`2`）、R2/RB 按住快进（`17`）、L1 回想（`136`）、L2（`137`）、北/西/Menu 快捷键以及带死区滞回的十字键/左摇杆方向键（`37..40`），窗口失焦自动释放全部按键与快进状态。
+- **标准菜单栏与友好截图目录**：App 菜单补齐 `Hide (⌘H)` / `Hide Others (⌥⌘H)` / `Show All`；新增 `Window` 菜单（`Minimize ⌘M`、`Zoom`、“在 Finder 中打开存档目录”、“在 Finder 中打开截图目录”）；`⌘⇧S` 截图改用毫秒级时间戳 + `O_EXCL` 防冲突序号，默认保存至 `~/Library/Application Support/<AppName>/Screenshots/`（支持 `ARTC_SCREENSHOT_DIR` 覆盖）。
+- **VSync 帧调度**：交互渲染模式优先启用 `CADisplayLink`（`@available(macOS 14.0, *)`，旧系统平滑回退 `CVDisplayLink` / `NSTimer`）并配合 `VSyncFramePacer` 在 60Hz / 120Hz ProMotion / 144Hz 屏幕下稳定按 60fps 步进，保持 `revision_` 静止帧跳过 `flushBuffer` 省电门控；自动化验收模式严格保持确定性 `NSTimer` 计时与退出行为。
+
+### 封包流式视频 I/O 与遮罩合成热路径优化
+- `Pf8Reader` 新增零分配 `ReadRangeInto` 与 `DuplicateFd`；`PackManager` 新增线程安全的 `OpenStream`、`FileSize`、`ReadRange`、`ReadRangeInto`（优先级与 `Read` 100% 对齐，流对象持有独立描述符，支持并发 `pread` 与跨块 PF8 XOR 相位解密）。
+- `VideoDecoder` / `VideoPlayer` 新增流式 `DataSource` 重载与 `OpenPackVideoSource`，通过 64 KiB FFmpeg `AVIOContext` 流式播放大体积正片与 `*_m.ogv` 透明遮罩影片（零整文件百兆缓冲分配），同时 100% 保留原有 `Open(Bytes, Bytes)` 内存重载；补齐散文件覆写、补丁覆写与 PF8 跨块 seek 合成回归测试。
+- 优化 `ConvertFrame` 遮罩 alpha 合并热路径：缓存 `SwsContext` 规格、消除多余缓冲重分配，连续行跨度下走扁平路径（ARM64 NEON `vld4q_u8`/`vst4q_u8` 向量化 + 4 像素展开标量回退），与标量输出逐比特一致。
+
+### 工程边界、`[callnative]` 注册表、CI 与文档
+- 将 `src/render/stb_image.h` 与 `src/render/stb_truetype.h` 归位至 `third_party/stb/`，同步 `THIRD_PARTY_NOTICES.md`，并净化 `CMakeLists.txt` 的 `install()` 规则（不再导出 `stb_*.h` 或私有 `src/host/` 头文件）。
+- 重构 `[callnative]` 为模块化处理器注册表（`LuaEngine::RegisterNativeModule` / `UnregisterNativeModule` / `HasNativeModule`，大小写不敏感归一化），提供内置 `iarsys64.dll` 窗口适配器（`RegisterBuiltinIarsysModule`），对未知 DLL 记录一次性 `WARN` 诊断告警并补充单元测试。
+- `.github/workflows/ci.yml` 新增 `asan+ubsan (macos)` 任务（覆盖 `apple_audio_regressions`、`video_decoder_regressions` 等）与安装头文件净化检查；新增仅在 `v*` tag 或手动触发的 `.github/workflows/release.yml`（构建不含任何游戏资产的 arm64 工具包归档）。
+- 同步更新 `docs/engine-maintenance.md`（修正 `audio_apple.mm` RT-safe 无锁预解码线程模型描述）、`docs/macos.md`、`README.md` 与 `CHANGELOG.md`。
+
+---
+
+## 2026-12-10 — 通用 Artemis Engine macOS 运行时与移植工具包升级
 
 ### 通用 macOS 移植工具链
 

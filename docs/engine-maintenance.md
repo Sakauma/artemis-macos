@@ -36,7 +36,7 @@ bool TagXxx(const std::string& tag, TagAttrs& attrs);
 
 `ARTC_HAS_GLES` 选择真实图形实现。合成器同时有无 GL 的实现，修改公开接口时两处一起更新。
 
-`STB_TRUETYPE_IMPLEMENTATION` 只在 `glyph_atlas.cpp` 定义；`STB_IMAGE_IMPLEMENTATION` 只在 `compositor.cpp` 的 GL 部分定义。
+`STB_TRUETYPE_IMPLEMENTATION` 只在 `glyph_atlas.cpp` 定义；`STB_IMAGE_IMPLEMENTATION` 只在 `compositor.cpp` 中定义。`stb_image.h` 与 `stb_truetype.h` 位于 `third_party/stb/`，不在 `cmake --install` 中导出到 `include/artemis-runtime`（`src/host/` 私有头亦不导出）。
 
 字形图集按 glyph、字号、描边和颜色缓存。图集重建后旧 Entry 失效；换字体与 `ReleaseGl` 都会清理缓存。文字层使用共享图集，判断是否有内容时同时检查纹理和 glyph 列表。
 
@@ -44,7 +44,9 @@ bool TagXxx(const std::string& tag, TagAttrs& attrs);
 
 `Pf8Reader::Open` 建立归一化索引，同名记录取首条。UTF-8 路径未命中时再尝试 CP932。包之间则由补丁链决定覆盖顺序。
 
-Reader 持有文件描述符，按偏移使用 `pread`，不复制 Reader 对象。XOR 相位从每个文件数据的起点计算，分段读取也沿用该相位。
+Reader 持有文件描述符，按偏移使用 `pread`，不复制 Reader 对象。XOR 相位从每个文件数据的起点计算，分段读取（`Pf8Reader::ReadRange` / `ReadRangeInto`）也沿用该相位。
+
+`PackManager` 提供与 `Read()` 优先级完全一致（本地散文件 > 高编号补丁包 > 基础包 > `FileProvider` sidecar）的线程安全范围流式读取：`OpenStream` / `FileSize` / `ReadRange` / `ReadRangeInto`。`PackManager::Stream` 通过 `fcntl(F_DUPFD_CLOEXEC)` 或独立散文件 fd 持有自有描述符，即使宿主析构或重开 `PackManager` 也不会悬空。`VideoDecoder` / `VideoPlayer` 支持通过 `OpenPackVideoSource` + 自定义 FFmpeg `AVIOContext` 流式播放正片与 `*_m.ogv` 透明遮罩影片，同时保留原有的 `Open(Bytes, Bytes)` 内存重载；`ConvertFrame` 的遮罩合成在连续跨度下走扁平路径（ARM64 NEON 16 像素向量化 + 标量回退），像素结果与标量逐字节拷贝完全一致。
 
 ## 6. 存档
 
@@ -66,8 +68,10 @@ Lua 宿主调用使用 `PCallTraceback`，错误附带 Lua 栈。引擎日志经
 |---|---|
 | 剧情与调用栈 | `asb_runner_regressions`、`iet_regressions` |
 | 写盘与恢复 | `save_regressions`、`checkpoint_regressions`、`runtime_regressions` |
+| 封包流式 I/O 与视频解码 | `pf8_regressions`、`video_decoder_regressions` |
 | 字形和图层索引 | `glyph_atlas_regressions`、`compositor_index_regressions` |
-| 流式音频与对象寿命 | `audio_stream_regressions`、`audio_ownership_regressions` |
+| `[callnative]` 与宿主桥接 | `host_bridge_regressions`、`mac_host_logic_regressions` |
+| 流式音频与对象寿命 | `audio_stream_regressions`、`audio_ownership_regressions`、`apple_audio_regressions` |
 | JNI 与窗口状态 | `android_jni_util_regressions`、`android_renderer_lifecycle_regressions` |
 
 <a id="9-提交前验证清单全部通过才可交付"></a>
@@ -112,7 +116,14 @@ OpenSL 后端由 feed 线程解码，回调从 `PcmRing` 取数据并入队。ri
 
 源已结束且 ring 为空时停止入队；暂时缺数据时填静音并累计 underrun。
 
-Apple 后端由 AudioUnit 回调读取流，音量、声像与播放进度在 [audio_apple.mm](../src/platform/apple/audio_apple.mm) 中处理。修改某一后端前先核对对应的回调与销毁线程。
+Apple 后端（[audio_apple.mm](../src/platform/apple/audio_apple.mm)）已采用与 OpenSL 对齐的 **RT-safe 无锁预解码架构**：
+
+- 独立后台解码线程 `artc-audio-feed` 将 Vorbis 与 FFmpeg 影片音轨解码写入每声道私有的无锁 SPSC `PcmFeedBuffer`；空闲或暂停时在条件变量上无限期休眠（零空转唤醒）。
+- CoreAudio 实时渲染回调 `OnRender` 仅从 `PcmFeedBuffer` 拉取已解码立体声 PCM、在 EOF/欠载时补静音、应用等功率声像与线性音量并推进单调展示时钟，严禁加锁、堆分配、系统调用或接触 `PcmStream`。
+- 独立回收线程 `artc-audio-retire` 在持有 `voices` 互斥锁之外异步调用 `AudioOutputUnitStop` / `Dispose`，并等待 `in_render == 0` 后释放 `Voice`。
+- macOS 使用 `kAudioUnitSubType_DefaultOutput` 自动跟随耳机/蓝牙设备切换；iOS 使用 `kAudioUnitSubType_RemoteIO`。
+
+修改任一后端前先核对对应的回调、解码与销毁线程边界。
 
 <a id="14-渲染热路径与重绘门控t2-2-落地模式"></a>
 
@@ -133,7 +144,15 @@ Apple 后端由 AudioUnit 回调读取流，音量、声像与播放进度在 [a
 
 Android 绘制帧用 `eglSwapInterval(1)` 限速。没有交换缓冲或 swap 未限速时保留空闲等待，避免静止场景忙循环。`Renderer::ApplySwapInterval` 在 surface 初建和重新附着时设置 interval。
 
-暂停时停止游戏时钟并丢弃物理输入。恢复后先处理已请求的 reset，否则取消暂停前的拖拽，再接收新输入。
+macOS 宿主（`src/host/`）拆分为职责清晰的模块：`mac_main.mm`（窗口/渲染循环/菜单栏/Finder 选择器）、`mac_dev_script.{h,cpp}`（CLI 参数与 `-psn_*` 过滤、脚本自动化回放、60fps `VSyncFramePacer`、手柄键位状态归约与毫秒级截图落盘）、`mac_host_bridge.{h,mm}`（HTTP/IME/Dialog/窗口属性与 `iarsys64.dll` 桥接）和 `mac_gamepad.{h,mm}`（`GameController.framework` 热插拔）。交互模式下优先使用 `CADisplayLink`（`@available(macOS 14.0, *)`，旧系统回退 `CVDisplayLink` / `NSTimer`）并按 `VSyncFramePacer` 稳定步进 60fps，同时保留 `revision_` 静止帧跳过 `flushBuffer` 门控；当开启 `--frames` / `--exit-at-frame` / `ARTC_FIXED_CLOCK=1` / `ARTC_NO_PRESENT=1` 等自动化验收参数时，固定使用确定性 `NSTimer` 与既有退出契约。
+
+暂停时停止游戏时钟并丢弃物理输入；macOS 窗口失焦（`windowDidResignKey`）会同时释放键盘修饰键与手柄按键/快进状态。恢复后先处理已请求的 reset，否则取消暂停前的拖拽，再接收新输入。
+
+## 17. `[callnative]` 模块化注册表与部署目标
+
+`LuaEngine` 提供大小写不敏感、路径剥离与 `.dll` 后缀归一化的 `[callnative]` 注册表：`RegisterNativeModule(dll_name, handler)` / `UnregisterNativeModule` / `HasNativeModule`（同时保留旧版 `SetNativeCallHandler` 作为兜底）。内置 `iarsys64.dll`（及 `iarsys32.dll` / `iarsys.dll`）窗口工具包适配器位于 `src/script/native_modules.{h,cpp}`，由桌面宿主通过 `RegisterBuiltinIarsysModule` 安装；未注册的未知 DLL 返回 `""` 并按归一化模块名记录一次 `WARN` 诊断告警。
+
+顶层 `CMakeLists.txt`（独立 Darwin 构建且调用方未显式设置时）和 `tools/build-macos.sh --deployment-target` 默认锁定 `CMAKE_OSX_DEPLOYMENT_TARGET=12.0`；`tools/artemis-pack-macos.py` 在打包时解析 `artemis-mac` 及全部 `Contents/Frameworks/*.dylib` 的 `otool -l`（`LC_BUILD_VERSION` `minos` / `LC_VERSION_MIN_MACOSX` `version`），自动将 `Info.plist` 的 `LSMinimumSystemVersion` 设为所有 Mach-O 的最高最低版本（不低于 `11.0`）。
 
 <a id="16-嵌入宿主与官方-android-产物"></a>
 

@@ -39,7 +39,7 @@ cd artemis-macos
 bash tools/build-macos.sh
 ```
 
-- 默认产物位于 `build-macos/artemis-mac`（使用 Apple CoreAudio 与 FFmpeg 视频解码）。
+- 默认产物位于 `build-macos/artemis-mac`（使用 Apple CoreAudio 与 FFmpeg 视频解码，默认锁定 `CMAKE_OSX_DEPLOYMENT_TARGET=12.0`，可用 `--deployment-target VER` 自定义）。
 - 兼容旧版习惯：`bash tools/build-henpri-macos.sh` 仍保留并委托给 `build-macos.sh`，产物位于 `build-henpri/artemis-mac`。
 - 如需额外编译命令行调试工具 `artc`，可加参数 `bash tools/build-macos.sh --with-cli`。
 
@@ -61,7 +61,9 @@ python3 tools/artemis-pack-macos.py "$HOME/Games/HENPRI"
 python3 tools/artemis-pack-macos.py "$HOME/Games/HENPRI" --bundle-libs --install-applications
 ```
 
-打包器会自动从主 `.exe` 提取高清应用图标、设置窗口标题与 Retina 支持并完成 ad-hoc 签名。详细选项见[通用移植指南](porting-guide.md)。
+打包器会自动从主 `.exe` 提取高清应用图标、依据主程序及内嵌 `Frameworks/*.dylib` 的 Mach-O `minos` 动态计算 `Info.plist` 的 `LSMinimumSystemVersion`（不低于 `11.0`）、设置 Retina 支持并完成 ad-hoc 签名；若游戏目录被移动或删除，双击 `.app` 也会弹出原生提示引导重新定位游戏目录。详细选项见[通用移植指南](porting-guide.md)。
+
+交互模式下直接无参启动 `artemis-mac`（或在 Finder 中双击）会自动弹出原生 `NSOpenPanel`，支持选择游戏目录或 `.pfs` 封包。
 
 ### 方式 B：命令行直接运行
 
@@ -81,6 +83,7 @@ mkdir -p "$SAVE_DIR"
 - `--window <WxH>`：指定初始窗口大小（点数，如 `1280x720`）；拖动缩放后窗口尺寸会自动记忆。
 - `ARTC_AUTO_SUPERSAMPLE=0`：关闭默认开启的 Retina 自动超采样（默认 `1`，按屏幕像素自动超采样至最高 `2.5x`）。
 - `ARTC_TEXT_SHADOW=0`：关闭默认开启的文字阴影。
+- `ARTC_SCREENSHOT_DIR=<目录>`：自定义 `⌘⇧S` 截图保存目录（默认保存到 `~/Library/Application Support/<AppName>/Screenshots/`）。
 - `ARTC_F12_SNAPSHOT=1`：恢复旧版 F12 截屏热键（默认 F12 透传给游戏，例如《HENPRI》的老板键最小化；随时可用 `⌘⇧S` 截屏）。
 
 ---
@@ -106,16 +109,26 @@ python3 tools/artemis_save_converter.py verify --win "$HOME/Desktop/HENPRI-win-s
 
 ---
 
-## 5. 操作快捷键
+## 5. 操作快捷键、菜单栏与手柄支持
 
+### 键盘与鼠标
 - **鼠标左键**：点击按钮、推进对话、拖动滑块。
 - **鼠标右键**：返回 / 隐藏对话框（Artemis 键码 `2`）。
 - **滚轮 / 触控板双指上下滚动**：打开/翻阅回想记录（`HUP`/`HDW` 键码 `136`/`137`）。
 - **按住 `Control`**：快进跳过（Windows `VK_CONTROL`）。
 - **`Option + Return` / `Control + Command + F` / `F11`**：切换全屏。
 - **`F12`**：透传给游戏（《HENPRI》中为最小化老板键）。
-- **`Command + Shift + S`**：保存当前画面与图层表至 `/tmp/artemis-snap-*.png`。
-- **`Command + Q`**：退出。
+- **`Command + Shift + S`**：保存当前画面与图层表（毫秒级时间戳 + 防冲突序号），默认输出到 `~/Library/Application Support/<AppName>/Screenshots/`（可用 `ARTC_SCREENSHOT_DIR` 覆盖）。
+- **标准 macOS 菜单栏**：App 菜单支持 `Hide (⌘H)` / `Hide Others (⌥⌘H)` / `Show All` / `Quit (⌘Q)`；`Window` 菜单支持 `Minimize (⌘M)`、`Zoom`、“在 Finder 中打开存档目录”与“在 Finder 中打开截图目录”。
+
+### 原生游戏手柄（`GameController.framework`）
+支持 Xbox、DualShock 4、DualSense、Switch Pro、MFi 等主流手柄即插即用（热插拔，窗口失焦自动释放全部按键与快进状态）：
+- **南键（A / Cross）**：确认 / 推进对话（`VK_RETURN` `13`）。
+- **东键（B / Circle）**：右键返回 / 隐藏对话框（键码 `2`）。
+- **R2 / RB（按住）**：快进跳过（`VK_CONTROL` `17`，松开即停）。
+- **L1 / LB**：打开 / 上翻回想记录（滚轮上 `136`）；**L2**：下翻（滚轮下 `137`）。
+- **北键（Y / Triangle）**：`VK_SPACE`（`32`）；**西键（X / Square）**：自动阅读快捷键（`VK_A` `65`）；**Menu / Start**：`ESC`（`27`）。
+- **十字键 / 左摇杆（带死区滞回防抖）**：方向键 `37..40`。
 
 ---
 
