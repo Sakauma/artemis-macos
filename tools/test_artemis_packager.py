@@ -764,7 +764,18 @@ class TestEndToEndAppAssembly(unittest.TestCase):
             hlp = subprocess.run(["bash", str(path), "--help"], capture_output=True, text=True)
             self.assertEqual(hlp.returncode, 0, hlp.stderr)
             self.assertIn("--build-dir", hlp.stdout)
+            self.assertIn("--deployment-target", hlp.stdout)
             self.assertIn("--with-cli", hlp.stdout)
+
+        # Validate --deployment-target argument rejection without building.
+        for bad_ver in ("10.15", "abc", "12..0", ".12"):
+            res = subprocess.run(
+                ["bash", str(TOOLS_DIR / "build-macos.sh"), "--deployment-target", bad_ver],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0, f"expected rejection for {bad_ver}")
+            self.assertIn("--deployment-target", res.stderr)
 
     def test_cjk_only_title_generates_valid_ascii_bundle_id(self) -> None:
         slug = packager.make_bundle_id_slug("テスト作品", "", "", "日本語フォルダ")
@@ -864,13 +875,15 @@ class TestEndToEndAppAssembly(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Build libleaf.dylib -> libmid.dylib (via @rpath) -> fake_artemis (via absolute path)
+            # Build libleaf.dylib (13.5) -> libmid.dylib (12.3) -> fake_artemis (12.0)
+            # to verify both dylib relocation AND dynamic LSMinimumSystemVersion = max(12.0, 12.3, 13.5) = 13.5.
             leaf_c = tmp_path / "leaf.c"
             leaf_c.write_text("int leaf_val(void) { return 40; }\n", encoding="utf-8")
             leaf_dylib = lib_dir / "libleaf.1.dylib"
             subprocess.run(
                 [
                     "clang",
+                    "-mmacosx-version-min=13.5",
                     "-dynamiclib",
                     "-install_name",
                     "@rpath/libleaf.1.dylib",
@@ -890,6 +903,7 @@ class TestEndToEndAppAssembly(unittest.TestCase):
             subprocess.run(
                 [
                     "clang",
+                    "-mmacosx-version-min=12.3",
                     "-dynamiclib",
                     "-install_name",
                     str(mid_dylib),
@@ -916,6 +930,7 @@ class TestEndToEndAppAssembly(unittest.TestCase):
             subprocess.run(
                 [
                     "clang",
+                    "-mmacosx-version-min=12.0",
                     str(main_c),
                     str(mid_dylib),
                     f"-Wl,-rpath,{lib_dir}",
@@ -925,6 +940,23 @@ class TestEndToEndAppAssembly(unittest.TestCase):
                 check=True,
             )
 
+            # Lightweight plan (no --bundle-libs) sees only fake_exe (12.0).
+            light_app = tmp_path / "MachoLight.app"
+            rc_light = packager.main(
+                [
+                    str(game_dir),
+                    "--binary",
+                    str(fake_exe),
+                    "--output",
+                    str(light_app),
+                    "--no-sign",
+                ]
+            )
+            self.assertEqual(rc_light, 0)
+            light_plist = plistlib.loads((light_app / "Contents" / "Info.plist").read_bytes())
+            self.assertEqual(light_plist["LSMinimumSystemVersion"], "12.0")
+
+            # Bundled libs plan sees libleaf.1.dylib (13.5) and raises LSMinimumSystemVersion to 13.5.
             out_app = tmp_path / "MachoRelocTest.app"
             rc = packager.main(
                 [
@@ -937,6 +969,9 @@ class TestEndToEndAppAssembly(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
+
+            bundled_plist = plistlib.loads((out_app / "Contents" / "Info.plist").read_bytes())
+            self.assertEqual(bundled_plist["LSMinimumSystemVersion"], "13.5")
 
             fw = out_app / "Contents" / "Frameworks"
             self.assertTrue((fw / "libmid.1.dylib").is_file())
@@ -959,6 +994,91 @@ class TestEndToEndAppAssembly(unittest.TestCase):
                 check=True,
             )
             self.assertIn("RELOC_OK=42", run_res.stdout)
+
+
+class TestMachOMinVersionParsing(unittest.TestCase):
+    def test_lc_build_version_ignores_tool_version(self) -> None:
+        sample = """\
+Load command 9
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 13.5
+      sdk 15.2
+   ntools 1
+     tool 3
+  version 27200.0
+"""
+        info = packager.parse_macho_load_commands_text(sample)
+        self.assertEqual(info.min_macos_version, "13.5")
+
+    def test_lc_version_min_macosx_and_non_macos_platform(self) -> None:
+        legacy = """\
+Load command 8
+      cmd LC_VERSION_MIN_MACOSX
+  cmdsize 16
+  version 11.4
+      sdk 12.1
+"""
+        self.assertEqual(
+            packager.parse_macho_load_commands_text(legacy).min_macos_version,
+            "11.4",
+        )
+
+        # Non-macOS platform (e.g. platform 2 = iOS) must not be parsed as macOS minos.
+        ios_sample = """\
+Load command 9
+      cmd LC_BUILD_VERSION
+  cmdsize 24
+ platform 2
+    minos 17.0
+      sdk 17.0
+"""
+        self.assertIsNone(packager.parse_macho_load_commands_text(ios_sample).min_macos_version)
+
+    def test_semantic_version_ordering_and_floor(self) -> None:
+        self.assertGreater(
+            packager.parse_macos_version("12.10"),
+            packager.parse_macos_version("12.2"),
+        )
+        self.assertGreater(
+            packager.parse_macos_version("14.0"),
+            packager.parse_macos_version("9.0"),
+        )
+        self.assertEqual(packager.format_macos_version((12, 0, 0)), "12.0")
+        self.assertEqual(packager.format_macos_version((13, 5, 1)), "13.5.1")
+
+        # Synthetic multi-Mach-O aggregation using mocked otool parsing (runs on all OSes).
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            a = p / "a.bin"
+            b = p / "b.dylib"
+            c = p / "c.dylib"
+            for f in (a, b, c):
+                f.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 16)
+
+            fake_versions = {
+                a: packager.MachOInfo(min_macos_version="10.15"),
+                b: packager.MachOInfo(min_macos_version="10.14"),
+            }
+            orig_parse = packager.parse_macho_load_commands
+            orig_which = packager.shutil.which
+            try:
+                packager.shutil.which = lambda name: "/usr/bin/otool" if name == "otool" else orig_which(name)
+                packager.parse_macho_load_commands = lambda path: fake_versions[path]
+                ver, src = packager.compute_min_macos_version([a, b])
+                self.assertEqual(ver, "11.0")
+                self.assertIsNone(src)
+
+                fake_versions[a] = packager.MachOInfo(min_macos_version="12.2")
+                fake_versions[b] = packager.MachOInfo(min_macos_version="12.10")
+                fake_versions[c] = packager.MachOInfo(min_macos_version="12.3.1")
+                ver2, src2 = packager.compute_min_macos_version([a, b, c])
+                self.assertEqual(ver2, "12.10")
+                self.assertEqual(src2, b)
+            finally:
+                packager.parse_macho_load_commands = orig_parse
+                packager.shutil.which = orig_which
 
 
 if __name__ == "__main__":

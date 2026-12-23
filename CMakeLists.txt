@@ -1,4 +1,25 @@
 cmake_minimum_required(VERSION 3.16)
+
+# Lock a predictable macOS deployment target for standalone Darwin builds
+# unless the caller (or MACOSX_DEPLOYMENT_TARGET) explicitly sets one.
+# Must run before project() so CMake initializes compiler flags accordingly.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(_artc_target_macos OFF)
+    if(DEFINED CMAKE_SYSTEM_NAME)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+            set(_artc_target_macos ON)
+        endif()
+    elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_TOOLCHAIN_FILE)
+        set(_artc_target_macos ON)
+    endif()
+    if(_artc_target_macos
+       AND (NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET OR CMAKE_OSX_DEPLOYMENT_TARGET STREQUAL "")
+       AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING
+            "Minimum macOS deployment target")
+    endif()
+endif()
+
 project(artemis_runtime VERSION 0.1.0 LANGUAGES C CXX)
 
 # Needed early: the INSTALL_INTERFACE include paths below are expressed with

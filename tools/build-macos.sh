@@ -7,11 +7,12 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BUILD="$ROOT/build-macos"
 JOBS=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+DEPLOYMENT_TARGET="12.0"
 WITH_CLI=0
 
 usage() {
     cat <<'USAGE'
-Usage: bash tools/build-macos.sh [--build-dir DIR] [--jobs N] [--with-cli]
+Usage: bash tools/build-macos.sh [--build-dir DIR] [--jobs N] [--deployment-target VER] [--with-cli]
 
 Build the Apple Silicon macOS host (artemis-mac) with Apple audio and FFmpeg video.
 The default output is <repository>/build-macos/artemis-mac.
@@ -19,10 +20,11 @@ Relative --build-dir paths are resolved against the current directory.
 This script does not install dependencies, read game data, or launch any game.
 
 Options:
-  --build-dir DIR   Output build directory (default: <repository>/build-macos)
-  --jobs N          Parallel build jobs, 1-999 (default: CPU count)
-  --with-cli        Also build the headless CLI tool (artc)
-  -h, --help        Show this help message
+  --build-dir DIR          Output build directory (default: <repository>/build-macos)
+  --jobs N                 Parallel build jobs, 1-999 (default: CPU count)
+  --deployment-target VER  macOS deployment target, e.g. 12.0 (default: 12.0)
+  --with-cli               Also build the headless CLI tool (artc)
+  -h, --help               Show this help message
 
 Prerequisites: Xcode Command Line Tools, CMake, and FFmpeg development libraries
 (pkg-config is optional). If using Homebrew: brew install cmake ffmpeg
@@ -52,6 +54,16 @@ while [ "$#" -gt 0 ]; do
             JOBS=${1#--jobs=}
             shift
             ;;
+        --deployment-target)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die '--deployment-target needs a macOS version (e.g. 12.0).'
+            DEPLOYMENT_TARGET=$2
+            shift 2
+            ;;
+        --deployment-target=*)
+            DEPLOYMENT_TARGET=${1#--deployment-target=}
+            [ -n "$DEPLOYMENT_TARGET" ] || die '--deployment-target needs a macOS version (e.g. 12.0).'
+            shift
+            ;;
         --with-cli)
             WITH_CLI=1
             shift
@@ -63,6 +75,19 @@ done
 
 case "$JOBS" in ''|*[!0-9]*|0) die '--jobs needs a positive integer.' ;; esac
 [ "${#JOBS}" -le 3 ] && [ "$JOBS" -gt 0 ] || die '--jobs must be between 1 and 999.'
+case "$DEPLOYMENT_TARGET" in
+    [0-9]*.*) ;;
+    [0-9]*) ;;
+    *) die "--deployment-target must be a numeric macOS version (e.g. 12.0), got: $DEPLOYMENT_TARGET" ;;
+esac
+case "$DEPLOYMENT_TARGET" in
+    *[!0-9.]*|.*|*.|*..*)
+        die "--deployment-target must be a numeric macOS version (e.g. 12.0), got: $DEPLOYMENT_TARGET"
+        ;;
+esac
+DEPLOY_MAJOR=${DEPLOYMENT_TARGET%%.*}
+[ -n "$DEPLOY_MAJOR" ] && [ "$DEPLOY_MAJOR" -ge 11 ] ||
+    die "--deployment-target must be macOS 11.0 or newer for Apple Silicon, got: $DEPLOYMENT_TARGET"
 [ "$(uname -s)" = Darwin ] || die 'Run this entry point on macOS. Other platforms use the normal CMake build.'
 [ "$(uname -m)" = arm64 ] || die 'Use an arm64 terminal on an Apple Silicon Mac (not a Rosetta terminal).'
 command -v cmake >/dev/null 2>&1 || die 'CMake is missing; install it first (Homebrew: brew install cmake).'
@@ -110,7 +135,7 @@ if [ "$WITH_CLI" -eq 1 ]; then
 fi
 
 printf 'Artemis macOS build\nSource: %s\nBuild:  %s\n' "$ROOT" "$BUILD"
-printf 'Host: arm64, Cocoa/OpenGL; audio: APPLE; video: FFmpeg (required); targets: %s\n' "${TARGETS[*]}"
+printf 'Host: arm64, macOS >= %s, Cocoa/OpenGL; audio: APPLE; video: FFmpeg (required); targets: %s\n' "$DEPLOYMENT_TARGET" "${TARGETS[*]}"
 if [ "$HAS_PKG_CONFIG" -eq 1 ]; then
     printf 'FFmpeg library versions (format/codec/util/resample/scale):\n'
     pkg-config --modversion libavformat libavcodec libavutil libswresample libswscale
@@ -121,6 +146,7 @@ fi
 cmake -S "$ROOT" -B "$BUILD" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
     -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$BUILD" \
     -DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE="$BUILD" \
     -DARTC_BUILD_MAC_HOST=ON \

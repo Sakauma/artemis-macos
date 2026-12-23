@@ -45,6 +45,19 @@ import pe_icon  # noqa: E402
 
 
 MAX_PFS_INDEX_BYTES = 256 * 1024 * 1024
+DEFAULT_MIN_MACOS_VERSION = "11.0"
+MACHO_MAGICS = frozenset(
+    (
+        b"\xfe\xed\xfa\xce",  # MH_MAGIC
+        b"\xce\xfa\xed\xfe",  # MH_CIGAM
+        b"\xfe\xed\xfa\xcf",  # MH_MAGIC_64
+        b"\xcf\xfa\xed\xfe",  # MH_CIGAM_64
+        b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+        b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+        b"\xca\xfe\xba\xbf",  # FAT_MAGIC_64
+        b"\xbf\xba\xfe\xca",  # FAT_CIGAM_64
+    )
+)
 SYSTEM_LIB_PREFIXES = (
     "/System/Library/",
     "/usr/lib/",
@@ -466,6 +479,7 @@ def render_info_plist(
     bundle_id: str,
     version: str,
     has_icon: bool,
+    min_system_version: str = DEFAULT_MIN_MACOS_VERSION,
 ) -> bytes:
     """Build valid XML Info.plist bytes using plistlib."""
     plist: Dict[str, object] = {
@@ -478,7 +492,7 @@ def render_info_plist(
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": version,
         "CFBundleVersion": version,
-        "LSMinimumSystemVersion": "11.0",
+        "LSMinimumSystemVersion": min_system_version,
         "NSHighResolutionCapable": True,
         "NSSupportsAutomaticGraphicsSwitching": True,
     }
@@ -581,6 +595,40 @@ class MachOInfo:
     install_id: Optional[str] = None
     deps: List[Tuple[str, bool]] = field(default_factory=list)  # (path, is_weak)
     rpaths: List[str] = field(default_factory=list)
+    min_macos_version: Optional[str] = None
+
+
+def parse_macos_version(ver: str) -> Optional[Tuple[int, int, int]]:
+    """Parse a macOS version string like '12', '12.0', or '14.2.1' to (maj, min, patch)."""
+    cleaned = ver.strip()
+    if not cleaned:
+        return None
+    parts = cleaned.split(".")
+    if not (1 <= len(parts) <= 3):
+        return None
+    nums: List[int] = []
+    for p in parts:
+        if not p.isascii() or not p.isdigit():
+            return None
+        nums.append(int(p))
+    while len(nums) < 3:
+        nums.append(0)
+    return (nums[0], nums[1], nums[2])
+
+
+def format_macos_version(parts: Tuple[int, int, int]) -> str:
+    maj, minor, patch = parts
+    return f"{maj}.{minor}.{patch}" if patch else f"{maj}.{minor}"
+
+
+def is_macho_file(path: Path) -> bool:
+    """Return True if path begins with a Mach-O or universal FAT magic header."""
+    try:
+        with path.open("rb") as fp:
+            magic = fp.read(4)
+        return magic in MACHO_MAGICS
+    except OSError:
+        return False
 
 
 def _is_system_lib(ref: str) -> bool:
@@ -595,18 +643,34 @@ def _run_checked(cmd: Sequence[str], label: str) -> subprocess.CompletedProcess[
     return res
 
 
-def parse_macho_load_commands(path: Path) -> MachOInfo:
-    """Parse LC_ID_DYLIB, LC_LOAD*_DYLIB, and LC_RPATH via `otool -l`."""
-    res = _run_checked(["otool", "-l", str(path)], f"otool -l {path.name}")
+def parse_macho_load_commands_text(text: str) -> MachOInfo:
+    """Parse `otool -l` output for dylib refs, rpaths, and minimum macOS version."""
     info = MachOInfo()
     seen_deps: set[str] = set()
     seen_rpaths: set[str] = set()
+    best_min_ver: Optional[Tuple[int, int, int]] = None
 
     current_cmd = ""
-    for raw_line in res.stdout.splitlines():
+    current_platform = ""
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if line.startswith("cmd "):
             current_cmd = line.split(None, 1)[1].strip()
+            current_platform = ""
+        elif line.startswith("platform ") and current_cmd == "LC_BUILD_VERSION":
+            current_platform = line.split(None, 1)[1].strip().lower()
+        elif line.startswith("minos ") and current_cmd == "LC_BUILD_VERSION":
+            # Only inspect macOS platform (1 / MACOS); ignore iOS/Catalyst if ever present.
+            if current_platform in ("", "1", "macos"):
+                ver_tok = line.split(None, 1)[1].strip().split()[0]
+                parsed = parse_macos_version(ver_tok)
+                if parsed is not None and (best_min_ver is None or parsed > best_min_ver):
+                    best_min_ver = parsed
+        elif line.startswith("version ") and current_cmd == "LC_VERSION_MIN_MACOSX":
+            ver_tok = line.split(None, 1)[1].strip().split()[0]
+            parsed = parse_macos_version(ver_tok)
+            if parsed is not None and (best_min_ver is None or parsed > best_min_ver):
+                best_min_ver = parsed
         elif line.startswith("name ") and current_cmd in (
             "LC_ID_DYLIB",
             "LC_LOAD_DYLIB",
@@ -635,7 +699,81 @@ def parse_macho_load_commands(path: Path) -> MachOInfo:
             if val and val not in seen_rpaths:
                 seen_rpaths.add(val)
                 info.rpaths.append(val)
+    if best_min_ver is not None:
+        info.min_macos_version = format_macos_version(best_min_ver)
     return info
+
+
+def parse_macho_load_commands(path: Path) -> MachOInfo:
+    """Parse LC_ID_DYLIB, LC_LOAD*_DYLIB, LC_RPATH, and min macOS version via `otool -l`."""
+    res = _run_checked(["otool", "-l", str(path)], f"otool -l {path.name}")
+    return parse_macho_load_commands_text(res.stdout)
+
+
+def compute_min_macos_version(
+    macho_paths: Sequence[Path],
+    floor: str = DEFAULT_MIN_MACOS_VERSION,
+) -> Tuple[str, Optional[Path]]:
+    """Return the highest minimum macOS version required across Mach-O binaries (>= floor)."""
+    floor_tuple = parse_macos_version(floor) or (11, 0, 0)
+    best_ver = floor_tuple
+    best_src: Optional[Path] = None
+    if not shutil.which("otool"):
+        return format_macos_version(best_ver), best_src
+    for path in macho_paths:
+        if not path.is_file() or not is_macho_file(path):
+            continue
+        info = parse_macho_load_commands(path)
+        if not info.min_macos_version:
+            continue
+        parsed = parse_macos_version(info.min_macos_version)
+        if parsed is not None and parsed > best_ver:
+            best_ver = parsed
+            best_src = path
+    return format_macos_version(best_ver), best_src
+
+
+def _discover_transitive_macho_paths(orig_exe_path: Path) -> List[Path]:
+    """Read-only BFS over non-system transitive dylibs for planning min macOS version."""
+    if not shutil.which("otool") or not is_macho_file(orig_exe_path):
+        return []
+    fallback_dirs = _homebrew_fallback_dirs()
+    exe_info = parse_macho_load_commands(orig_exe_path)
+    seen_real: set[Path] = {orig_exe_path.resolve()}
+    result: List[Path] = [orig_exe_path]
+    queue: deque[Tuple[Path, Path]] = deque()
+
+    def enqueue(resolved: Path) -> None:
+        real = resolved.resolve()
+        if real in seen_real:
+            return
+        seen_real.add(real)
+        result.append(real)
+        queue.append((resolved, real))
+
+    for dep_ref, _is_weak in exe_info.deps:
+        if _is_system_lib(dep_ref):
+            continue
+        resolved = _resolve_dylib_ref(
+            dep_ref, orig_exe_path, exe_info.rpaths, orig_exe_path, exe_info.rpaths, fallback_dirs
+        )
+        if resolved is not None:
+            enqueue(resolved)
+
+    while queue:
+        src_ref, real_path = queue.popleft()
+        info = parse_macho_load_commands(real_path)
+        for dep_ref, _is_weak in info.deps:
+            if _is_system_lib(dep_ref):
+                continue
+            if info.install_id and dep_ref == info.install_id:
+                continue
+            resolved = _resolve_dylib_ref(
+                dep_ref, src_ref, info.rpaths, orig_exe_path, exe_info.rpaths, fallback_dirs
+            )
+            if resolved is not None:
+                enqueue(resolved)
+    return result
 
 
 def _otool_linked_libs(path: Path) -> List[str]:
@@ -991,6 +1129,8 @@ class PackPlan:
     bundle_libs: bool
     install_applications: bool
     no_sign: bool
+    min_macos_version: str = DEFAULT_MIN_MACOS_VERSION
+    min_macos_source: Optional[str] = None
 
 
 def build_pack_plan(args: argparse.Namespace) -> PackPlan:
@@ -1049,6 +1189,17 @@ def build_pack_plan(args: argparse.Namespace) -> PackPlan:
         args.binary, args.build_dir, dry_run=args.dry_run
     )
 
+    min_macos_version = DEFAULT_MIN_MACOS_VERSION
+    min_macos_source: Optional[str] = None
+    if binary_path is not None and is_macho_file(binary_path) and shutil.which("otool"):
+        if args.bundle_libs:
+            macho_inputs = _discover_transitive_macho_paths(binary_path)
+        else:
+            macho_inputs = [binary_path]
+        min_macos_version, src_path = compute_min_macos_version(macho_inputs)
+        if src_path is not None:
+            min_macos_source = src_path.name
+
     return PackPlan(
         discovery=discovery,
         app_name=app_name,
@@ -1065,6 +1216,8 @@ def build_pack_plan(args: argparse.Namespace) -> PackPlan:
         bundle_libs=bool(args.bundle_libs),
         install_applications=bool(args.install_applications),
         no_sign=bool(args.no_sign),
+        min_macos_version=min_macos_version,
+        min_macos_source=min_macos_source,
     )
 
 
@@ -1100,6 +1253,12 @@ def print_plan(plan: PackPlan, dry_run: bool) -> None:
         print(f"  Binary:        (will auto-build via tools/build-macos.sh -> {plan.autobuild_dir})")
     print(f"  Icon source:   {plan.icon_source or '(none)'}")
     print(f"  Bundle libs:   {'yes (self-contained Frameworks)' if plan.bundle_libs else 'no (lightweight)'}")
+    if plan.binary_path is None:
+        print(f"  Min macOS:     >={DEFAULT_MIN_MACOS_VERSION} (computed from Mach-O after build)")
+    elif plan.min_macos_source:
+        print(f"  Min macOS:     {plan.min_macos_version} (from {plan.min_macos_source})")
+    else:
+        print(f"  Min macOS:     {plan.min_macos_version}")
     print(f"  Code sign:     {'skip (--no-sign)' if plan.no_sign else 'ad-hoc + verify'}")
     if plan.install_applications:
         install_dst = Path.home() / "Applications" / f"{plan.bundle_stem}.app"
@@ -1148,19 +1307,43 @@ def execute_pack(plan: PackPlan) -> Path:
                 file=sys.stderr,
             )
 
-    # 3. Write Info.plist and validate with plutil on macOS.
+    # 3. Optional recursive dylib bundling & relocation (runs before Info.plist
+    #    so LSMinimumSystemVersion reflects every bundled Mach-O binary).
+    bundled_dylibs: List[Path] = []
+    if plan.bundle_libs:
+        bundled_dylibs = bundle_and_relocate_dylibs(
+            orig_exe_path=plan.binary_path,
+            bundled_exe_path=bundled_bin,
+            frameworks_dir=frameworks_dir,
+        )
+        print(
+            f"  [libs] bundled & relocated {len(bundled_dylibs)} dylib(s) into "
+            "Contents/Frameworks/ (0 /opt/homebrew or /usr/local refs)"
+        )
+
+    # 4. Compute LSMinimumSystemVersion from artemis-mac + bundled Frameworks,
+    #    write Info.plist, and validate with plutil on macOS.
+    min_macos_ver, min_macos_src = compute_min_macos_version([bundled_bin] + bundled_dylibs)
+    if min_macos_src is not None:
+        print(
+            f"  [plist] LSMinimumSystemVersion={min_macos_ver} "
+            f"(highest Mach-O minos from {min_macos_src.name})"
+        )
+    else:
+        print(f"  [plist] LSMinimumSystemVersion={min_macos_ver}")
     plist_path = contents / "Info.plist"
     plist_bytes = render_info_plist(
         app_name=plan.app_name,
         bundle_id=plan.bundle_id,
         version=plan.version,
         has_icon=has_icon,
+        min_system_version=min_macos_ver,
     )
     plist_path.write_bytes(plist_bytes)
     if shutil.which("plutil"):
         _run_checked(["plutil", "-lint", str(plist_path)], "plutil -lint Info.plist")
 
-    # 4. Write Bash 3.2-safe Contents/MacOS/run launcher.
+    # 5. Write Bash 3.2-safe Contents/MacOS/run launcher.
     run_path = macos_dir / "run"
     run_path.write_text(
         render_launcher_script(
@@ -1172,18 +1355,6 @@ def execute_pack(plan: PackPlan) -> Path:
         encoding="utf-8",
     )
     os.chmod(run_path, 0o755)
-
-    # 5. Optional recursive dylib bundling & relocation.
-    if plan.bundle_libs:
-        bundled_dylibs = bundle_and_relocate_dylibs(
-            orig_exe_path=plan.binary_path,
-            bundled_exe_path=bundled_bin,
-            frameworks_dir=frameworks_dir,
-        )
-        print(
-            f"  [libs] bundled & relocated {len(bundled_dylibs)} dylib(s) into "
-            "Contents/Frameworks/ (0 /opt/homebrew or /usr/local refs)"
-        )
 
     # 6. Ad-hoc signing & verification.
     if not plan.no_sign:
