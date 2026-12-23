@@ -282,6 +282,12 @@ target_compile_features(android_jni_util_regressions PRIVATE cxx_std_17)
 target_include_directories(android_jni_util_regressions PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 add_test(NAME android_jni_util_regressions COMMAND android_jni_util_regressions)
 
+add_executable(mac_host_logic_regressions
+    mac_host_logic_regressions.cpp
+    ../src/host/mac_dev_script.cpp)
+target_link_libraries(mac_host_logic_regressions PRIVATE artemis_core)
+add_test(NAME mac_host_logic_regressions COMMAND mac_host_logic_regressions)
+
 find_program(ARTC_PYTHON3 NAMES python3 python)
 if(ARTC_PYTHON3)
     add_test(NAME android_exports_checker

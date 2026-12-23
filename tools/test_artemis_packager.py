@@ -755,6 +755,35 @@ class TestEndToEndAppAssembly(unittest.TestCase):
                 ["--os", "android", "--save-dir", str(override_save)],
             )
 
+            # 7. Missing game directory fallback:
+            #    - Non-interactive mode prints stderr and exits 1.
+            #    - Interactive Finder mode (-psn_*) on macOS prints stderr AND hands off
+            #      to artemis-mac with --missing-game-dir so the GUI alert/picker opens.
+            shutil.rmtree(moved_dir)
+            missing_noninteractive = subprocess.run(
+                [str(custom_out / "Contents" / "MacOS" / "run")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(missing_noninteractive.returncode, 1)
+            self.assertIn("game data directory not found", missing_noninteractive.stderr)
+
+            if sys.platform == "darwin":
+                missing_finder = subprocess.run(
+                    ["env", "-i", str(custom_out / "Contents" / "MacOS" / "run"), "-psn_0_54321"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("game data directory not found", missing_finder.stderr)
+                payload_missing = json.loads(missing_finder.stdout)
+                self.assertEqual(payload_missing["argv"][0], "--missing-game-dir")
+                self.assertEqual(
+                    Path(payload_missing["argv"][1]).resolve(),
+                    moved_dir.resolve(),
+                )
+                self.assertIn("--os", payload_missing["argv"])
+
     def test_build_scripts_syntax_and_help(self) -> None:
         for script in ("build-macos.sh", "build-henpri-macos.sh"):
             path = TOOLS_DIR / script

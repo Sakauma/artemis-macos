@@ -552,21 +552,61 @@ def render_launcher_script(
         "else\n"
         '    GAME_DIR="$DEFAULT_GAME_DIR"\n'
         "fi\n\n"
-        'if [ ! -e "$GAME_DIR" ]; then\n'
-        "    printf 'Artemis launcher: game data directory not found: %s\\n' \"$GAME_DIR\" >&2\n"
-        "    exit 1\n"
-        "fi\n\n"
         "HAS_SAVE_DIR_ARG=0\n"
         "HAS_OS_ARG=0\n"
+        "HAS_PSN_ARG=0\n"
+        "IS_HEADLESS=0\n"
+        'if [ -n "${ARTC_NONINTERACTIVE:-}" ] || [ "${ARTC_FIXED_CLOCK:-0}" = "1" ] || '
+        '[ -n "${ARTC_NO_PRESENT:-}" ] || [ -n "${CI:-}" ]; then\n'
+        "    IS_HEADLESS=1\n"
+        "fi\n"
         'if [ "$#" -gt 0 ]; then\n'
         '    for arg in "$@"; do\n'
         '        case "$arg" in\n'
+        "            -psn_*) HAS_PSN_ARG=1 ;;\n"
         "            --save-dir) HAS_SAVE_DIR_ARG=1 ;;\n"
         "            --os) HAS_OS_ARG=1 ;;\n"
+        "            --frames|--exit-at-frame|--snapshot|--snap-window|--tap|--key|"
+        "--hover|--flick|--calllua|--savetag|--load-slot|--movie|--dump-layers|--ui-dump)\n"
+        "                IS_HEADLESS=1 ;;\n"
         "        esac\n"
         "    done\n"
         "fi\n\n"
-        'ARGS=("$GAME_DIR")\n'
+        "IS_INTERACTIVE=0\n"
+        'if [ "$IS_HEADLESS" -eq 0 ] && [ "$(uname -s)" = "Darwin" ]; then\n'
+        '    if [ "$HAS_PSN_ARG" -eq 1 ]; then\n'
+        "        IS_INTERACTIVE=1\n"
+        '    elif [ -n "${XPC_SERVICE_NAME:-}" ]; then\n'
+        '        case "$XPC_SERVICE_NAME" in\n'
+        "            application.*) IS_INTERACTIVE=1 ;;\n"
+        "        esac\n"
+        '    elif [ -t 0 ] && [ -t 2 ] && [ -z "${SSH_CONNECTION:-}" ] && [ -z "${SSH_TTY:-}" ]; then\n'
+        "        IS_INTERACTIVE=1\n"
+        "    fi\n"
+        "fi\n\n"
+        "ARGS=()\n"
+        'if [ ! -e "$GAME_DIR" ]; then\n'
+        "    printf 'Artemis launcher: game data directory not found: %s\\n' \"$GAME_DIR\" >&2\n"
+        '    if [ "$IS_INTERACTIVE" -eq 0 ]; then\n'
+        "        exit 1\n"
+        "    fi\n"
+        '    if [ -x "$MACOS_DIR/artemis-mac" ]; then\n'
+        '        ARGS+=(--missing-game-dir "$GAME_DIR")\n'
+        "    else\n"
+        '        if command -v osascript >/dev/null 2>&1; then\n'
+        '            osascript - "$DEFAULT_APP_NAME" "$GAME_DIR" <<\'APPLESCRIPT\' >/dev/null 2>&1 || true\n'
+        "on run argv\n"
+        "    set appTitle to item 1 of argv\n"
+        "    set missingDir to item 2 of argv\n"
+        '    display alert appTitle message ("Game data directory not found: " & missingDir) as critical buttons {"OK"} default button "OK"\n'
+        "end run\n"
+        "APPLESCRIPT\n"
+        "        fi\n"
+        "        exit 1\n"
+        "    fi\n"
+        "else\n"
+        '    ARGS+=("$GAME_DIR")\n'
+        "fi\n\n"
         'if [ "$HAS_OS_ARG" -eq 0 ]; then\n'
         '    ARGS+=(--os "$TARGET_OS")\n'
         "fi\n"

@@ -241,9 +241,18 @@ endif()
 # ---- native macOS GL host (Cocoa window + legacy OpenGL context) ----
 if(ARTC_BUILD_MAC_HOST)
     enable_language(OBJCXX)
-    add_executable(artemis-mac ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_main.mm)
+    add_executable(artemis-mac
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_main.mm
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_dev_script.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_host_bridge.mm
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_gamepad.mm)
     target_compile_options(artemis-mac PRIVATE -Wall -Wextra -Wno-deprecated-declarations)
-    target_link_libraries(artemis-mac PRIVATE ${_artc_desktop_gl_target} "-framework Cocoa")
+    target_link_libraries(artemis-mac PRIVATE
+        ${_artc_desktop_gl_target}
+        "-framework Cocoa"
+        "-framework GameController"
+        "-framework QuartzCore"
+        "-framework CoreVideo")
 endif()
 
 # ---- install rules (T3-1): downstream integration should not hand-copy so's
