@@ -228,14 +228,16 @@ void TestVSyncFramePacer() {
         Check(steps == 60, "120Hz ProMotion display paces steadily to 60fps (60/120 steps)");
     }
 
-    // 4. 144Hz external monitor: averages 60fps (60 steps in 144 callbacks).
-    {
+    // 4. High-refresh monitors (72/75/80/90/100/144/240Hz) all pace smoothly to 60fps.
+    for (int hz : {72, 75, 80, 90, 100, 144, 240}) {
         VSyncFramePacer pacer;
         int steps = 0;
-        for (int i = 0; i < 144; ++i) {
-            if (pacer.ShouldStep(i * (1.0 / 144.0))) ++steps;
+        for (int i = 0; i < hz * 2; ++i) {
+            if (pacer.ShouldStep(i * (1.0 / hz))) ++steps;
         }
-        Check(steps >= 59 && steps <= 61, "144Hz display paces to ~60fps");
+        const double fps = steps / 2.0;
+        Check(fps >= 59.0 && fps <= 61.0,
+              std::to_string(hz) + "Hz display paces to ~60fps (got " + std::to_string(fps) + ")");
     }
 
     // 5. Large sleep/wake timestamp jump triggers a single clean step, no spiral.

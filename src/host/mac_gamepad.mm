@@ -13,7 +13,7 @@
 namespace artc {
 namespace host {
 
-struct MacGamepadManager::Impl {
+struct MacGamepadManager::Impl : std::enable_shared_from_this<MacGamepadManager::Impl> {
     KeyEmitFn emit_key;
     IsActiveFn is_active;
     GamepadKeyReducer reducer;
@@ -21,10 +21,11 @@ struct MacGamepadManager::Impl {
     id disconnect_observer = nil;
     bool started = false;
 
-    static GamepadSnapshot SampleAllControllers() {
+    static GamepadSnapshot SampleAllControllers(GCController *excluding) {
         GamepadSnapshot agg;
         NSArray<GCController *> *controllers = [GCController controllers];
         for (GCController *ctrl in controllers) {
+            if (excluding && ctrl == excluding) continue;
             if (GCExtendedGamepad *gp = ctrl.extendedGamepad) {
                 agg.button_a = agg.button_a || gp.buttonA.pressed;
                 agg.button_b = agg.button_b || gp.buttonB.pressed;
@@ -56,35 +57,36 @@ struct MacGamepadManager::Impl {
         return agg;
     }
 
-    void Reconcile() {
+    void Reconcile(GCController *excluding = nil) {
         if (!started) return;
         if (is_active && !is_active()) {
             reducer.ReleaseAll(emit_key);
             return;
         }
-        reducer.Apply(SampleAllControllers(), emit_key);
+        reducer.Apply(SampleAllControllers(excluding), emit_key);
     }
 
     void AttachController(GCController *ctrl) {
         if (!ctrl) return;
         ctrl.handlerQueue = dispatch_get_main_queue();
-        Impl *self = this;
+        std::weak_ptr<Impl> weak = shared_from_this();
         if (GCExtendedGamepad *gp = ctrl.extendedGamepad) {
             gp.valueChangedHandler = ^(GCExtendedGamepad *gamepad, GCControllerElement *element) {
                 (void)gamepad;
                 (void)element;
-                self->Reconcile();
+                if (auto self = weak.lock()) self->Reconcile();
             };
         } else if (GCMicroGamepad *mg = ctrl.microGamepad) {
             mg.valueChangedHandler = ^(GCMicroGamepad *gamepad, GCControllerElement *element) {
                 (void)gamepad;
                 (void)element;
-                self->Reconcile();
+                if (auto self = weak.lock()) self->Reconcile();
             };
         }
         NSString *vendor = ctrl.vendorName ?: @"Gamepad";
+        const char *vendor_utf8 = [vendor UTF8String];
         artc::Log(kLogInfo, std::string("mac host: gamepad connected -> ") +
-                                [vendor UTF8String]);
+                                (vendor_utf8 ? vendor_utf8 : "Gamepad"));
     }
 
     void DetachController(GCController *ctrl) {
@@ -92,12 +94,13 @@ struct MacGamepadManager::Impl {
         if (GCExtendedGamepad *gp = ctrl.extendedGamepad) gp.valueChangedHandler = nil;
         if (GCMicroGamepad *mg = ctrl.microGamepad) mg.valueChangedHandler = nil;
         NSString *vendor = ctrl.vendorName ?: @"Gamepad";
+        const char *vendor_utf8 = [vendor UTF8String];
         artc::Log(kLogInfo, std::string("mac host: gamepad disconnected -> ") +
-                                [vendor UTF8String]);
+                                (vendor_utf8 ? vendor_utf8 : "Gamepad"));
     }
 };
 
-MacGamepadManager::MacGamepadManager() : impl_(std::make_unique<Impl>()) {}
+MacGamepadManager::MacGamepadManager() : impl_(std::make_shared<Impl>()) {}
 MacGamepadManager::~MacGamepadManager() { Stop(); }
 
 void MacGamepadManager::Start(KeyEmitFn emit_key, IsActiveFn is_active) {
@@ -107,26 +110,28 @@ void MacGamepadManager::Start(KeyEmitFn emit_key, IsActiveFn is_active) {
     impl_->started = true;
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-    Impl *raw = impl_.get();
+    std::weak_ptr<Impl> weak = impl_;
     impl_->connect_observer = [nc
         addObserverForName:GCControllerDidConnectNotification
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification *note) {
-                    if (!raw->started) return;
+                    auto self = weak.lock();
+                    if (!self || !self->started) return;
                     GCController *ctrl = note.object;
-                    raw->AttachController(ctrl);
-                    raw->Reconcile();
+                    self->AttachController(ctrl);
+                    self->Reconcile();
                 }];
     impl_->disconnect_observer = [nc
         addObserverForName:GCControllerDidDisconnectNotification
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification *note) {
-                    if (!raw->started) return;
+                    auto self = weak.lock();
+                    if (!self || !self->started) return;
                     GCController *ctrl = note.object;
-                    raw->DetachController(ctrl);
-                    raw->Reconcile();
+                    self->DetachController(ctrl);
+                    self->Reconcile(ctrl);
                 }];
 #if !__has_feature(objc_arc)
     [impl_->connect_observer retain];

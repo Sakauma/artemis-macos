@@ -555,8 +555,10 @@ def render_launcher_script(
         "HAS_SAVE_DIR_ARG=0\n"
         "HAS_OS_ARG=0\n"
         "HAS_PSN_ARG=0\n"
+        "HAS_HELP_ARG=0\n"
         "IS_HEADLESS=0\n"
-        'if [ -n "${ARTC_NONINTERACTIVE:-}" ] || [ "${ARTC_FIXED_CLOCK:-0}" = "1" ] || '
+        'if { [ -n "${ARTC_NONINTERACTIVE:-}" ] && [ "${ARTC_NONINTERACTIVE}" != "0" ]; } || '
+        '[ "${ARTC_FIXED_CLOCK:-0}" = "1" ] || '
         '[ -n "${ARTC_NO_PRESENT:-}" ] || [ -n "${CI:-}" ]; then\n'
         "    IS_HEADLESS=1\n"
         "fi\n"
@@ -564,6 +566,7 @@ def render_launcher_script(
         '    for arg in "$@"; do\n'
         '        case "$arg" in\n'
         "            -psn_*) HAS_PSN_ARG=1 ;;\n"
+        "            -h|--help) HAS_HELP_ARG=1 ;;\n"
         "            --save-dir) HAS_SAVE_DIR_ARG=1 ;;\n"
         "            --os) HAS_OS_ARG=1 ;;\n"
         "            --frames|--exit-at-frame|--snapshot|--snap-window|--tap|--key|"
@@ -572,15 +575,20 @@ def render_launcher_script(
         "        esac\n"
         "    done\n"
         "fi\n\n"
+        'if [ "$HAS_HELP_ARG" -eq 1 ]; then\n'
+        '    exec "$MACOS_DIR/artemis-mac" --help\n'
+        "fi\n\n"
         "IS_INTERACTIVE=0\n"
         'if [ "$IS_HEADLESS" -eq 0 ] && [ "$(uname -s)" = "Darwin" ]; then\n'
         '    if [ "$HAS_PSN_ARG" -eq 1 ]; then\n'
         "        IS_INTERACTIVE=1\n"
-        '    elif [ -n "${XPC_SERVICE_NAME:-}" ]; then\n'
-        '        case "$XPC_SERVICE_NAME" in\n'
+        "    else\n"
+        '        case "${XPC_SERVICE_NAME:-}" in\n'
         "            application.*) IS_INTERACTIVE=1 ;;\n"
         "        esac\n"
-        '    elif [ -t 0 ] && [ -t 2 ] && [ -z "${SSH_CONNECTION:-}" ] && [ -z "${SSH_TTY:-}" ]; then\n'
+        "    fi\n"
+        '    if [ "$IS_INTERACTIVE" -eq 0 ] && [ -t 0 ] && [ -t 2 ] && '
+        '[ -z "${SSH_CONNECTION:-}" ] && [ -z "${SSH_TTY:-}" ]; then\n'
         "        IS_INTERACTIVE=1\n"
         "    fi\n"
         "fi\n\n"

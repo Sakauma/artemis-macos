@@ -71,12 +71,15 @@ bool EnvFlagOne(const char *name) {
     return v && *v == '1';
 }
 
+bool EnvTruthy(const char *name) {
+    const char *v = std::getenv(name);
+    return v && *v != '\0' && std::strcmp(v, "0") != 0;
+}
+
 bool IsInteractiveGuiSession(const MacHostOptions &opts) {
     if (opts.HasAutomationMode()) return false;
-    if (EnvFlagOne("ARTC_NONINTERACTIVE") || EnvNonEmpty("CI")) return false;
+    if (EnvTruthy("ARTC_NONINTERACTIVE") || EnvNonEmpty("CI")) return false;
     if (opts.launched_from_finder) return true;
-    NSString *bundle_path = [[NSBundle mainBundle] bundlePath];
-    if (bundle_path && [bundle_path hasSuffix:@".app"]) return true;
     const char *xpc = std::getenv("XPC_SERVICE_NAME");
     if (xpc && std::strncmp(xpc, "application.", 12) == 0) return true;
     if (::isatty(STDIN_FILENO) && ::isatty(STDERR_FILENO)) {
@@ -557,21 +560,26 @@ NSSize FitStageToScreen(int stage_w, int stage_h) {
 void RevealOrOpenDirectoryInFinder(const std::string &dir_path, bool create_if_missing) {
     if (dir_path.empty()) return;
     std::error_code ec;
-    if (create_if_missing) fs::create_directories(dir_path, ec);
-    if (!fs::exists(dir_path, ec)) {
-        const fs::path parent = fs::path(dir_path).parent_path();
+    const fs::path abs_dir = fs::absolute(fs::path(dir_path), ec).lexically_normal();
+    const fs::path target = ec ? fs::path(dir_path) : abs_dir;
+    if (create_if_missing) fs::create_directories(target, ec);
+    if (!fs::exists(target, ec)) {
+        const fs::path parent = target.parent_path();
         if (!parent.empty() && fs::exists(parent, ec)) {
             NSString *ns = [NSString stringWithUTF8String:parent.string().c_str()];
             if (ns) [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:ns]];
         }
         return;
     }
-    NSString *ns = [NSString stringWithUTF8String:dir_path.c_str()];
+    NSString *ns = [NSString stringWithUTF8String:target.string().c_str()];
     if (ns) [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:ns]];
 }
 
 bool SaveFrameSnapshot() {
     if (!g_engine || !g_engine->ctx) return false;
+    if (g_main_window && [[g_main_window contentView] isKindOfClass:[NSOpenGLView class]]) {
+        [[(NSOpenGLView *)[g_main_window contentView] openGLContext] makeCurrentContext];
+    }
     SnapshotImage image;
     std::vector<uint8_t> png;
     if (!g_engine->ctx->compositor().Snapshot(image) ||
@@ -627,6 +635,11 @@ bool SaveFrameSnapshot() {
 - (BOOL)panel:(id)sender shouldEnableURL:(NSURL *)url {
     (void)sender;
     if (!url) return NO;
+    NSNumber *is_pkg = nil;
+    if ([url getResourceValue:&is_pkg forKey:NSURLIsPackageKey error:nil] &&
+        [is_pkg boolValue]) {
+        return NO;
+    }
     NSNumber *is_dir = nil;
     if ([url getResourceValue:&is_dir forKey:NSURLIsDirectoryKey error:nil] &&
         [is_dir boolValue]) {
@@ -642,9 +655,6 @@ static bool PromptUserForGamePath(std::string &chosen_path_out,
     EnsureCocoaAppForModalUI();
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     ArctGameOpenPanelDelegate *panel_delegate = [[ArctGameOpenPanelDelegate alloc] init];
-#if !__has_feature(objc_arc)
-    [panel_delegate autorelease];
-#endif
     [panel setDelegate:panel_delegate];
     [panel setCanChooseDirectories:YES];
     [panel setCanChooseFiles:YES];
@@ -653,8 +663,14 @@ static bool PromptUserForGamePath(std::string &chosen_path_out,
     NSString *msg = [NSString stringWithUTF8String:prompt_message.c_str()];
     [panel setMessage:msg ?: @"请选择包含 .pfs 封包或 system.ini 的游戏目录，或直接选择主 .pfs 文件。"];
     [panel setPrompt:@"打开游戏"];
-    if ([panel runModal] == NSModalResponseOK && [panel URL]) {
-        NSString *p = [[panel URL] path];
+    const NSModalResponse resp = [panel runModal];
+    NSURL *chosen_url = (resp == NSModalResponseOK) ? [panel URL] : nil;
+    [panel setDelegate:nil];
+#if !__has_feature(objc_arc)
+    [panel_delegate release];
+#endif
+    if (chosen_url) {
+        NSString *p = [chosen_url path];
         if (p && [p length] > 0) {
             chosen_path_out = [p UTF8String];
             return true;
@@ -699,17 +715,24 @@ static bool PromptOpenFailedAlert(const std::string &failed_path) {
 
 // ---------------------------------------------------------------------------
 
+@class ArctView;
+
+struct CVDisplayLinkState {
+    ArctView *view = nil; // touched only on main thread while active == true
+    std::atomic<bool> active{false};
+    std::atomic<bool> tick_pending{false};
+};
+
 @interface ArctView : NSOpenGLView {
-@public
-    std::atomic<bool> cv_tick_pending_;
-    std::atomic<bool> frame_loop_active_;
 @private
+    std::atomic<bool> frame_loop_active_;
     CGFloat wheel_accum_;
     int wheel_dir_;
     NSEventModifierFlags mod_flags_;
     NSTimer *timer_;
     id ca_display_link_;
     CVDisplayLinkRef cv_display_link_;
+    std::shared_ptr<CVDisplayLinkState> *cv_callback_ctx_;
     VSyncFramePacer pacer_;
 }
 - (void)releaseModifiers;
@@ -731,10 +754,11 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
     (void)inNow;
     (void)flagsIn;
     (void)flagsOut;
-    ArctView *view = (__bridge ArctView *)displayLinkContext;
-    if (!view || !view->frame_loop_active_.load(std::memory_order_acquire))
-        return kCVReturnSuccess;
-    if (view->cv_tick_pending_.exchange(true, std::memory_order_acq_rel))
+    auto *holder = static_cast<std::shared_ptr<CVDisplayLinkState> *>(displayLinkContext);
+    if (!holder || !*holder) return kCVReturnSuccess;
+    std::shared_ptr<CVDisplayLinkState> state = *holder;
+    if (!state->active.load(std::memory_order_acquire)) return kCVReturnSuccess;
+    if (state->tick_pending.exchange(true, std::memory_order_acq_rel))
         return kCVReturnSuccess;
     double ts = CACurrentMediaTime();
     if (inOutputTime && inOutputTime->videoTimeScale > 0) {
@@ -742,7 +766,9 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
              static_cast<double>(inOutputTime->videoTimeScale);
     }
     dispatch_async(dispatch_get_main_queue(), ^{
-        [view handleCVDisplayLinkTimestamp:ts];
+        state->tick_pending.store(false, std::memory_order_release);
+        if (!state->active.load(std::memory_order_acquire) || !state->view) return;
+        [state->view handleCVDisplayLinkTimestamp:ts];
     });
     return kCVReturnSuccess;
 }
@@ -758,7 +784,7 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
         timer_ = nil;
         ca_display_link_ = nil;
         cv_display_link_ = nullptr;
-        cv_tick_pending_.store(false);
+        cv_callback_ctx_ = nullptr;
         frame_loop_active_.store(false);
     }
     return self;
@@ -785,7 +811,6 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
 - (void)startFrameLoopWithAutomation:(BOOL)automation {
     [self stopFrameLoop];
     pacer_.Reset();
-    cv_tick_pending_.store(false);
     frame_loop_active_.store(true);
 
     if (automation) {
@@ -823,16 +848,24 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
 
     if (CVDisplayLinkCreateWithActiveCGDisplays(&cv_display_link_) == kCVReturnSuccess &&
         cv_display_link_) {
+        auto state = std::make_shared<CVDisplayLinkState>();
+        state->view = self;
+        state->active.store(true, std::memory_order_release);
+        cv_callback_ctx_ = new std::shared_ptr<CVDisplayLinkState>(std::move(state));
         if (CVDisplayLinkSetOutputCallback(cv_display_link_, ArctCVDisplayLinkCallback,
-                                           (__bridge void *)self) == kCVReturnSuccess) {
+                                           cv_callback_ctx_) == kCVReturnSuccess) {
             [self updateDisplayLinkScreen];
             if (CVDisplayLinkStart(cv_display_link_) == kCVReturnSuccess) {
                 Log(kLogInfo, "mac host: frame scheduler = CVDisplayLink (60fps paced)");
                 return;
             }
         }
+        (*cv_callback_ctx_)->active.store(false, std::memory_order_release);
+        (*cv_callback_ctx_)->view = nil;
         CVDisplayLinkRelease(cv_display_link_);
         cv_display_link_ = nullptr;
+        delete cv_callback_ctx_;
+        cv_callback_ctx_ = nullptr;
     }
 
     timer_ = [NSTimer timerWithTimeInterval:1.0 / 60.0
@@ -867,12 +900,21 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
         ca_display_link_ = nil;
     }
 #endif
+    if (cv_callback_ctx_ && *cv_callback_ctx_) {
+        // Clear view and active synchronously on main thread before stopping
+        // CVDisplayLink so any already-queued main-queue block becomes a no-op.
+        (*cv_callback_ctx_)->active.store(false, std::memory_order_release);
+        (*cv_callback_ctx_)->view = nil;
+    }
     if (cv_display_link_) {
         CVDisplayLinkStop(cv_display_link_);
         CVDisplayLinkRelease(cv_display_link_);
         cv_display_link_ = nullptr;
     }
-    cv_tick_pending_.store(false);
+    if (cv_callback_ctx_) {
+        delete cv_callback_ctx_;
+        cv_callback_ctx_ = nullptr;
+    }
 }
 
 - (void)resetFramePacer {
@@ -904,7 +946,6 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
 #endif
 
 - (void)handleCVDisplayLinkTimestamp:(double)ts {
-    cv_tick_pending_.store(false, std::memory_order_release);
     if (!frame_loop_active_.load(std::memory_order_acquire)) return;
     if (pacer_.ShouldStep(ts)) {
         [self tickFrame];

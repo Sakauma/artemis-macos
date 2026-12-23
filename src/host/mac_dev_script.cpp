@@ -315,7 +315,13 @@ bool WriteSnapshotFileExclusive(const std::string &path,
                                 const std::vector<uint8_t> &png) {
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return false;
-    return WriteAllToFd(fd, png);
+    if (!WriteAllToFd(fd, png)) {
+        const int saved = errno;
+        ::unlink(path.c_str());
+        errno = saved;
+        return false;
+    }
+    return true;
 }
 
 void DispatchScriptedActionsForFrame(long long frame_index,
@@ -514,7 +520,10 @@ bool SaveTimestampedScreenshot(const std::string &dir,
             if (errno == EEXIST) continue;
             return false;
         }
-        if (!WriteAllToFd(fd, png)) return false;
+        if (!WriteAllToFd(fd, png)) {
+            ::unlink(cand.c_str());
+            return false;
+        }
         saved_path_out = cand.string();
         return true;
     }
@@ -540,16 +549,19 @@ bool VSyncFramePacer::ShouldStep(double timestamp_sec) {
         accum_ = 0.0;
         return true;
     }
-    // Native ~60Hz (59.94Hz / 60Hz with jitter): lock 1:1 with zero remainder drift.
-    if (dt >= 0.0145 && dt <= 0.0205) {
+    // 60Hz (59.94Hz / 60Hz with jitter) or slower/hitched intervals: step 1:1
+    // with zero debt carry-over to avoid spiral-of-death.
+    if (dt >= 0.0145) {
         accum_ = 0.0;
         return true;
     }
+    // High-refresh displays (72/75/80/90/100/120/144/240Hz): accumulate
+    // intervals and step smoothly at 60fps while preserving fractional carry.
     accum_ += dt;
     constexpr double kStepThreshold = kTargetStepSec - 0.0012;
     if (accum_ >= kStepThreshold) {
         accum_ = std::max(0.0, accum_ - kTargetStepSec);
-        if (accum_ > 0.5 * kTargetStepSec) accum_ = 0.0;
+        if (accum_ >= kTargetStepSec) accum_ = 0.0;
         return true;
     }
     return false;

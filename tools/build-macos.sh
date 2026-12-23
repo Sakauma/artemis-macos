@@ -76,13 +76,8 @@ done
 case "$JOBS" in ''|*[!0-9]*|0) die '--jobs needs a positive integer.' ;; esac
 [ "${#JOBS}" -le 3 ] && [ "$JOBS" -gt 0 ] || die '--jobs must be between 1 and 999.'
 case "$DEPLOYMENT_TARGET" in
-    [0-9]*.*) ;;
-    [0-9]*) ;;
-    *) die "--deployment-target must be a numeric macOS version (e.g. 12.0), got: $DEPLOYMENT_TARGET" ;;
-esac
-case "$DEPLOYMENT_TARGET" in
-    *[!0-9.]*|.*|*.|*..*)
-        die "--deployment-target must be a numeric macOS version (e.g. 12.0), got: $DEPLOYMENT_TARGET"
+    ""|*[!0-9.]*|.*|*.|*..*|*.*.*.*)
+        die "--deployment-target must be a numeric macOS version (e.g. 12.0 or 13.5.1), got: $DEPLOYMENT_TARGET"
         ;;
 esac
 DEPLOY_MAJOR=${DEPLOYMENT_TARGET%%.*}

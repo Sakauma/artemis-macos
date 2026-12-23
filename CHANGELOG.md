@@ -15,7 +15,7 @@
 - **VSync 帧调度**：交互渲染模式优先启用 `CADisplayLink`（`@available(macOS 14.0, *)`，旧系统平滑回退 `CVDisplayLink` / `NSTimer`）并配合 `VSyncFramePacer` 在 60Hz / 120Hz ProMotion / 144Hz 屏幕下稳定按 60fps 步进，保持 `revision_` 静止帧跳过 `flushBuffer` 省电门控；自动化验收模式严格保持确定性 `NSTimer` 计时与退出行为。
 
 ### 封包流式视频 I/O 与遮罩合成热路径优化
-- `Pf8Reader` 新增零分配 `ReadRangeInto` 与 `DuplicateFd`；`PackManager` 新增线程安全的 `OpenStream`、`FileSize`、`ReadRange`、`ReadRangeInto`（优先级与 `Read` 100% 对齐，流对象持有独立描述符，支持并发 `pread` 与跨块 PF8 XOR 相位解密）。
+- `Pf8Reader` 新增零分配 `ReadRangeInto`、`DuplicateFd` 与引用计数 `SharedFd`；`PackManager` 新增线程安全的 `OpenStream`、`FileSize`、`ReadRange`、`ReadRangeInto`（优先级与 `Read` 100% 对齐，流对象共享封包描述符或持有独立散文件描述符，支持并发 `pread` 与跨块 PF8 XOR 相位解密）。
 - `VideoDecoder` / `VideoPlayer` 新增流式 `DataSource` 重载与 `OpenPackVideoSource`，通过 64 KiB FFmpeg `AVIOContext` 流式播放大体积正片与 `*_m.ogv` 透明遮罩影片（零整文件百兆缓冲分配），同时 100% 保留原有 `Open(Bytes, Bytes)` 内存重载；补齐散文件覆写、补丁覆写与 PF8 跨块 seek 合成回归测试。
 - 优化 `ConvertFrame` 遮罩 alpha 合并热路径：缓存 `SwsContext` 规格、消除多余缓冲重分配，连续行跨度下走扁平路径（ARM64 NEON `vld4q_u8`/`vst4q_u8` 向量化 + 4 像素展开标量回退），与标量输出逐比特一致。
 

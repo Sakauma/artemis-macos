@@ -46,7 +46,7 @@ bool TagXxx(const std::string& tag, TagAttrs& attrs);
 
 Reader 持有文件描述符，按偏移使用 `pread`，不复制 Reader 对象。XOR 相位从每个文件数据的起点计算，分段读取（`Pf8Reader::ReadRange` / `ReadRangeInto`）也沿用该相位。
 
-`PackManager` 提供与 `Read()` 优先级完全一致（本地散文件 > 高编号补丁包 > 基础包 > `FileProvider` sidecar）的线程安全范围流式读取：`OpenStream` / `FileSize` / `ReadRange` / `ReadRangeInto`。`PackManager::Stream` 通过 `fcntl(F_DUPFD_CLOEXEC)` 或独立散文件 fd 持有自有描述符，即使宿主析构或重开 `PackManager` 也不会悬空。`VideoDecoder` / `VideoPlayer` 支持通过 `OpenPackVideoSource` + 自定义 FFmpeg `AVIOContext` 流式播放正片与 `*_m.ogv` 透明遮罩影片，同时保留原有的 `Open(Bytes, Bytes)` 内存重载；`ConvertFrame` 的遮罩合成在连续跨度下走扁平路径（ARM64 NEON 16 像素向量化 + 标量回退），像素结果与标量逐字节拷贝完全一致。
+`PackManager` 提供与 `Read()` 优先级完全一致（本地散文件 > 高编号补丁包 > 基础包 > `FileProvider` sidecar）的线程安全范围流式读取：`OpenStream` / `FileSize` / `ReadRange` / `ReadRangeInto`。`PackManager::Stream` 通过引用计数的 `SharedFd` 共享封包描述符（零额外 fd 复制）或持有独立散文件 fd，即使宿主析构或重开 `PackManager` 也不会悬空。`VideoDecoder` / `VideoPlayer` 支持通过 `OpenPackVideoSource` + 自定义 FFmpeg `AVIOContext` 流式播放正片与 `*_m.ogv` 透明遮罩影片，同时保留原有的 `Open(Bytes, Bytes)` 内存重载；`ConvertFrame` 的遮罩合成在连续跨度下走扁平路径（ARM64 NEON 16 像素向量化 + 标量回退），像素结果与标量逐字节拷贝完全一致。
 
 ## 6. 存档
 
@@ -148,12 +148,6 @@ macOS 宿主（`src/host/`）拆分为职责清晰的模块：`mac_main.mm`（�
 
 暂停时停止游戏时钟并丢弃物理输入；macOS 窗口失焦（`windowDidResignKey`）会同时释放键盘修饰键与手柄按键/快进状态。恢复后先处理已请求的 reset，否则取消暂停前的拖拽，再接收新输入。
 
-## 17. `[callnative]` 模块化注册表与部署目标
-
-`LuaEngine` 提供大小写不敏感、路径剥离与 `.dll` 后缀归一化的 `[callnative]` 注册表：`RegisterNativeModule(dll_name, handler)` / `UnregisterNativeModule` / `HasNativeModule`（同时保留旧版 `SetNativeCallHandler` 作为兜底）。内置 `iarsys64.dll`（及 `iarsys32.dll` / `iarsys.dll`）窗口工具包适配器位于 `src/script/native_modules.{h,cpp}`，由桌面宿主通过 `RegisterBuiltinIarsysModule` 安装；未注册的未知 DLL 返回 `""` 并按归一化模块名记录一次 `WARN` 诊断告警。
-
-顶层 `CMakeLists.txt`（独立 Darwin 构建且调用方未显式设置时）和 `tools/build-macos.sh --deployment-target` 默认锁定 `CMAKE_OSX_DEPLOYMENT_TARGET=12.0`；`tools/artemis-pack-macos.py` 在打包时解析 `artemis-mac` 及全部 `Contents/Frameworks/*.dylib` 的 `otool -l`（`LC_BUILD_VERSION` `minos` / `LC_VERSION_MIN_MACOSX` `version`），自动将 `Info.plist` 的 `LSMinimumSystemVersion` 设为所有 Mach-O 的最高最低版本（不低于 `11.0`）。
-
 <a id="16-嵌入宿主与官方-android-产物"></a>
 
 ## 16. 嵌入宿主与 Android
@@ -163,3 +157,9 @@ macOS 宿主（`src/host/`）拆分为职责清晰的模块：`mac_main.mm`（�
 Android 保留 `libartemis.so`、NativeActivity 入口、JNI 方法以及 C/C++ 音频钩子。下游加载器可把文件命名为 `libartemis-clean.so`，引擎目标仍保持原名。
 
 窗口替换复用 EGL context，暂时绑定 parking pbuffer，保留会话。真正的 context loss 会暂停渲染；显式 reset 则重新启动会话。接口签名、导出和设备操作分别检查。
+
+## 17. `[callnative]` 模块化注册表与部署目标
+
+`LuaEngine` 提供大小写不敏感、路径剥离与 `.dll` 后缀归一化的 `[callnative]` 注册表：`RegisterNativeModule(dll_name, handler)` / `UnregisterNativeModule` / `HasNativeModule`（同时保留旧版 `SetNativeCallHandler` 作为兜底）。内置 `iarsys64.dll`（及 `iarsys32.dll` / `iarsys.dll`）窗口工具包适配器位于 `src/script/native_modules.{h,cpp}`，由桌面宿主通过 `RegisterBuiltinIarsysModule` 安装；未注册的未知 DLL 返回 `""` 并按归一化模块名记录一次 `WARN` 诊断告警。
+
+顶层 `CMakeLists.txt`（独立 Darwin 构建且调用方未显式设置时）和 `tools/build-macos.sh --deployment-target` 默认锁定 `CMAKE_OSX_DEPLOYMENT_TARGET=12.0`；`tools/artemis-pack-macos.py` 在打包时解析 `artemis-mac` 及全部 `Contents/Frameworks/*.dylib` 的 `otool -l`（`LC_BUILD_VERSION` `minos` / `LC_VERSION_MIN_MACOSX` `version`），自动将 `Info.plist` 的 `LSMinimumSystemVersion` 设为所有 Mach-O 的最高最低版本（不低于 `11.0`）。

@@ -34,18 +34,20 @@ jobs:
 
       - name: Resolve release metadata
         id: meta
+        env:
+          INPUT_VERSION_LABEL: ${{ github.event.inputs.version_label }}
+          INPUT_DEPLOYMENT_TARGET: ${{ github.event.inputs.deployment_target }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
-          elif [ -n "${{ github.event.inputs.version_label }}" ]; then
-            TAG="${{ github.event.inputs.version_label }}"
+          elif [ -n "${INPUT_VERSION_LABEL}" ]; then
+            TAG="${INPUT_VERSION_LABEL}"
           else
             TAG="dev-$(git rev-parse --short HEAD)"
           fi
-          DEPLOY="${{ github.event.inputs.deployment_target }}"
-          DEPLOY="${DEPLOY:-12.0}"
+          DEPLOY="${INPUT_DEPLOYMENT_TARGET:-12.0}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "deploy=${DEPLOY}" >> "$GITHUB_OUTPUT"
           echo "archive=artemis-macos-${TAG}-macos-arm64.tar.gz" >> "$GITHUB_OUTPUT"

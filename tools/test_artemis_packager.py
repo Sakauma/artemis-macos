@@ -756,10 +756,20 @@ class TestEndToEndAppAssembly(unittest.TestCase):
             )
 
             # 7. Missing game directory fallback:
+            #    - --help still forwards to artemis-mac cleanly even when game dir is missing.
             #    - Non-interactive mode prints stderr and exits 1.
-            #    - Interactive Finder mode (-psn_*) on macOS prints stderr AND hands off
+            #    - Interactive Finder (-psn_* / XPC_SERVICE_NAME=application.*) and local
+            #      macOS Terminal (PTY with XPC_SERVICE_NAME=0) print stderr AND hand off
             #      to artemis-mac with --missing-game-dir so the GUI alert/picker opens.
             shutil.rmtree(moved_dir)
+            help_when_missing = subprocess.run(
+                [str(custom_out / "Contents" / "MacOS" / "run"), "--help"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(help_when_missing.stdout)["argv"], ["--help"])
+
             missing_noninteractive = subprocess.run(
                 [str(custom_out / "Contents" / "MacOS" / "run")],
                 capture_output=True,
@@ -784,6 +794,60 @@ class TestEndToEndAppAssembly(unittest.TestCase):
                 )
                 self.assertIn("--os", payload_missing["argv"])
 
+                # Modern macOS LaunchServices sets XPC_SERVICE_NAME=application.* (no -psn_*).
+                missing_xpc = subprocess.run(
+                    [
+                        "env",
+                        "-i",
+                        "XPC_SERVICE_NAME=application.local.artemis.demo.1234",
+                        str(custom_out / "Contents" / "MacOS" / "run"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(
+                    json.loads(missing_xpc.stdout)["argv"][0], "--missing-game-dir"
+                )
+
+                # Local macOS Terminal has PTY stdin/stderr AND XPC_SERVICE_NAME=0.
+                import pty
+                import select
+
+                master_fd, slave_fd = pty.openpty()
+                try:
+                    term_env = {"PATH": "/usr/bin:/bin", "XPC_SERVICE_NAME": "0"}
+                    proc = subprocess.Popen(
+                        [str(custom_out / "Contents" / "MacOS" / "run")],
+                        stdin=slave_fd,
+                        stdout=slave_fd,
+                        stderr=slave_fd,
+                        env=term_env,
+                        close_fds=True,
+                    )
+                    os.close(slave_fd)
+                    slave_fd = -1
+                    buf = bytearray()
+                    while True:
+                        ready, _, _ = select.select([master_fd], [], [], 2.0)
+                        if not ready:
+                            break
+                        try:
+                            chunk = os.read(master_fd, 4096)
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                        except OSError:
+                            break
+                    rc_term = proc.wait(timeout=2.0)
+                finally:
+                    if slave_fd >= 0:
+                        os.close(slave_fd)
+                    os.close(master_fd)
+                term_text = buf.decode("utf-8", errors="replace")
+                self.assertEqual(rc_term, 0, term_text)
+                self.assertIn("--missing-game-dir", term_text)
+
     def test_build_scripts_syntax_and_help(self) -> None:
         for script in ("build-macos.sh", "build-henpri-macos.sh"):
             path = TOOLS_DIR / script
@@ -797,7 +861,7 @@ class TestEndToEndAppAssembly(unittest.TestCase):
             self.assertIn("--with-cli", hlp.stdout)
 
         # Validate --deployment-target argument rejection without building.
-        for bad_ver in ("10.15", "abc", "12..0", ".12"):
+        for bad_ver in ("10.15", "abc", "12..0", ".12", "12.0.0.1"):
             res = subprocess.run(
                 ["bash", str(TOOLS_DIR / "build-macos.sh"), "--deployment-target", bad_ver],
                 capture_output=True,

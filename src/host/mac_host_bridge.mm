@@ -567,6 +567,7 @@ void InstallMacHostBridge(LuaEngine &lua, MacHostBridgeCallbacks callbacks) {
     });
 
     static MacTextInputBackend backend;
+    backend.Close();
     backend.SetCallbacks(cbs);
     lua.SetTextInputBackend(&backend);
 }
