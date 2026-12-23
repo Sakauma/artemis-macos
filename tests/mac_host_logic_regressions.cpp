@@ -103,6 +103,106 @@ void TestCliParsingAndPsnFiltering() {
     }
 }
 
+void TestInteractiveGuiSessionDetection() {
+    using namespace artc::host;
+
+    // 1. Finder -psn_* missing-game-dir handoff via Contents/MacOS/run:
+    //    run strips -psn_* and exports ARTC_LAUNCHED_FROM_FINDER=1 with no XPC/TTY.
+    {
+        const char *argv[] = {"artemis-mac", "--missing-game-dir", "/missing/game",
+                              "--os", "windows"};
+        MacHostOptions opts;
+        std::string err;
+        Check(ParseMacHostArgs(5, argv, opts, err) == ParseArgsStatus::kOk,
+              "handoff argv parses cleanly");
+        Check(!opts.launched_from_finder,
+              "stripped -psn_* leaves opts.launched_from_finder false");
+
+        InteractiveSessionEnv env;
+        env.launched_from_finder_env = true;
+        Check(IsInteractiveGuiSession(opts, env),
+              "ARTC_LAUNCHED_FROM_FINDER=1 enables interactive GUI session without XPC/TTY");
+
+        // ARTC_NONINTERACTIVE, CI, and automation flags must still override Finder handoff.
+        InteractiveSessionEnv env_nonint = env;
+        env_nonint.noninteractive = true;
+        Check(!IsInteractiveGuiSession(opts, env_nonint),
+              "ARTC_NONINTERACTIVE overrides ARTC_LAUNCHED_FROM_FINDER");
+
+        InteractiveSessionEnv env_ci = env;
+        env_ci.ci = true;
+        Check(!IsInteractiveGuiSession(opts, env_ci),
+              "CI overrides ARTC_LAUNCHED_FROM_FINDER");
+
+        MacHostOptions auto_opts = opts;
+        auto_opts.exit_at_frame = 5;
+        Check(!IsInteractiveGuiSession(auto_opts, env),
+              "automation --frames overrides ARTC_LAUNCHED_FROM_FINDER");
+
+        MacHostOptions fixed_opts = opts;
+        fixed_opts.fixed_clock = true;
+        Check(!IsInteractiveGuiSession(fixed_opts, env),
+              "ARTC_FIXED_CLOCK overrides ARTC_LAUNCHED_FROM_FINDER");
+    }
+
+    // 2. Direct -psn_* invocation, LaunchServices XPC, local TTY, and non-interactive paths.
+    {
+        MacHostOptions opts;
+        InteractiveSessionEnv bare_env;
+        Check(!IsInteractiveGuiSession(opts, bare_env),
+              "bare non-TTY non-Finder session is non-interactive");
+
+        MacHostOptions psn_opts;
+        psn_opts.launched_from_finder = true;
+        Check(IsInteractiveGuiSession(psn_opts, bare_env),
+              "direct -psn_* enables interactive GUI session");
+
+        InteractiveSessionEnv xpc_env;
+        xpc_env.xpc_service_name = "application.local.artemis.demo.1234";
+        Check(IsInteractiveGuiSession(opts, xpc_env),
+              "XPC_SERVICE_NAME=application.* enables interactive GUI session");
+
+        InteractiveSessionEnv xpc_zero;
+        xpc_zero.xpc_service_name = "0";
+        Check(!IsInteractiveGuiSession(opts, xpc_zero),
+              "XPC_SERVICE_NAME=0 without TTY is non-interactive");
+
+        InteractiveSessionEnv tty_env = xpc_zero;
+        tty_env.stdin_is_tty = true;
+        tty_env.stderr_is_tty = true;
+        Check(IsInteractiveGuiSession(opts, tty_env),
+              "local TTY without SSH is interactive");
+
+        InteractiveSessionEnv ssh_env = tty_env;
+        ssh_env.has_ssh = true;
+        Check(!IsInteractiveGuiSession(opts, ssh_env),
+              "SSH TTY is non-interactive");
+    }
+
+    // 3. QueryInteractiveSessionEnv honors ARTC_LAUNCHED_FROM_FINDER=1 vs 0/unset.
+    {
+        const char *prev = std::getenv("ARTC_LAUNCHED_FROM_FINDER");
+        std::string saved = prev ? std::string(prev) : std::string();
+        const bool had_prev = prev != nullptr;
+
+        ::setenv("ARTC_LAUNCHED_FROM_FINDER", "1", 1);
+        Check(QueryInteractiveSessionEnv().launched_from_finder_env,
+              "QueryInteractiveSessionEnv detects ARTC_LAUNCHED_FROM_FINDER=1");
+
+        ::setenv("ARTC_LAUNCHED_FROM_FINDER", "0", 1);
+        Check(!QueryInteractiveSessionEnv().launched_from_finder_env,
+              "QueryInteractiveSessionEnv treats ARTC_LAUNCHED_FROM_FINDER=0 as false");
+
+        ::unsetenv("ARTC_LAUNCHED_FROM_FINDER");
+        Check(!QueryInteractiveSessionEnv().launched_from_finder_env,
+              "QueryInteractiveSessionEnv treats unset ARTC_LAUNCHED_FROM_FINDER as false");
+
+        if (had_prev) {
+            ::setenv("ARTC_LAUNCHED_FROM_FINDER", saved.c_str(), 1);
+        }
+    }
+}
+
 void TestGamepadReducerAndHysteresis() {
     using namespace artc::host;
     GamepadKeyReducer reducer;
@@ -288,6 +388,7 @@ void TestScreenshotPathsAndCollisionSafety() {
 
 int main() {
     TestCliParsingAndPsnFiltering();
+    TestInteractiveGuiSessionDetection();
     TestGamepadReducerAndHysteresis();
     TestVSyncFramePacer();
     TestScreenshotPathsAndCollisionSafety();

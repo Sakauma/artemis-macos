@@ -450,6 +450,7 @@ def resolve_binary_path(
         resolved_build_dir = REPO_ROOT / "build-macos"
         candidates.append(REPO_ROOT / "build-macos" / "artemis-mac")
         candidates.append(REPO_ROOT / "build-henpri" / "artemis-mac")
+        candidates.append(REPO_ROOT / "bin" / "artemis-mac")
 
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
@@ -459,9 +460,10 @@ def resolve_binary_path(
         return None, resolved_build_dir
 
     build_script = TOOLS_DIR / "build-macos.sh"
-    if not build_script.is_file():
+    if not build_script.is_file() or not (REPO_ROOT / "CMakeLists.txt").is_file():
         raise PackagerError(
-            f"artemis-mac binary not found and {build_script} is missing; pass --binary"
+            "artemis-mac binary not found and source tree/build script is unavailable "
+            "for auto-build; pass --binary"
         )
     print(f"[build] artemis-mac not found; building via {build_script} -> {resolved_build_dir}")
     cmd = ["bash", str(build_script), "--build-dir", str(resolved_build_dir)]
@@ -591,6 +593,9 @@ def render_launcher_script(
         '[ -z "${SSH_CONNECTION:-}" ] && [ -z "${SSH_TTY:-}" ]; then\n'
         "        IS_INTERACTIVE=1\n"
         "    fi\n"
+        "fi\n\n"
+        'if [ "$HAS_PSN_ARG" -eq 1 ] && [ "$IS_INTERACTIVE" -eq 1 ]; then\n'
+        "    export ARTC_LAUNCHED_FROM_FINDER=1\n"
         "fi\n\n"
         "ARGS=()\n"
         'if [ ! -e "$GAME_DIR" ]; then\n'
@@ -1457,7 +1462,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--binary",
-        help="Prebuilt artemis-mac binary (else auto-locates build-macos/artemis-mac or builds via build-macos.sh)",
+        help="Prebuilt artemis-mac binary (else auto-locates build-macos/artemis-mac, bin/artemis-mac, or builds via build-macos.sh)",
     )
     parser.add_argument(
         "--build-dir",

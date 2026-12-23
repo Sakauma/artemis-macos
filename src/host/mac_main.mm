@@ -61,32 +61,9 @@ NSString *AppNameString() {
     return [NSString stringWithUTF8String:g_app_name.c_str()] ?: @"Artemis";
 }
 
-bool EnvNonEmpty(const char *name) {
-    const char *v = std::getenv(name);
-    return v && *v != '\0';
-}
-
 bool EnvFlagOne(const char *name) {
     const char *v = std::getenv(name);
     return v && *v == '1';
-}
-
-bool EnvTruthy(const char *name) {
-    const char *v = std::getenv(name);
-    return v && *v != '\0' && std::strcmp(v, "0") != 0;
-}
-
-bool IsInteractiveGuiSession(const MacHostOptions &opts) {
-    if (opts.HasAutomationMode()) return false;
-    if (EnvTruthy("ARTC_NONINTERACTIVE") || EnvNonEmpty("CI")) return false;
-    if (opts.launched_from_finder) return true;
-    const char *xpc = std::getenv("XPC_SERVICE_NAME");
-    if (xpc && std::strncmp(xpc, "application.", 12) == 0) return true;
-    if (::isatty(STDIN_FILENO) && ::isatty(STDERR_FILENO)) {
-        if (EnvNonEmpty("SSH_CONNECTION") || EnvNonEmpty("SSH_TTY")) return false;
-        return true;
-    }
-    return false;
 }
 
 void EnsureCocoaAppForModalUI() {
@@ -1272,7 +1249,8 @@ int main(int argc, char **argv) {
             return 2;
         }
 
-        const bool interactive = IsInteractiveGuiSession(g_opts);
+        const bool interactive =
+            IsInteractiveGuiSession(g_opts, QueryInteractiveSessionEnv());
 
         // Handle missing game directory delegated by .app launcher.
         if (g_opts.game_path.empty() && !g_opts.missing_game_dir.empty()) {

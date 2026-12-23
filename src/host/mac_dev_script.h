@@ -113,8 +113,22 @@ enum class ParseArgsStatus {
     kError,
 };
 
+struct InteractiveSessionEnv {
+    bool noninteractive = false;
+    bool ci = false;
+    bool launched_from_finder_env = false;
+    std::string xpc_service_name;
+    bool stdin_is_tty = false;
+    bool stderr_is_tty = false;
+    bool has_ssh = false;
+};
+
 ParseArgsStatus ParseMacHostArgs(int argc, const char *const *argv,
                                  MacHostOptions &out, std::string &error_msg);
+
+InteractiveSessionEnv QueryInteractiveSessionEnv();
+bool IsInteractiveGuiSession(const MacHostOptions &opts,
+                             const InteractiveSessionEnv &env);
 
 void PrintMacHostUsage(std::FILE *stream);
 

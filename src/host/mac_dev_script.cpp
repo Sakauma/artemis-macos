@@ -68,7 +68,44 @@ bool WriteAllToFd(int fd, const std::vector<uint8_t> &data) {
     return ::close(fd) == 0;
 }
 
+bool EnvNonEmpty(const char *name) {
+    const char *v = std::getenv(name);
+    return v && *v != '\0';
+}
+
+bool EnvTruthy(const char *name) {
+    const char *v = std::getenv(name);
+    return v && *v != '\0' && std::strcmp(v, "0") != 0;
+}
+
 } // namespace
+
+InteractiveSessionEnv QueryInteractiveSessionEnv() {
+    InteractiveSessionEnv env;
+    env.noninteractive = EnvTruthy("ARTC_NONINTERACTIVE");
+    env.ci = EnvNonEmpty("CI");
+    env.launched_from_finder_env = EnvTruthy("ARTC_LAUNCHED_FROM_FINDER");
+    if (const char *xpc = std::getenv("XPC_SERVICE_NAME"); xpc && *xpc) {
+        env.xpc_service_name = xpc;
+    }
+    env.stdin_is_tty = ::isatty(STDIN_FILENO) != 0;
+    env.stderr_is_tty = ::isatty(STDERR_FILENO) != 0;
+    env.has_ssh = EnvNonEmpty("SSH_CONNECTION") || EnvNonEmpty("SSH_TTY");
+    return env;
+}
+
+bool IsInteractiveGuiSession(const MacHostOptions &opts,
+                             const InteractiveSessionEnv &env) {
+    if (opts.HasAutomationMode()) return false;
+    if (env.noninteractive || env.ci) return false;
+    if (opts.launched_from_finder || env.launched_from_finder_env) return true;
+    if (env.xpc_service_name.rfind("application.", 0) == 0) return true;
+    if (env.stdin_is_tty && env.stderr_is_tty) {
+        if (env.has_ssh) return false;
+        return true;
+    }
+    return false;
+}
 
 void PrintMacHostUsage(std::FILE *stream) {
     std::fprintf(stream,

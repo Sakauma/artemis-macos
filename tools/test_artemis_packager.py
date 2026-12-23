@@ -569,7 +569,11 @@ class TestEndToEndAppAssembly(unittest.TestCase):
         path.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
-            "print(json.dumps({'argv': sys.argv[1:], 'app_name': os.environ.get('ARTC_APP_NAME', '')}))\n",
+            "print(json.dumps({\n"
+            "    'argv': sys.argv[1:],\n"
+            "    'app_name': os.environ.get('ARTC_APP_NAME', ''),\n"
+            "    'launched_from_finder': os.environ.get('ARTC_LAUNCHED_FROM_FINDER', ''),\n"
+            "}))\n",
             encoding="utf-8",
         )
         os.chmod(path, 0o755)
@@ -793,6 +797,22 @@ class TestEndToEndAppAssembly(unittest.TestCase):
                     moved_dir.resolve(),
                 )
                 self.assertIn("--os", payload_missing["argv"])
+                self.assertFalse(any(a.startswith("-psn_") for a in payload_missing["argv"]))
+                self.assertEqual(payload_missing["launched_from_finder"], "1")
+
+                # Non-interactive / CI / automation flags must still exit 1 even with -psn_*.
+                for override_cmd in (
+                    ["env", "-i", "ARTC_NONINTERACTIVE=1", str(custom_out / "Contents" / "MacOS" / "run"), "-psn_0_54321"],
+                    ["env", "-i", "CI=1", str(custom_out / "Contents" / "MacOS" / "run"), "-psn_0_54321"],
+                    ["env", "-i", str(custom_out / "Contents" / "MacOS" / "run"), "-psn_0_54321", "--frames", "1"],
+                ):
+                    override_res = subprocess.run(
+                        override_cmd,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(override_res.returncode, 1, override_cmd)
+                    self.assertIn("game data directory not found", override_res.stderr)
 
                 # Modern macOS LaunchServices sets XPC_SERVICE_NAME=application.* (no -psn_*).
                 missing_xpc = subprocess.run(
@@ -806,9 +826,9 @@ class TestEndToEndAppAssembly(unittest.TestCase):
                     text=True,
                     check=True,
                 )
-                self.assertEqual(
-                    json.loads(missing_xpc.stdout)["argv"][0], "--missing-game-dir"
-                )
+                payload_xpc = json.loads(missing_xpc.stdout)
+                self.assertEqual(payload_xpc["argv"][0], "--missing-game-dir")
+                self.assertEqual(payload_xpc["launched_from_finder"], "")
 
                 # Local macOS Terminal has PTY stdin/stderr AND XPC_SERVICE_NAME=0.
                 import pty
@@ -847,6 +867,79 @@ class TestEndToEndAppAssembly(unittest.TestCase):
                 term_text = buf.decode("utf-8", errors="replace")
                 self.assertEqual(rc_term, 0, term_text)
                 self.assertIn("--missing-game-dir", term_text)
+
+    def test_release_archive_bin_binary_autodiscovery(self) -> None:
+        """Extracted release archives keep artemis-mac under bin/ with no build-macos/ or src/."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stage = tmp_path / "artemis-macos-v9.9.9-macos-arm64"
+            (stage / "tools").mkdir(parents=True)
+            (stage / "bin").mkdir(parents=True)
+            shutil.copyfile(TOOLS_DIR / "artemis-pack-macos.py", stage / "tools" / "artemis-pack-macos.py")
+            shutil.copyfile(TOOLS_DIR / "pe_icon.py", stage / "tools" / "pe_icon.py")
+            stage_bin = self._make_mock_binary(stage / "bin" / "artemis-mac")
+
+            game_dir = tmp_path / "ReleaseArchiveGame"
+            game_dir.mkdir()
+            (game_dir / "system.ini").write_text(
+                "[WINDOWS]\nTITLE=ArchiveDemo\nWIDTH=1280\nHEIGHT=720\n",
+                encoding="utf-8",
+            )
+            out_app = tmp_path / "ArchiveDemo.app"
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(stage / "tools" / "artemis-pack-macos.py"),
+                    str(game_dir),
+                    "--output",
+                    str(out_app),
+                    "--no-sign",
+                ],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn(str(stage_bin.resolve()), res.stdout)
+            bundled_bin = out_app / "Contents" / "MacOS" / "artemis-mac"
+            self.assertTrue(bundled_bin.is_file())
+            self.assertEqual(bundled_bin.read_bytes(), stage_bin.read_bytes())
+
+            run_out = subprocess.run(
+                [str(out_app / "Contents" / "MacOS" / "run")],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(run_out.stdout)
+            self.assertEqual(Path(payload["argv"][0]).resolve(), game_dir.resolve())
+
+            # build-macos/artemis-mac still takes precedence over bin/artemis-mac when both exist.
+            orig_root = packager.REPO_ROOT
+            orig_tools = packager.TOOLS_DIR
+            try:
+                packager.REPO_ROOT = stage
+                packager.TOOLS_DIR = stage / "tools"
+
+                found, autobuild = packager.resolve_binary_path(None, None, dry_run=False)
+                self.assertEqual(found, stage_bin.resolve())
+                self.assertIsNone(autobuild)
+
+                (stage / "build-macos").mkdir()
+                build_bin = self._make_mock_binary(stage / "build-macos" / "artemis-mac")
+                found2, autobuild2 = packager.resolve_binary_path(None, None, dry_run=False)
+                self.assertEqual(found2, build_bin.resolve())
+                self.assertIsNone(autobuild2)
+
+                # Removing both binaries in an extracted archive (no CMakeLists.txt) fails cleanly.
+                build_bin.unlink()
+                stage_bin.unlink()
+                with self.assertRaises(packager.PackagerError):
+                    packager.resolve_binary_path(None, None, dry_run=False)
+            finally:
+                packager.REPO_ROOT = orig_root
+                packager.TOOLS_DIR = orig_tools
 
     def test_build_scripts_syntax_and_help(self) -> None:
         for script in ("build-macos.sh", "build-henpri-macos.sh"):
