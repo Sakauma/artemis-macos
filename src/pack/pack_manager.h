@@ -40,6 +40,43 @@ public:
     bool Read(const std::string &name, std::vector<uint8_t> &out) const;
     bool Exists(const std::string &name) const;
 
+    // Self-contained, thread-safe positional range stream (owns its file
+    // descriptor or memory fallback, so it remains valid even if PackManager
+    // is destroyed or re-opened). Supports concurrent POSIX pread + PF8 XOR
+    // phase decryption without whole-file buffering.
+    class Stream {
+    public:
+        ~Stream();
+        Stream(const Stream &) = delete;
+        Stream &operator=(const Stream &) = delete;
+
+        uint64_t Size() const { return size_; }
+        // Positional read up to `len` bytes at `offset` into `dst`.
+        // Thread-safe. Returns bytes read (0 on EOF or len==0), or -1 on error.
+        int64_t ReadAt(uint64_t offset, uint8_t *dst, size_t len) const;
+        bool ReadRange(uint64_t offset, size_t len, std::vector<uint8_t> &out) const;
+
+    private:
+        friend class PackManager;
+        Stream() = default;
+
+        int fd_ = -1;
+        uint64_t base_offset_ = 0;
+        uint64_t size_ = 0;
+        std::vector<uint8_t> key_;
+        std::vector<uint8_t> memory_;
+        bool use_memory_ = false;
+    };
+
+    // Thread-safe range streaming and size query with the exact same loose-file
+    // and later-pack-wins priority as Read().
+    std::shared_ptr<Stream> OpenStream(const std::string &name) const;
+    bool FileSize(const std::string &name, uint64_t &size_out) const;
+    bool ReadRange(const std::string &name, uint64_t offset, size_t len,
+                   std::vector<uint8_t> &out) const;
+    int64_t ReadRangeInto(const std::string &name, uint64_t offset,
+                          uint8_t *dst, size_t len) const;
+
     // First TTF/OTF in the chain (prefers entries under font/); "" when none.
     std::string FindFont() const;
 

@@ -12,11 +12,16 @@ public:
     bool Start(VideoDecoder::Bytes bytes, const std::string& layer, bool loop,
                bool fullscreen, int volume, double now_ms,
                VideoDecoder::Bytes mask_bytes = {});
+    bool Start(VideoDecoder::Source source, const std::string& layer, bool loop,
+               bool fullscreen, int volume, double now_ms,
+               VideoDecoder::Source mask_source = {});
     void Update(double now_ms);
     void Stop();
     bool Active() const { return active_; }
     bool Fullscreen() const { return fullscreen_; }
 private:
+    bool StartOpened(const std::string& layer, bool loop, bool fullscreen,
+                     int volume, double now_ms);
     void Present(const VideoDecoder::Frame& frame);
     Compositor& compositor_;
     Audio& audio_;

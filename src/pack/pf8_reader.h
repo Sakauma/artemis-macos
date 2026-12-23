@@ -75,6 +75,17 @@ public:
     bool ReadRange(const Pf8Entry &e, uint64_t offset, size_t len,
                    std::vector<uint8_t> &out) const;
 
+    // Zero-allocation positional read+decrypt directly into `dst` (up to `len`
+    // bytes starting at `offset`). Thread-safe via POSIX pread.
+    // Returns bytes read (0 on EOF or len==0), or -1 on I/O or bounds error.
+    int64_t ReadRangeInto(const Pf8Entry &e, uint64_t offset,
+                          uint8_t *dst, size_t len) const;
+
+    // Return a newly duplicated close-on-exec file descriptor for this pack,
+    // or -1 if closed. Caller owns and must close the returned fd.
+    int DuplicateFd() const;
+    uint64_t PackFileSize() const { return file_size_; }
+
 private:
     // Positional read off the retained pack handle (pread on POSIX — safe
     // for concurrent reads; the legacy fopen path on Windows).

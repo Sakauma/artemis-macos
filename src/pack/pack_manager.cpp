@@ -1,12 +1,20 @@
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
 #include "pack/pack_manager.h"
 #include "util/byteutil.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <utility>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace artc {
@@ -55,6 +63,91 @@ bool ReadLooseFile(const std::filesystem::path &path, std::vector<uint8_t> &out)
     out = std::move(bytes);
     return true;
 }
+
+bool PreadExact(int fd, uint64_t offset, uint8_t *dst, size_t len) {
+    if (len == 0) return true;
+    if (fd < 0 || !dst) return false;
+    const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (offset > max_off || static_cast<uint64_t>(len) > max_off - offset) return false;
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::pread(fd, dst + done, len - done,
+                                  static_cast<off_t>(offset + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void DecryptXorRange(uint8_t *data, size_t len, uint64_t offset,
+                     const std::vector<uint8_t> &key) {
+    if (key.empty() || len == 0) return;
+    const size_t klen = key.size();
+    const size_t phase = static_cast<size_t>(offset % klen);
+    for (size_t i = 0; i < len; ++i)
+        data[i] ^= key[(phase + i) % klen];
+}
+
+int OpenLooseRegularFd(const std::filesystem::path &path, uint64_t &size_out) {
+    if (path.empty()) return -1;
+    int flags = O_RDONLY;
+#if defined(O_CLOEXEC)
+    flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(path.c_str(), flags);
+    if (fd < 0) return -1;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        ::close(fd);
+        return -1;
+    }
+    size_out = static_cast<uint64_t>(st.st_size);
+    return fd;
+}
+}
+
+PackManager::Stream::~Stream() {
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
+
+int64_t PackManager::Stream::ReadAt(uint64_t offset, uint8_t *dst, size_t len) const {
+    if (len == 0) return 0;
+    if (!dst) return -1;
+    if (offset >= size_) return 0;
+    const uint64_t avail = size_ - offset;
+    const size_t want = static_cast<size_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(len), avail));
+    if (want == 0) return 0;
+    if (use_memory_) {
+        std::memcpy(dst, memory_.data() + static_cast<size_t>(offset), want);
+        return static_cast<int64_t>(want);
+    }
+    if (fd_ < 0) return -1;
+    if (base_offset_ > std::numeric_limits<uint64_t>::max() - offset) return -1;
+    if (!PreadExact(fd_, base_offset_ + offset, dst, want)) return -1;
+    DecryptXorRange(dst, want, offset, key_);
+    return static_cast<int64_t>(want);
+}
+
+bool PackManager::Stream::ReadRange(uint64_t offset, size_t len,
+                                    std::vector<uint8_t> &out) const {
+    out.clear();
+    if (size_ == 0 || len == 0) return true;
+    if (offset >= size_) return false;
+    const uint64_t avail = size_ - offset;
+    const size_t want = static_cast<size_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(len), avail));
+    out.resize(want);
+    const int64_t got = ReadAt(offset, out.data(), want);
+    if (got < 0 || static_cast<size_t>(got) != want) {
+        out.clear();
+        return false;
+    }
+    return true;
 }
 
 bool PackManager::OpenChain(const std::string &base_path,
@@ -204,6 +297,201 @@ bool PackManager::Exists(const std::string &name) const {
         return true;
     }
     return !path.empty() && std::filesystem::is_regular_file(path, error);
+}
+
+std::shared_ptr<PackManager::Stream> PackManager::OpenStream(const std::string &name) const {
+    const auto path = LoosePath(base_path_, name);
+    // 1. Loose file on local disk overrides packs (identical priority to Read()).
+    if (!provider_.read && !provider_.openRead) {
+        uint64_t loose_size = 0;
+        const int fd = OpenLooseRegularFd(path, loose_size);
+        if (fd >= 0) {
+            auto stream = std::shared_ptr<Stream>(new Stream());
+            stream->fd_ = fd;
+            stream->base_offset_ = 0;
+            stream->size_ = loose_size;
+            return stream;
+        }
+    }
+
+    // 2. Later-pack-wins across the mounted pack chain.
+    Pf8Entry entry;
+    for (auto it = packs_.rbegin(); it != packs_.rend(); ++it) {
+        const Pf8Reader &reader = **it;
+        if (!reader.Find(name, entry)) continue;
+        if (entry.offset == 0 || entry.size == 0) {
+            auto stream = std::shared_ptr<Stream>(new Stream());
+            stream->size_ = 0;
+            return stream;
+        }
+        const uint64_t pack_size = reader.PackFileSize();
+        if (entry.offset > pack_size || entry.size > pack_size - entry.offset)
+            continue;
+        const int dup_fd = reader.DuplicateFd();
+        if (dup_fd < 0) continue;
+        auto stream = std::shared_ptr<Stream>(new Stream());
+        stream->fd_ = dup_fd;
+        stream->base_offset_ = entry.offset;
+        stream->size_ = entry.size;
+        stream->key_ = reader.Key();
+        return stream;
+    }
+
+    // 3. Sidecar fallback for FileProvider hosts.
+    if (path.empty()) return nullptr;
+    if (provider_.openRead) {
+        const int fd = provider_.openRead(path.string());
+        if (fd >= 0) {
+            struct stat st{};
+            if (::fstat(fd, &st) == 0 && st.st_size >= 0) {
+                auto stream = std::shared_ptr<Stream>(new Stream());
+                stream->fd_ = fd;
+                stream->base_offset_ = 0;
+                stream->size_ = static_cast<uint64_t>(st.st_size);
+                return stream;
+            }
+            ::close(fd);
+        }
+    }
+    if (provider_.read) {
+        std::vector<uint8_t> bytes;
+        if (provider_.read(path.string(), bytes)) {
+            auto stream = std::shared_ptr<Stream>(new Stream());
+            stream->size_ = bytes.size();
+            stream->memory_ = std::move(bytes);
+            stream->use_memory_ = true;
+            return stream;
+        }
+    }
+    return nullptr;
+}
+
+bool PackManager::FileSize(const std::string &name, uint64_t &size_out) const {
+    const auto path = LoosePath(base_path_, name);
+    // 1. Loose file on local disk overrides packs.
+    if (!provider_.read && !provider_.openRead && !path.empty()) {
+        struct stat st{};
+        if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+            size_out = static_cast<uint64_t>(st.st_size);
+            return true;
+        }
+    }
+
+    // 2. Later-pack-wins across mounted packs.
+    Pf8Entry entry;
+    for (auto it = packs_.rbegin(); it != packs_.rend(); ++it) {
+        const Pf8Reader &reader = **it;
+        if (!reader.Find(name, entry)) continue;
+        if (entry.offset == 0 || entry.size == 0) {
+            size_out = 0;
+            return true;
+        }
+        const uint64_t pack_size = reader.PackFileSize();
+        if (entry.offset > pack_size || entry.size > pack_size - entry.offset)
+            continue;
+        size_out = entry.size;
+        return true;
+    }
+
+    // 3. Sidecar fallback for FileProvider hosts.
+    if (path.empty()) return false;
+    if (provider_.openRead) {
+        const int fd = provider_.openRead(path.string());
+        if (fd >= 0) {
+            struct stat st{};
+            const bool ok = (::fstat(fd, &st) == 0 && st.st_size >= 0);
+            ::close(fd);
+            if (ok) {
+                size_out = static_cast<uint64_t>(st.st_size);
+                return true;
+            }
+        }
+    }
+    if (provider_.read) {
+        std::vector<uint8_t> bytes;
+        if (provider_.read(path.string(), bytes)) {
+            size_out = bytes.size();
+            return true;
+        }
+    }
+    return false;
+}
+
+int64_t PackManager::ReadRangeInto(const std::string &name, uint64_t offset,
+                                   uint8_t *dst, size_t len) const {
+    if (len > 0 && !dst) return -1;
+    const auto path = LoosePath(base_path_, name);
+    // 1. Loose file on local disk overrides packs.
+    if (!provider_.read && !provider_.openRead) {
+        uint64_t loose_size = 0;
+        const int fd = OpenLooseRegularFd(path, loose_size);
+        if (fd >= 0) {
+            if (len == 0 || offset >= loose_size) {
+                ::close(fd);
+                return 0;
+            }
+            const uint64_t avail = loose_size - offset;
+            const size_t want = static_cast<size_t>(
+                std::min<uint64_t>(static_cast<uint64_t>(len), avail));
+            const bool ok = PreadExact(fd, offset, dst, want);
+            ::close(fd);
+            return ok ? static_cast<int64_t>(want) : -1;
+        }
+    }
+
+    // 2. Later-pack-wins across mounted packs (uses Pf8Reader retained fd via pread).
+    Pf8Entry entry;
+    for (auto it = packs_.rbegin(); it != packs_.rend(); ++it) {
+        const Pf8Reader &reader = **it;
+        if (reader.Find(name, entry)) {
+            return reader.ReadRangeInto(entry, offset, dst, len);
+        }
+    }
+
+    // 3. Sidecar fallback for FileProvider hosts.
+    auto stream = OpenStream(name);
+    if (!stream) return -1;
+    return stream->ReadAt(offset, dst, len);
+}
+
+bool PackManager::ReadRange(const std::string &name, uint64_t offset, size_t len,
+                            std::vector<uint8_t> &out) const {
+    out.clear();
+    const auto path = LoosePath(base_path_, name);
+    if (!provider_.read && !provider_.openRead) {
+        uint64_t loose_size = 0;
+        const int fd = OpenLooseRegularFd(path, loose_size);
+        if (fd >= 0) {
+            if (loose_size == 0 || len == 0) {
+                ::close(fd);
+                return true;
+            }
+            if (offset >= loose_size) {
+                ::close(fd);
+                return false;
+            }
+            const uint64_t avail = loose_size - offset;
+            const size_t want = static_cast<size_t>(
+                std::min<uint64_t>(static_cast<uint64_t>(len), avail));
+            out.resize(want);
+            const bool ok = PreadExact(fd, offset, out.data(), want);
+            ::close(fd);
+            if (!ok) out.clear();
+            return ok;
+        }
+    }
+
+    Pf8Entry entry;
+    for (auto it = packs_.rbegin(); it != packs_.rend(); ++it) {
+        const Pf8Reader &reader = **it;
+        if (reader.Find(name, entry)) {
+            return reader.ReadRange(entry, offset, len, out);
+        }
+    }
+
+    auto stream = OpenStream(name);
+    if (!stream) return false;
+    return stream->ReadRange(offset, len, out);
 }
 
 std::string PackManager::FindFont() const {

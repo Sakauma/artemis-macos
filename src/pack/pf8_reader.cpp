@@ -219,6 +219,33 @@ bool Pf8Reader::ReadRange(const Pf8Entry &e, uint64_t offset, size_t len,
     return true;
 }
 
+int64_t Pf8Reader::ReadRangeInto(const Pf8Entry &e, uint64_t offset,
+                                 uint8_t *dst, size_t len) const {
+    if (len == 0) return 0;
+    if (!dst) return -1;
+    if (e.offset == 0 || e.size == 0) return 0;
+    if (e.offset > file_size_ || e.size > file_size_ - e.offset) return -1;
+    if (offset >= e.size) return 0;
+    const uint64_t avail = static_cast<uint64_t>(e.size) - offset;
+    const size_t want = static_cast<size_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(len), avail));
+    if (!ReadAt(e.offset + offset, dst, want)) return -1;
+    DecryptRange(dst, want, offset);
+    return static_cast<int64_t>(want);
+}
+
+int Pf8Reader::DuplicateFd() const {
+    if (fd_ < 0) return -1;
+    int dup_fd = -1;
+#if defined(F_DUPFD_CLOEXEC)
+    dup_fd = ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd >= 0) return dup_fd;
+#endif
+    dup_fd = ::dup(fd_);
+    if (dup_fd >= 0) ::fcntl(dup_fd, F_SETFD, FD_CLOEXEC);
+    return dup_fd;
+}
+
 bool Pf8Reader::Read(const std::string &name, std::vector<uint8_t> &out) const {
     Pf8Entry e;
     if (!Find(name, e)) return false;

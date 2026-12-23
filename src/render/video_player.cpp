@@ -11,7 +11,21 @@ bool VideoPlayer::Start(VideoDecoder::Bytes bytes, const std::string& layer, boo
                         bool fullscreen, int volume, double now_ms,
                         VideoDecoder::Bytes mask_bytes) {
     Stop();
-    if(!decoder_.Open(std::move(bytes),std::move(mask_bytes)) || !decoder_.Advance(next_pts_ms_,next_duration_ms_)) return false;
+    if(!decoder_.Open(std::move(bytes),std::move(mask_bytes))) return false;
+    return StartOpened(layer, loop, fullscreen, volume, now_ms);
+}
+
+bool VideoPlayer::Start(VideoDecoder::Source source, const std::string& layer, bool loop,
+                        bool fullscreen, int volume, double now_ms,
+                        VideoDecoder::Source mask_source) {
+    Stop();
+    if(!decoder_.Open(std::move(source),std::move(mask_source))) return false;
+    return StartOpened(layer, loop, fullscreen, volume, now_ms);
+}
+
+bool VideoPlayer::StartOpened(const std::string& layer, bool loop, bool fullscreen,
+                              int volume, double now_ms) {
+    if(!decoder_.Advance(next_pts_ms_,next_duration_ms_)) return false;
     const double first_end=next_pts_ms_+next_duration_ms_;
     if(!decoder_.StageLookahead() || !decoder_.ConvertStaged(frame_)) return false;
     layer_=layer; audio_key_="movie:"+layer;

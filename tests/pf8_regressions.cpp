@@ -10,6 +10,7 @@
 #include "util/byteutil.h"
 #include "util/encoding.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 #include <fcntl.h>
 #include <unistd.h>
@@ -355,6 +357,175 @@ void TestNonContiguousWindowsPatchesAndLooseOverride() {
     std::filesystem::remove_all(dir);
 }
 
+void TestPackManagerStreamingAndRangeReads() {
+    const auto dir = std::filesystem::temp_directory_path() / "artc_pack_stream_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir / "movie");
+
+    auto make_payload = [](size_t len, uint8_t seed) {
+        std::vector<uint8_t> buf(len);
+        for (size_t i = 0; i < len; ++i)
+            buf[i] = static_cast<uint8_t>((i * 37u + seed * 13u + (i >> 5)) & 0xFFu);
+        return buf;
+    };
+    const auto base_blob = make_payload(4099, 1);   // spans >200 PF8 20-byte XOR periods
+    const auto patch_blob = make_payload(2503, 2);
+    const auto loose_blob = make_payload(1777, 3);
+
+    auto write_file = [](const std::filesystem::path &p, const std::vector<uint8_t> &bytes) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    };
+    write_file(dir / "root.pfs",
+               BuildPack('8', {{"movie\\base.dat", base_blob},
+                               {"movie\\override.dat", base_blob},
+                               {"movie\\loose.dat", base_blob},
+                               {"empty.bin", {}}}));
+    write_file(dir / "root.pfs.010",
+               BuildPack('8', {{"movie\\override.dat", patch_blob},
+                               {"movie\\loose.dat", patch_blob}}));
+    write_file(dir / "movie" / "loose.dat", loose_blob);
+
+    std::shared_ptr<artc::PackManager::Stream> surviving_stream;
+    {
+        artc::PackManager packs;
+        Check(packs.OpenChain((dir / "root.pfs").string(), {}),
+              "open encrypted chain for range streaming");
+
+        // FileSize aligns with loose > patch > base priority.
+        uint64_t sz = 0;
+        Check(packs.FileSize("movie/base.dat", sz) && sz == base_blob.size(),
+              "FileSize returns base PF8 entry size");
+        Check(packs.FileSize("movie/override.dat", sz) && sz == patch_blob.size(),
+              "FileSize honors patch pack override");
+        Check(packs.FileSize("movie/loose.dat", sz) && sz == loose_blob.size(),
+              "FileSize honors loose file override over packs");
+        Check(packs.FileSize("empty.bin", sz) && sz == 0,
+              "FileSize reports 0 for empty entry");
+        Check(!packs.FileSize("missing.dat", sz), "FileSize returns false for missing entry");
+
+        // Verify ReadRange & ReadRangeInto across arbitrary PF8 20-byte XOR phase boundaries.
+        const std::vector<std::pair<uint64_t, size_t>> slices = {
+            {0, 1}, {0, 19}, {0, 20}, {0, 21}, {1, 39}, {19, 43}, {20, 100},
+            {21, 512}, {1023, 777}, {2500, 100}, {4090, 50}
+        };
+        for (const auto &[off, len] : slices) {
+            std::vector<uint8_t> got;
+            Check(packs.ReadRange("movie/base.dat", off, len, got),
+                  "ReadRange PF8 base slice succeeds");
+            const size_t expected_len = std::min<size_t>(len, base_blob.size() - static_cast<size_t>(off));
+            Check(got.size() == expected_len &&
+                      std::memcmp(got.data(), base_blob.data() + off, expected_len) == 0,
+                  "ReadRange PF8 base matches XOR phase across blocks");
+
+            std::vector<uint8_t> direct(len, 0);
+            const int64_t n = packs.ReadRangeInto("movie/base.dat", off, direct.data(), len);
+            Check(n == static_cast<int64_t>(expected_len) &&
+                      std::memcmp(direct.data(), base_blob.data() + off, expected_len) == 0,
+                  "ReadRangeInto PF8 base matches exact slice");
+        }
+
+        // EOF & bounds checks
+        std::vector<uint8_t> eof_buf(16, 0);
+        Check(packs.ReadRangeInto("movie/base.dat", base_blob.size(), eof_buf.data(), 16) == 0,
+              "ReadRangeInto returns 0 at EOF");
+        Check(packs.ReadRangeInto("movie/base.dat", base_blob.size() + 100, eof_buf.data(), 16) == 0,
+              "ReadRangeInto returns 0 past EOF");
+        Check(!packs.ReadRange("movie/base.dat", base_blob.size(), 16, eof_buf),
+              "ReadRange returns false at EOF");
+        Check(packs.ReadRangeInto("missing.dat", 0, eof_buf.data(), 16) < 0,
+              "ReadRangeInto returns <0 for missing entry");
+
+        // Patch override & loose override via OpenStream + random backward/forward seeks.
+        auto s_base = packs.OpenStream("movie/base.dat");
+        auto s_patch = packs.OpenStream("movie/override.dat");
+        auto s_loose = packs.OpenStream("movie/loose.dat");
+        Check(s_base && s_base->Size() == base_blob.size(), "OpenStream base PF8");
+        Check(s_patch && s_patch->Size() == patch_blob.size(), "OpenStream patch PF8 override");
+        Check(s_loose && s_loose->Size() == loose_blob.size(), "OpenStream loose override");
+
+        auto verify_stream = [&](const std::shared_ptr<artc::PackManager::Stream> &s,
+                                 const std::vector<uint8_t> &expect, const char *label) {
+            const uint64_t offsets[] = {
+                expect.size() - 17, 0, 19, 20, 21, expect.size() / 2 + 7, 3, expect.size() - 1
+            };
+            for (uint64_t off : offsets) {
+                const size_t want = std::min<size_t>(113, expect.size() - static_cast<size_t>(off));
+                std::vector<uint8_t> buf(want);
+                const int64_t got = s->ReadAt(off, buf.data(), want);
+                Check(got == static_cast<int64_t>(want) &&
+                          std::memcmp(buf.data(), expect.data() + off, want) == 0,
+                      label);
+            }
+        };
+        verify_stream(s_base, base_blob, "stream seek read matches PF8 base");
+        verify_stream(s_patch, patch_blob, "stream seek read matches PF8 patch override");
+        verify_stream(s_loose, loose_blob, "stream seek read matches loose override");
+
+        // Concurrent multi-threaded pread + XOR decryption on the same Stream.
+        std::atomic<int> thread_errors{0};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&, t] {
+                std::vector<uint8_t> buf(257);
+                for (int iter = 0; iter < 100; ++iter) {
+                    const uint64_t off = static_cast<uint64_t>((iter * 73 + t * 19) % (base_blob.size() - 1));
+                    const size_t want = std::min<size_t>(buf.size(), base_blob.size() - static_cast<size_t>(off));
+                    const int64_t n = s_base->ReadAt(off, buf.data(), want);
+                    if (n != static_cast<int64_t>(want) ||
+                        std::memcmp(buf.data(), base_blob.data() + off, want) != 0) {
+                        thread_errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    const uint64_t loff = static_cast<uint64_t>((iter * 53 + t * 11) % (loose_blob.size() - 1));
+                    const size_t lwant = std::min<size_t>(buf.size(), loose_blob.size() - static_cast<size_t>(loff));
+                    const int64_t ln = s_loose->ReadAt(loff, buf.data(), lwant);
+                    if (ln != static_cast<int64_t>(lwant) ||
+                        std::memcmp(buf.data(), loose_blob.data() + loff, lwant) != 0) {
+                        thread_errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto &w : workers) w.join();
+        Check(thread_errors.load() == 0, "concurrent multi-thread Stream::ReadAt is race-free");
+
+        // Keep stream alive past PackManager destruction.
+        surviving_stream = s_base;
+    }
+
+    // Verify stream remains valid after PackManager is destroyed (owned dup fd).
+    {
+        std::vector<uint8_t> after_destroy(200);
+        const int64_t n = surviving_stream->ReadAt(37, after_destroy.data(), after_destroy.size());
+        Check(n == 200 && std::memcmp(after_destroy.data(), base_blob.data() + 37, 200) == 0,
+              "Stream survives PackManager destruction via owned dup fd");
+    }
+
+    // FileProvider read-only sidecar streaming fallback.
+    {
+        artc::PackManager::FileProvider provider;
+        provider.openRead = [](const std::string &p) { return ::open(p.c_str(), O_RDONLY); };
+        provider.read = [&](const std::string &, std::vector<uint8_t> &out) {
+            out = loose_blob;
+            return true;
+        };
+        artc::PackManager ppacks;
+        Check(ppacks.OpenChain((dir / "root.pfs").string(), {}, provider),
+              "open chain with FileProvider");
+        // Packed entry still wins over FileProvider sidecar.
+        auto sp = ppacks.OpenStream("movie/base.dat");
+        Check(sp && sp->Size() == base_blob.size(),
+              "FileProvider OpenStream keeps pack-first for packed entries");
+        // Missing-from-pack sidecar opens via FileProvider.
+        auto sidecar = ppacks.OpenStream("movie/sidecar_only.dat");
+        Check(sidecar && sidecar->Size() == loose_blob.size(),
+              "FileProvider OpenStream falls back to sidecar");
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
     TestEncryptedCaseAndRange();
     TestClearTextPf2();
@@ -365,6 +536,7 @@ int main() {
     TestCp932TrailBytesAndReverseTable();
     TestPf8HardeningAndSha1Empty();
     TestNonContiguousWindowsPatchesAndLooseOverride();
+    TestPackManagerStreamingAndRangeReads();
     if (g_failures == 0) std::cout << "pf8_regressions: ok\n";
     return g_failures == 0 ? 0 : 1;
 }

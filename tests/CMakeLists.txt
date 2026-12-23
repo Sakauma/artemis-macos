@@ -113,7 +113,7 @@ target_link_libraries(iet_regressions PRIVATE artemis_core)
 add_test(NAME iet_regressions COMMAND iet_regressions)
 
 add_executable(pf8_regressions pf8_regressions.cpp)
-target_link_libraries(pf8_regressions PRIVATE artemis_core)
+target_link_libraries(pf8_regressions PRIVATE artemis_core Threads::Threads)
 add_test(NAME pf8_regressions COMMAND pf8_regressions)
 
 add_executable(preprocess_regressions preprocess_regressions.cpp)
@@ -179,17 +179,23 @@ if(ARTC_DEFINES AND "ARTC_HAS_FFMPEG=1" IN_LIST ARTC_DEFINES)
     find_program(ARTC_FFMPEG_TOOL ffmpeg HINTS /opt/homebrew/bin /usr/local/bin)
     if(ARTC_FFMPEG_TOOL)
         set(ARTC_TEST_MOVIE "${CMAKE_CURRENT_BINARY_DIR}/synthetic-movie.mp4")
+        set(ARTC_TEST_MOVIE_ODD "${CMAKE_CURRENT_BINARY_DIR}/synthetic-movie-odd.mp4")
         add_custom_command(OUTPUT "${ARTC_TEST_MOVIE}"
             COMMAND "${ARTC_FFMPEG_TOOL}" -loglevel error -y
                 -f lavfi -i color=c=red:s=32x32:r=10:d=0.5
                 -f lavfi -i sine=frequency=440:sample_rate=48000:duration=0.5
                 -c:v mpeg4 -c:a aac -shortest "${ARTC_TEST_MOVIE}"
             VERBATIM)
+        add_custom_command(OUTPUT "${ARTC_TEST_MOVIE_ODD}"
+            COMMAND "${ARTC_FFMPEG_TOOL}" -loglevel error -y
+                -f lavfi -i testsrc2=s=26x18:r=10:d=0.3
+                -c:v mpeg4 "${ARTC_TEST_MOVIE_ODD}"
+            VERBATIM)
         add_executable(video_decoder_regressions video_decoder_regressions.cpp
-            "${ARTC_TEST_MOVIE}")
-        target_link_libraries(video_decoder_regressions PRIVATE artemis_core)
+            "${ARTC_TEST_MOVIE}" "${ARTC_TEST_MOVIE_ODD}")
+        target_link_libraries(video_decoder_regressions PRIVATE artemis_core Threads::Threads)
         add_test(NAME video_decoder_regressions COMMAND video_decoder_regressions
-            "${ARTC_TEST_MOVIE}")
+            "${ARTC_TEST_MOVIE}" "${ARTC_TEST_MOVIE_ODD}")
     endif()
 endif()
 

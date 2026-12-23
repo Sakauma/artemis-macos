@@ -40,13 +40,13 @@ bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
     };
     const bool loop = loop_of("loop");
     if (m["file"].empty()) { videos_.erase(id); return true; }
-    auto bytes = std::make_shared<std::vector<uint8_t>>();
+    VideoDecoder::Source source;
     std::string file = ResolvePackPath(m["file"]);
-    auto read_video = [&](const std::string &path, std::shared_ptr<std::vector<uint8_t>> &out) {
-        out = std::make_shared<std::vector<uint8_t>>();
-        return packs_ && packs_->Read(path, *out) && !out->empty();
+    auto open_video = [&](const std::string &path, VideoDecoder::Source &out) {
+        out = packs_ ? OpenPackVideoSource(*packs_, path) : VideoDecoder::Source{};
+        return out && out->Size() > 0;
     };
-    if (!read_video(file, bytes)) {
+    if (!open_video(file, source)) {
         // A layer video probes file -> file.mja -> file.ogv (0x1400e4a47/
         // 0x1400e4b24/0x1400e4c1c); the full-screen movie manager resolves
         // its own extensions.
@@ -54,7 +54,7 @@ bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
         if (!fullscreen) {
             for (const char *ext : {".mja", ".ogv"}) {
                 const std::string candidate = file + ext;
-                if (read_video(candidate, bytes)) {
+                if (open_video(candidate, source)) {
                     file = candidate;
                     Log(kLogInfo, "video: probed " + file);
                     found = true;
@@ -69,15 +69,15 @@ bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
     }
     // CTheora (HENPRI.exe 0x140015dae) automatically pairs layer videos with a
     // `<stem>_m.<ext>` luma-alpha companion (e.g. snow03.ogv + snow03_m.ogv).
-    std::shared_ptr<std::vector<uint8_t>> mask_bytes;
+    VideoDecoder::Source mask_source;
     if (!fullscreen) {
         const size_t slash = file.find_last_of("/\\");
         const size_t dot = file.find_last_of('.');
         if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
             const std::string mask_file = file.substr(0, dot) + "_m" + file.substr(dot);
-            std::shared_ptr<std::vector<uint8_t>> candidate;
-            if (read_video(mask_file, candidate)) {
-                mask_bytes = std::move(candidate);
+            VideoDecoder::Source candidate;
+            if (open_video(mask_file, candidate)) {
+                mask_source = std::move(candidate);
                 Log(kLogInfo, "video: alpha mask " + mask_file);
             }
         }
@@ -98,7 +98,8 @@ bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
         gain = std::atoi(sv->second.c_str());
     }
     gain = std::clamp(gain, 0, 1000);
-    if (!player->Start(bytes, id, loop, fullscreen, gain, NowMs(), mask_bytes)) {
+    if (!player->Start(std::move(source), id, loop, fullscreen, gain, NowMs(),
+                       std::move(mask_source))) {
         Log(kLogError, "video: decoder failed: " + file);
         return true;
     }
