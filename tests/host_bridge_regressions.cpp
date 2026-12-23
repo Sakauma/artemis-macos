@@ -2515,15 +2515,34 @@ int main() {
               "custom native module dispatch");
         Check(reg_lua.DoString("assert(e:var('t.plug') == 'Ping=42')", "check-custom-plug"),
               "custom native module returns expected value");
-        reg_lua.UnregisterNativeModule("CUSTOMPLUGIN.DLL");
-        Check(!reg_lua.HasNativeModule("customplugin.dll"),
-              "UnregisterNativeModule removes registered module");
+        reg_lua.UnregisterNativeModule("CUSTOMPLUGIN");
+        Check(!reg_lua.HasNativeModule("customplugin.dll") &&
+                  !reg_lua.HasNativeModule("customplugin"),
+              "UnregisterNativeModule removes module regardless of .dll suffix");
 
-        // Unknown DLL emits exactly ONE kLogWarn diagnostic per normalized DLL name.
+        // Re-registering without .dll overrides an existing .dll registration cleanly.
+        reg_lua.RegisterNativeModule("OverrideMod.dll",
+            [](const std::string &, const std::string &) { return std::string("v1"); });
+        reg_lua.RegisterNativeModule("overridemod",
+            [](const std::string &, const std::string &) { return std::string("v2"); });
+        Check(reg_lua.DispatchTag("callnative", {{"module", "OVERRIDEMOD.DLL"},
+                                                 {"method", "M"},
+                                                 {"result", "t.ovr"}}, false),
+              "overridden module dispatches");
+        Check(reg_lua.DoString("assert(e:var('t.ovr') == 'v2')", "check-override-mod"),
+              "re-registering without .dll replaces prior .dll handler");
+        reg_lua.RegisterNativeModule("overridemod.dll", nullptr);
+        Check(!reg_lua.HasNativeModule("overridemod"),
+              "RegisterNativeModule(nullptr) unregisters across .dll suffix variants");
+
+        // Unknown DLL emits exactly ONE kLogWarn diagnostic per normalized DLL name
+        // (including with/without .dll suffix).
         int warn_count = 0;
         std::string last_warn;
         artc::SetLogSink([&](int level, const std::string &msg) {
-            if (level == artc::kLogWarn && msg.find("unknown_drm.dll") != std::string::npos) {
+            if (level == artc::kLogWarn &&
+                (msg.find("unknown_drm") != std::string::npos ||
+                 msg.find("UNKNOWN_DRM") != std::string::npos)) {
                 ++warn_count;
                 last_warn = msg;
             }
@@ -2540,10 +2559,15 @@ int main() {
                                                  {"method", "Init"},
                                                  {"result", "t.drm3"}}, false),
               "unknown DLL third call (path-prefixed)");
+        Check(reg_lua.DispatchTag("callnative", {{"module", "unknown_drm"},
+                                                 {"method", "Check"},
+                                                 {"result", "t.drm4"}}, false),
+              "unknown DLL fourth call (suffix-less)");
         artc::SetLogSink({});
         Check(warn_count == 1,
-              "unknown DLL emits exactly one diagnostic warning across repeated/case-varied calls");
-        Check(reg_lua.DoString("assert(e:var('t.drm1') == '' and e:var('t.drm2') == '' and e:var('t.drm3') == '')",
+              "unknown DLL emits exactly one diagnostic warning across repeated/case/suffix-varied calls");
+        Check(reg_lua.DoString("assert(e:var('t.drm1') == '' and e:var('t.drm2') == '' and "
+                               "e:var('t.drm3') == '' and e:var('t.drm4') == '')",
                                "check-unknown-drm-empty"),
               "unknown DLL calls all return empty string");
     }

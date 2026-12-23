@@ -372,9 +372,23 @@ bool LuaEngine::TagNoOp(const std::string &tag, TagAttrs &m) {
 // empty string. system/image/boot.lua branches on `ver == ""` and already
 // takes that path today (an unset `t.tmp` reads as "" through l_var), so this
 // handler makes the behaviour explicit and observable instead of incidental.
+namespace {
+
+// Canonical registry key for [callnative]: lowercase basename with optional
+// trailing ".dll" stripped so Register/Unregister/Find/warning-dedup treat
+// "iarsys64.dll", "IARSYS64", and "dll\\iarsys64.dll" identically.
+std::string CanonicalNativeModuleKey(const std::string &dll_name) {
+    std::string key = NormalizeNativeModuleName(dll_name);
+    if (key.size() > 4 && key.compare(key.size() - 4, 4, ".dll") == 0)
+        key.erase(key.size() - 4);
+    return key;
+}
+
+} // namespace
+
 void LuaEngine::RegisterNativeModule(const std::string &dll_name,
                                      NativeModuleHandler handler) {
-    const std::string key = NormalizeNativeModuleName(dll_name);
+    const std::string key = CanonicalNativeModuleKey(dll_name);
     if (key.empty()) return;
     if (!handler) {
         native_modules_.erase(key);
@@ -384,21 +398,16 @@ void LuaEngine::RegisterNativeModule(const std::string &dll_name,
 }
 
 void LuaEngine::UnregisterNativeModule(const std::string &dll_name) {
-    const std::string key = NormalizeNativeModuleName(dll_name);
+    const std::string key = CanonicalNativeModuleKey(dll_name);
     if (key.empty()) return;
     native_modules_.erase(key);
 }
 
 const LuaEngine::NativeModuleHandler *
 LuaEngine::FindNativeModule(const std::string &dll_name) const {
-    const std::string key = NormalizeNativeModuleName(dll_name);
+    const std::string key = CanonicalNativeModuleKey(dll_name);
     if (key.empty()) return nullptr;
-    auto it = native_modules_.find(key);
-    if (it != native_modules_.end()) return &it->second;
-    const bool has_dll = key.size() > 4 &&
-                         key.compare(key.size() - 4, 4, ".dll") == 0;
-    const std::string alt = has_dll ? key.substr(0, key.size() - 4) : (key + ".dll");
-    it = native_modules_.find(alt);
+    const auto it = native_modules_.find(key);
     return it != native_modules_.end() ? &it->second : nullptr;
 }
 
@@ -421,7 +430,7 @@ bool LuaEngine::TagCallNative(const std::string &tag, TagAttrs &m) {
         return true;
     }
     if (!result.empty()) vars_[result] = "";
-    const std::string norm = NormalizeNativeModuleName(module);
+    const std::string norm = CanonicalNativeModuleKey(module);
     const std::string warn_key = norm.empty() ? ("!" + method) : norm;
     if (callnative_seen_.insert(warn_key).second) {
         Log(kLogWarn, "callnative: unknown native module '" + module +

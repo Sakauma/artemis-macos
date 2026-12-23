@@ -26,6 +26,7 @@
 // wins, mirroring the original engine's historical behavior.
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -36,6 +37,16 @@ struct Pf8Entry {
     std::string name;   // raw name as stored (use NormalizePackName for lookup)
     uint64_t offset;
     uint32_t size;
+};
+
+// Ref-counted POSIX file descriptor owner shared safely across concurrent pread
+// streams without duplicating descriptors per open stream.
+struct SharedFd {
+    int fd = -1;
+    explicit SharedFd(int raw_fd) : fd(raw_fd) {}
+    ~SharedFd();
+    SharedFd(const SharedFd &) = delete;
+    SharedFd &operator=(const SharedFd &) = delete;
 };
 
 class Pf8Reader {
@@ -84,6 +95,9 @@ public:
     // Return a newly duplicated close-on-exec file descriptor for this pack,
     // or -1 if closed. Caller owns and must close the returned fd.
     int DuplicateFd() const;
+    // Shared ownership of this pack's retained fd for zero-dup concurrent pread
+    // streaming (stays valid even after Pf8Reader/PackManager destruction).
+    std::shared_ptr<SharedFd> SharedPackFd() const { return shared_fd_; }
     uint64_t PackFileSize() const { return file_size_; }
 
 private:
@@ -100,7 +114,7 @@ private:
     // normalized entry name → index of the FIRST matching record (the
     // original engine's first-record-wins lookup), built once at Open.
     std::unordered_map<std::string, size_t> index_;
-    int fd_ = -1;
+    std::shared_ptr<SharedFd> shared_fd_;
     uint64_t file_size_ = 0;
 };
 

@@ -107,12 +107,7 @@ int OpenLooseRegularFd(const std::filesystem::path &path, uint64_t &size_out) {
 }
 }
 
-PackManager::Stream::~Stream() {
-    if (fd_ >= 0) {
-        ::close(fd_);
-        fd_ = -1;
-    }
-}
+PackManager::Stream::~Stream() = default;
 
 int64_t PackManager::Stream::ReadAt(uint64_t offset, uint8_t *dst, size_t len) const {
     if (len == 0) return 0;
@@ -126,9 +121,9 @@ int64_t PackManager::Stream::ReadAt(uint64_t offset, uint8_t *dst, size_t len) c
         std::memcpy(dst, memory_.data() + static_cast<size_t>(offset), want);
         return static_cast<int64_t>(want);
     }
-    if (fd_ < 0) return -1;
+    if (!shared_fd_ || shared_fd_->fd < 0) return -1;
     if (base_offset_ > std::numeric_limits<uint64_t>::max() - offset) return -1;
-    if (!PreadExact(fd_, base_offset_ + offset, dst, want)) return -1;
+    if (!PreadExact(shared_fd_->fd, base_offset_ + offset, dst, want)) return -1;
     DecryptXorRange(dst, want, offset, key_);
     return static_cast<int64_t>(want);
 }
@@ -307,7 +302,7 @@ std::shared_ptr<PackManager::Stream> PackManager::OpenStream(const std::string &
         const int fd = OpenLooseRegularFd(path, loose_size);
         if (fd >= 0) {
             auto stream = std::shared_ptr<Stream>(new Stream());
-            stream->fd_ = fd;
+            stream->shared_fd_ = std::make_shared<SharedFd>(fd);
             stream->base_offset_ = 0;
             stream->size_ = loose_size;
             return stream;
@@ -327,10 +322,10 @@ std::shared_ptr<PackManager::Stream> PackManager::OpenStream(const std::string &
         const uint64_t pack_size = reader.PackFileSize();
         if (entry.offset > pack_size || entry.size > pack_size - entry.offset)
             continue;
-        const int dup_fd = reader.DuplicateFd();
-        if (dup_fd < 0) continue;
+        auto pack_fd = reader.SharedPackFd();
+        if (!pack_fd || pack_fd->fd < 0) continue;
         auto stream = std::shared_ptr<Stream>(new Stream());
-        stream->fd_ = dup_fd;
+        stream->shared_fd_ = std::move(pack_fd);
         stream->base_offset_ = entry.offset;
         stream->size_ = entry.size;
         stream->key_ = reader.Key();
@@ -345,7 +340,7 @@ std::shared_ptr<PackManager::Stream> PackManager::OpenStream(const std::string &
             struct stat st{};
             if (::fstat(fd, &st) == 0 && st.st_size >= 0) {
                 auto stream = std::shared_ptr<Stream>(new Stream());
-                stream->fd_ = fd;
+                stream->shared_fd_ = std::make_shared<SharedFd>(fd);
                 stream->base_offset_ = 0;
                 stream->size_ = static_cast<uint64_t>(st.st_size);
                 return stream;
@@ -439,13 +434,18 @@ int64_t PackManager::ReadRangeInto(const std::string &name, uint64_t offset,
         }
     }
 
-    // 2. Later-pack-wins across mounted packs (uses Pf8Reader retained fd via pread).
+    // 2. Later-pack-wins across mounted packs (uses Pf8Reader retained fd via pread;
+    //    skips corrupt/out-of-bounds patch records to match Read/OpenStream/FileSize).
     Pf8Entry entry;
     for (auto it = packs_.rbegin(); it != packs_.rend(); ++it) {
         const Pf8Reader &reader = **it;
-        if (reader.Find(name, entry)) {
-            return reader.ReadRangeInto(entry, offset, dst, len);
+        if (!reader.Find(name, entry)) continue;
+        if (entry.offset != 0 && entry.size != 0) {
+            const uint64_t pack_size = reader.PackFileSize();
+            if (entry.offset > pack_size || entry.size > pack_size - entry.offset)
+                continue;
         }
+        return reader.ReadRangeInto(entry, offset, dst, len);
     }
 
     // 3. Sidecar fallback for FileProvider hosts.
@@ -484,9 +484,13 @@ bool PackManager::ReadRange(const std::string &name, uint64_t offset, size_t len
     Pf8Entry entry;
     for (auto it = packs_.rbegin(); it != packs_.rend(); ++it) {
         const Pf8Reader &reader = **it;
-        if (reader.Find(name, entry)) {
-            return reader.ReadRange(entry, offset, len, out);
+        if (!reader.Find(name, entry)) continue;
+        if (entry.offset != 0 && entry.size != 0) {
+            const uint64_t pack_size = reader.PackFileSize();
+            if (entry.offset > pack_size || entry.size > pack_size - entry.offset)
+                continue;
         }
+        return reader.ReadRange(entry, offset, len, out);
     }
 
     auto stream = OpenStream(name);

@@ -17,13 +17,17 @@
 
 namespace artc {
 
+SharedFd::~SharedFd() {
+    if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+    }
+}
+
 Pf8Reader::~Pf8Reader() { Close(); }
 
 void Pf8Reader::Close() {
-    if (fd_ >= 0) {
-        ::close(fd_);
-        fd_ = -1;
-    }
+    shared_fd_.reset();
     file_size_ = 0;
     entries_.clear();
     index_.clear();
@@ -34,13 +38,13 @@ void Pf8Reader::Close() {
 // per-call fopen). All supported targets are POSIX.
 bool Pf8Reader::ReadAt(uint64_t offset, void *buf, size_t len) const {
     if (len == 0) return true;
-    if (fd_ < 0) return false;
+    if (!shared_fd_ || shared_fd_->fd < 0) return false;
     const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
     if (offset > max_off || static_cast<uint64_t>(len) > max_off - offset) return false;
     auto *p = static_cast<uint8_t *>(buf);
     size_t done = 0;
     while (done < len) {
-        const ssize_t n = ::pread(fd_, p + done, len - done,
+        const ssize_t n = ::pread(shared_fd_->fd, p + done, len - done,
                                   static_cast<off_t>(offset + done));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
@@ -50,7 +54,11 @@ bool Pf8Reader::ReadAt(uint64_t offset, void *buf, size_t len) const {
 }
 
 bool Pf8Reader::Open(const std::string &path, const std::vector<uint8_t> &key) {
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    int flags = O_RDONLY;
+#if defined(O_CLOEXEC)
+    flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(path.c_str(), flags);
     if (fd < 0) return false;
     return OpenFd(path, fd, key);
 }
@@ -62,10 +70,11 @@ bool Pf8Reader::OpenFd(const std::string &path, int fd,
     key_ = key;
     encrypted_ = true;
 
-    fd_ = fd;
+    if (fd < 0) return false;
+    shared_fd_ = std::make_shared<SharedFd>(fd);
 
     struct stat st{};
-    if (::fstat(fd_, &st) != 0 || st.st_size < 11) {
+    if (::fstat(shared_fd_->fd, &st) != 0 || st.st_size < 11) {
         Close();
         return false;
     }
@@ -235,13 +244,13 @@ int64_t Pf8Reader::ReadRangeInto(const Pf8Entry &e, uint64_t offset,
 }
 
 int Pf8Reader::DuplicateFd() const {
-    if (fd_ < 0) return -1;
+    if (!shared_fd_ || shared_fd_->fd < 0) return -1;
     int dup_fd = -1;
 #if defined(F_DUPFD_CLOEXEC)
-    dup_fd = ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);
+    dup_fd = ::fcntl(shared_fd_->fd, F_DUPFD_CLOEXEC, 0);
     if (dup_fd >= 0) return dup_fd;
 #endif
-    dup_fd = ::dup(fd_);
+    dup_fd = ::dup(shared_fd_->fd);
     if (dup_fd >= 0) ::fcntl(dup_fd, F_SETFD, FD_CLOEXEC);
     return dup_fd;
 }

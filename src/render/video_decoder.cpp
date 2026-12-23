@@ -6,11 +6,10 @@
 #include <cstring>
 #include <limits>
 
+#if defined(ARTC_HAS_FFMPEG)
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #endif
-
-#if defined(ARTC_HAS_FFMPEG)
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -131,21 +130,24 @@ struct Track {
     ~Track() {
         av_packet_free(&packet); av_frame_free(&frame); avcodec_free_context(&codec);
         avformat_close_input(&format);
-        if (io) { av_freep(&io->buffer); av_freep(&io); }
+        if (io) {
+            av_freep(&io->buffer);
+            avio_context_free(&io);
+        }
     }
     static int Read(void* opaque, uint8_t* out, int size) {
         auto& t = *static_cast<Track*>(opaque);
         if (size <= 0) return 0;
         if (t.offset >= t.size) return AVERROR_EOF;
         const int64_t n = t.source->ReadAt(t.offset, out, static_cast<size_t>(size));
-        if (n < 0) return AVERROR(EIO);
+        if (n < 0 || n > static_cast<int64_t>(size)) return AVERROR(EIO);
         if (n == 0) return AVERROR_EOF;
         t.offset += static_cast<uint64_t>(n);
         return static_cast<int>(n);
     }
     static int64_t Seek(void* opaque, int64_t pos, int whence) {
         auto& t = *static_cast<Track*>(opaque);
-        if (whence == AVSEEK_SIZE) {
+        if ((whence & AVSEEK_SIZE) != 0) {
             return t.size <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
                        ? static_cast<int64_t>(t.size)
                        : AVERROR(EINVAL);

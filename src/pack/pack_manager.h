@@ -60,7 +60,7 @@ public:
         friend class PackManager;
         Stream() = default;
 
-        int fd_ = -1;
+        std::shared_ptr<SharedFd> shared_fd_;
         uint64_t base_offset_ = 0;
         uint64_t size_ = 0;
         std::vector<uint8_t> key_;

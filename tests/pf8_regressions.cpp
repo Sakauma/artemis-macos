@@ -490,16 +490,68 @@ void TestPackManagerStreamingAndRangeReads() {
         for (auto &w : workers) w.join();
         Check(thread_errors.load() == 0, "concurrent multi-thread Stream::ReadAt is race-free");
 
+        // Many simultaneous open streams on the same pack share the pack fd
+        // (zero per-stream fd duplication) and survive PackManager destruction.
+        std::vector<std::shared_ptr<artc::PackManager::Stream>> many_streams;
+        many_streams.reserve(128);
+        for (int i = 0; i < 128; ++i) {
+            auto s = packs.OpenStream("movie/base.dat");
+            Check(bool(s) && s->Size() == base_blob.size(),
+                  "opening many simultaneous streams shares pack fd cleanly");
+            many_streams.push_back(std::move(s));
+        }
+
         // Keep stream alive past PackManager destruction.
-        surviving_stream = s_base;
+        surviving_stream = many_streams.back();
     }
 
-    // Verify stream remains valid after PackManager is destroyed (owned dup fd).
+    // Verify stream remains valid after PackManager is destroyed (shared fd).
     {
         std::vector<uint8_t> after_destroy(200);
         const int64_t n = surviving_stream->ReadAt(37, after_destroy.data(), after_destroy.size());
         Check(n == 200 && std::memcmp(after_destroy.data(), base_blob.data() + 37, 200) == 0,
-              "Stream survives PackManager destruction via owned dup fd");
+              "Stream survives PackManager destruction via shared ref-counted fd");
+    }
+
+    // Corrupt/out-of-bounds patch record falls through to valid base pack across
+    // Read, FileSize, OpenStream, ReadRange, and ReadRangeInto identically.
+    {
+        const auto oob_dir = dir / "oob_patch";
+        std::filesystem::create_directories(oob_dir);
+        write_file(oob_dir / "base.pfs", BuildPack('6', {{"clip.bin", base_blob}}));
+        // Build patch pack with a record whose offset exceeds the file size.
+        std::vector<uint8_t> bad_patch = {'p', 'f', '6'};
+        const std::string ename = "clip.bin";
+        const uint32_t idx_size = 4u + 4u + static_cast<uint32_t>(ename.size()) + 12u;
+        Put32(bad_patch, idx_size);
+        Put32(bad_patch, 1u);
+        Put32(bad_patch, static_cast<uint32_t>(ename.size()));
+        bad_patch.insert(bad_patch.end(), ename.begin(), ename.end());
+        Put32(bad_patch, 0u);
+        Put32(bad_patch, 999999u); // out of bounds
+        Put32(bad_patch, 128u);
+        write_file(oob_dir / "base.pfs.000", bad_patch);
+
+        artc::PackManager oob_packs;
+        Check(oob_packs.OpenChain((oob_dir / "base.pfs").string(), {}),
+              "open chain with OOB patch record");
+        std::vector<uint8_t> full_out, range_out;
+        uint64_t sz = 0;
+        std::vector<uint8_t> direct_out(64, 0);
+        auto st = oob_packs.OpenStream("clip.bin");
+        Check(oob_packs.Read("clip.bin", full_out) && full_out == base_blob,
+              "Read falls through past OOB patch entry to base pack");
+        Check(oob_packs.FileSize("clip.bin", sz) && sz == base_blob.size(),
+              "FileSize falls through past OOB patch entry to base pack");
+        Check(st && st->Size() == base_blob.size(),
+              "OpenStream falls through past OOB patch entry to base pack");
+        Check(oob_packs.ReadRange("clip.bin", 10, 64, range_out) &&
+                  range_out.size() == 64 &&
+                  std::memcmp(range_out.data(), base_blob.data() + 10, 64) == 0,
+              "ReadRange falls through past OOB patch entry to base pack");
+        Check(oob_packs.ReadRangeInto("clip.bin", 10, direct_out.data(), 64) == 64 &&
+                  std::memcmp(direct_out.data(), base_blob.data() + 10, 64) == 0,
+              "ReadRangeInto falls through past OOB patch entry to base pack");
     }
 
     // FileProvider read-only sidecar streaming fallback.
