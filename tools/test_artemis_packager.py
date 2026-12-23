@@ -932,11 +932,14 @@ class TestEndToEndAppAssembly(unittest.TestCase):
                 self.assertEqual(found2, build_bin.resolve())
                 self.assertIsNone(autobuild2)
 
-                # Removing both binaries in an extracted archive (no CMakeLists.txt) fails cleanly.
+                # Removing both binaries in an extracted archive (no CMakeLists.txt) fails cleanly
+                # for both real runs and --dry-run (never promising an impossible auto-build).
                 build_bin.unlink()
                 stage_bin.unlink()
                 with self.assertRaises(packager.PackagerError):
                     packager.resolve_binary_path(None, None, dry_run=False)
+                with self.assertRaises(packager.PackagerError):
+                    packager.resolve_binary_path(None, None, dry_run=True)
             finally:
                 packager.REPO_ROOT = orig_root
                 packager.TOOLS_DIR = orig_tools
@@ -954,7 +957,15 @@ class TestEndToEndAppAssembly(unittest.TestCase):
             self.assertIn("--with-cli", hlp.stdout)
 
         # Validate --deployment-target argument rejection without building.
-        for bad_ver in ("10.15", "abc", "12..0", ".12", "12.0.0.1"):
+        for bad_ver in (
+            "10.15",
+            "012.0",
+            "99999999999999999999999.0",
+            "abc",
+            "12..0",
+            ".12",
+            "12.0.0.1",
+        ):
             res = subprocess.run(
                 ["bash", str(TOOLS_DIR / "build-macos.sh"), "--deployment-target", bad_ver],
                 capture_output=True,
@@ -962,6 +973,7 @@ class TestEndToEndAppAssembly(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0, f"expected rejection for {bad_ver}")
             self.assertIn("--deployment-target", res.stderr)
+            self.assertNotIn("integer expression expected", res.stderr)
 
     def test_cjk_only_title_generates_valid_ascii_bundle_id(self) -> None:
         slug = packager.make_bundle_id_slug("テスト作品", "", "", "日本語フォルダ")

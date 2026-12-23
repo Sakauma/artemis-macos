@@ -456,15 +456,15 @@ def resolve_binary_path(
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand.resolve(), None
 
-    if dry_run:
-        return None, resolved_build_dir
-
     build_script = TOOLS_DIR / "build-macos.sh"
     if not build_script.is_file() or not (REPO_ROOT / "CMakeLists.txt").is_file():
         raise PackagerError(
             "artemis-mac binary not found and source tree/build script is unavailable "
             "for auto-build; pass --binary"
         )
+
+    if dry_run:
+        return None, resolved_build_dir
     print(f"[build] artemis-mac not found; building via {build_script} -> {resolved_build_dir}")
     cmd = ["bash", str(build_script), "--build-dir", str(resolved_build_dir)]
     res = subprocess.run(cmd)

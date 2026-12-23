@@ -76,12 +76,12 @@ done
 case "$JOBS" in ''|*[!0-9]*|0) die '--jobs needs a positive integer.' ;; esac
 [ "${#JOBS}" -le 3 ] && [ "$JOBS" -gt 0 ] || die '--jobs must be between 1 and 999.'
 case "$DEPLOYMENT_TARGET" in
-    ""|*[!0-9.]*|.*|*.|*..*|*.*.*.*)
+    ""|*[!0-9.]*|.*|*.|*..*|*.*.*.*|0*)
         die "--deployment-target must be a numeric macOS version (e.g. 12.0 or 13.5.1), got: $DEPLOYMENT_TARGET"
         ;;
 esac
 DEPLOY_MAJOR=${DEPLOYMENT_TARGET%%.*}
-[ -n "$DEPLOY_MAJOR" ] && [ "$DEPLOY_MAJOR" -ge 11 ] ||
+[ -n "$DEPLOY_MAJOR" ] && [ "${#DEPLOY_MAJOR}" -le 3 ] && [ "$DEPLOY_MAJOR" -ge 11 ] ||
     die "--deployment-target must be macOS 11.0 or newer for Apple Silicon, got: $DEPLOYMENT_TARGET"
 [ "$(uname -s)" = Darwin ] || die 'Run this entry point on macOS. Other platforms use the normal CMake build.'
 [ "$(uname -m)" = arm64 ] || die 'Use an arm64 terminal on an Apple Silicon Mac (not a Rosetta terminal).'

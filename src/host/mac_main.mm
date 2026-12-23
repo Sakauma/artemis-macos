@@ -57,6 +57,13 @@ MacHostOptions g_opts;
 long long g_frame_index = 0;
 MacGamepadManager g_gamepad;
 
+NSString *Utf8ToNSString(const std::string &text) {
+    NSString *s = [NSString stringWithUTF8String:text.c_str()];
+    if (s) return s;
+    s = [NSString stringWithCString:text.c_str() encoding:NSISOLatin1StringEncoding];
+    return s ?: @"";
+}
+
 NSString *AppNameString() {
     return [NSString stringWithUTF8String:g_app_name.c_str()] ?: @"Artemis";
 }
@@ -664,9 +671,10 @@ static bool PromptMissingGameDirectoryAlert(const std::string &missing_path) {
 #endif
     alert.alertStyle = NSAlertStyleWarning;
     alert.messageText = @"找不到游戏数据目录";
+    NSString *path_str = Utf8ToNSString(missing_path);
     NSString *info = [NSString
-        stringWithFormat:@"未能找到以下游戏路径：\n%s\n\n如果游戏文件夹已移动，请点击“重新定位游戏…”选择新的游戏目录或 .pfs 封包。",
-                         missing_path.c_str()];
+        stringWithFormat:@"未能找到以下游戏路径：\n%@\n\n如果游戏文件夹已移动，请点击“重新定位游戏…”选择新的游戏目录或 .pfs 封包。",
+                         path_str];
     alert.informativeText = info ?: @"游戏目录不存在，请重新定位。";
     [alert addButtonWithTitle:@"重新定位游戏…"];
     [alert addButtonWithTitle:@"退出"];
@@ -681,9 +689,10 @@ static bool PromptOpenFailedAlert(const std::string &failed_path) {
 #endif
     alert.alertStyle = NSAlertStyleWarning;
     alert.messageText = @"无法打开所选游戏";
+    NSString *path_str = Utf8ToNSString(failed_path);
     NSString *info = [NSString
-        stringWithFormat:@"无法在以下路径找到有效的 Artemis 封包（.pfs）或 system.ini：\n%s",
-                         failed_path.c_str()];
+        stringWithFormat:@"无法在以下路径找到有效的 Artemis 封包（.pfs）或 system.ini：\n%@",
+                         path_str];
     alert.informativeText = info ?: @"无法加载所选路径。";
     [alert addButtonWithTitle:@"重新选择…"];
     [alert addButtonWithTitle:@"退出"];
@@ -1133,6 +1142,17 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
     return YES;
 }
 
+- (void)windowWillClose:(NSNotification *)notification {
+    NSWindow *w = [notification object];
+    if (w && w == g_main_window) {
+        if ([[w contentView] isKindOfClass:[ArctView class]]) {
+            [(ArctView *)[w contentView] stopFrameLoop];
+        }
+        g_gamepad.ReleaseAll();
+        g_main_window = nil;
+    }
+}
+
 - (void)windowDidMiniaturize:(NSNotification *)notification {
     (void)notification;
     if (g_engine && g_engine->ctx && g_engine->ctx->has_lua())
@@ -1374,6 +1394,7 @@ int main(int argc, char **argv) {
                                                        styleMask:style
                                                          backing:NSBackingStoreBuffered
                                                            defer:NO];
+        [window setReleasedWhenClosed:NO];
         [window setTitle:AppNameString()];
         g_main_window = window;
         [window setDelegate:delegate];

@@ -405,11 +405,17 @@ void InstallMacHostBridge(LuaEngine &lua, MacHostBridgeCallbacks callbacks) {
         NSURLSessionDataTask *task = nil;
         @synchronized(g_http_tasks) {
             task = [g_http_tasks objectForKey:@(id)];
+#if !__has_feature(objc_arc)
+            [task retain];
+#endif
             [g_http_tasks removeObjectForKey:@(id)];
         }
         if (task) {
             HttpForgetTask(task);
             [task cancel];
+#if !__has_feature(objc_arc)
+            [task release];
+#endif
         }
     });
 
