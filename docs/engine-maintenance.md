@@ -36,9 +36,13 @@ bool TagXxx(const std::string& tag, TagAttrs& attrs);
 
 `ARTC_HAS_GLES` 选择真实图形实现。合成器同时有无 GL 的实现，修改公开接口时两处一起更新。
 
-`STB_TRUETYPE_IMPLEMENTATION` 只在 `glyph_atlas.cpp` 定义；`STB_IMAGE_IMPLEMENTATION` 只在 `compositor.cpp` 中定义。`stb_image.h` 与 `stb_truetype.h` 位于 `third_party/stb/`，不在 `cmake --install` 中导出到 `include/artemis-runtime`（`src/host/` 私有头亦不导出）。
+`STB_TRUETYPE_IMPLEMENTATION` 只在 `glyph_atlas.cpp` 定义；`STB_IMAGE_IMPLEMENTATION` 只在 `compositor.cpp` 中定义（ARM64/NEON 目标在未定义 `STBI_NO_SIMD` 时自动开启 `STBI_NEON`）。`stb_image.h` 与 `stb_truetype.h` 位于 `third_party/stb/`，不在 `cmake --install` 中导出到 `include/artemis-runtime`（`src/host/` 私有头亦不导出）。
 
-字形图集按 glyph、字号、描边和颜色缓存。图集重建后旧 Entry 失效；换字体与 `ReleaseGl` 都会清理缓存。文字层使用共享图集，判断是否有内容时同时检查纹理和 glyph 列表。
+字形图集（`GlyphAtlas`）按 glyph、字号、描边和颜色缓存，采用零临时堆分配草稿缓冲与逐比特精确的快速圆盘描边（`ComputeDiskBorder`，基于精确整数半弦与 1D 水平最大值链式滑窗）。图集默认懒分配最多 `kMaxPages = 16` 页（可配置上限 `kMaxSupportedPages = 64`），维护单调 `Page::last_used` 与 `generation`：`Compositor::SetText` 通过 `Lookup(..., pinned_pages_mask)` 与 `PageBit(page)` 固定所有活跃图层及当前排版已放置的页面，容量满时优先回收最冷的未固定页（仅清除该页缓存项、原地清零像素、整页标脏并递增 `generation`，触发单页 `glTexSubImage2D` 上传而不置位 `WasReset()`）；仅当全部页面均被固定时才回退到全量 `Invalidate()` + `WasReset()`。换字体与 `ReleaseGl` 都会清理缓存。文字层使用共享图集，判断是否有内容时同时检查纹理和 glyph 列表。
+
+GL 模式下 `Compositor::image_cache_` 改为缓存引用计数 GPU 纹理句柄（`shared_tex_refs_`）、尺寸与 32×32 `AlphaGrid`（约 1 KB/图），上传后立即释放未压缩 CPU RGBA 数据。修改图层纹理的入口（`LoadImage*`、`SetPixels`、`SetYuvPixels`、`SetText`、`DeleteLayer*`、`ResetScene`、`ReleaseGl`）统一走 `ReleaseLayerTexture`，`SetPixels` 在原地 `glTexSubImage2D` 前必须检查 `!IsSharedTexture(l.texture)` 以避免篡改共享缓存纹理；`ResetScene` 保留 `image_cache_`，`ReleaseGl` 清理全部缓存与共享纹理。
+
+视频渲染优先走 GPU YUV420P 着色器快路径：`VideoDecoder::ExportStagedYuv420p` 零拷贝导出 planar `Y/U/V`（及伴生 `*_m.ogv` 的 `mask_y` 亮度遮罩）与 BT.601/BT.709、Limited/Full 元数据；`Compositor::SupportsYuvUpload()` / `SetYuvPixels()` 按 `GL_LUMINANCE` 平面上传（Desktop GL 使用 `GL_UNPACK_ROW_LENGTH`，GLES2 使用复用的紧凑行缓冲）并由兼容 `shader_compat.h` 的 `kYuvFs` 完成矩阵变换与遮罩合成。无 GL stub 返回 `false`，`VideoPlayer` 自动回退至 `ConvertStaged() + SetPixels()`。
 
 ## 5. 资源包
 
@@ -46,7 +50,7 @@ bool TagXxx(const std::string& tag, TagAttrs& attrs);
 
 Reader 持有文件描述符，按偏移使用 `pread`，不复制 Reader 对象。XOR 相位从每个文件数据的起点计算，分段读取（`Pf8Reader::ReadRange` / `ReadRangeInto`）也沿用该相位。
 
-`PackManager` 提供与 `Read()` 优先级完全一致（本地散文件 > 高编号补丁包 > 基础包 > `FileProvider` sidecar）的线程安全范围流式读取：`OpenStream` / `FileSize` / `ReadRange` / `ReadRangeInto`。`PackManager::Stream` 通过引用计数的 `SharedFd` 共享封包描述符（零额外 fd 复制）或持有独立散文件 fd，即使宿主析构或重开 `PackManager` 也不会悬空。`VideoDecoder` / `VideoPlayer` 支持通过 `OpenPackVideoSource` + 自定义 FFmpeg `AVIOContext` 流式播放正片与 `*_m.ogv` 透明遮罩影片，同时保留原有的 `Open(Bytes, Bytes)` 内存重载；`ConvertFrame` 的遮罩合成在连续跨度下走扁平路径（ARM64 NEON 16 像素向量化 + 标量回退），像素结果与标量逐字节拷贝完全一致。
+`PackManager` 提供与 `Read()` 优先级完全一致（本地散文件 > 高编号补丁包 > 基础包 > `FileProvider` sidecar）的线程安全范围流式读取：`OpenStream` / `FileSize` / `ReadRange` / `ReadRangeInto`。`PackManager::Stream` 通过引用计数的 `SharedFd` 共享封包描述符（零额外 fd 复制）或持有独立散文件 fd，即使宿主析构或重开 `PackManager` 也不会悬空。`VideoDecoder` / `VideoPlayer` 支持通过 `OpenPackVideoSource` + 自定义 FFmpeg `AVIOContext` 流式播放正片与 `*_m.ogv` 透明遮罩影片，同时保留原有的 `Open(Bytes, Bytes)` 内存重载；在具备 GL 支持的 YUV420P 路径上优先走零拷贝 `ExportStagedYuv420p` + `Compositor::SetYuvPixels` GPU 着色器合成，非 YUV420P 或无 GL 宿主自动回退至 `ConvertStaged`（遮罩合成在连续跨度下走 ARM64 NEON 16 像素向量化 + 标量回退，像素结果与标量逐字节拷贝完全一致）。
 
 ## 6. 存档
 
@@ -69,7 +73,8 @@ Lua 宿主调用使用 `PCallTraceback`，错误附带 Lua 栈。引擎日志经
 | 剧情与调用栈 | `asb_runner_regressions`、`iet_regressions` |
 | 写盘与恢复 | `save_regressions`、`checkpoint_regressions`、`runtime_regressions` |
 | 封包流式 I/O 与视频解码 | `pf8_regressions`、`video_decoder_regressions` |
-| 字形和图层索引 | `glyph_atlas_regressions`、`compositor_index_regressions` |
+| 块纹理并行解码与 E-mote 网格 | `block_decode_regressions`、`emote_mesh_regressions` |
+| 字形和图层索引 | `glyph_atlas_regressions`、`compositor_index_regressions`、`compositor_regressions` |
 | `[callnative]` 与宿主桥接 | `host_bridge_regressions`、`mac_host_logic_regressions` |
 | 流式音频与对象寿命 | `audio_stream_regressions`、`audio_ownership_regressions`、`apple_audio_regressions` |
 | JNI 与窗口状态 | `android_jni_util_regressions`、`android_renderer_lifecycle_regressions` |
@@ -90,7 +95,7 @@ cmake --build build-cgl --target compositor_regressions --parallel 4
 
 ## 10. 对象与输入
 
-E-mote 的 Lua 代理通过 userdata 与 live registry 跟踪对象，保留 `__gc` 和失效检查。表达式求值保留短路顺序与递归深度限制。Pluto 编解码器使用 longjmp，跨调用的 C++ 对象寿命需要特别留意。
+E-mote 的 Lua 代理通过 userdata 与 live registry 跟踪对象，保留 `__gc` 和失效检查。块压缩纹理（BC7 / DXT1 / DXT3 / DXT5）在 `src/render/block_decode.{h,cpp}` 中对大纹理（`bw * bh >= 256 && bh >= 2`）按互不重叠块行并行解码：Apple 平台使用 libSystem GCD `dispatch_apply_f`，非 Apple 平台使用受控 `std::thread` 工作池（`artemis_deps` 与 `artemis_runtimeConfig.cmake.in` 统一导出 `Threads::Threads`）；工作线程不向外抛出未捕获异常，由调用线程按扫描线序确定性重抛或报告首个损坏 BC7 块，并保留 `*Serial` 参考入口与原有 4 参 ABI。E-mote 网格变形（`src/render/emote_mesh.{h,cpp}`、`emote_scene.{h,cpp}`）提供 `EmoteMeshScratch`、线程安全 `std::call_once` 拓扑索引/UV 缓存与 1D 可分离三次 Bernstein 基；`EmoteScene::Render` 跨帧复用草稿与图层向量容量，而 `const Evaluate` 仅使用栈局部草稿保持线程安全。表达式求值保留短路顺序与递归深度限制。Pluto 编解码器使用 longjmp，跨调用的 C++ 对象寿命需要特别留意。
 
 `InputState` 的确认动作在鼠标释放沿、键盘按下沿触发。`EndFrame` 清除输入边沿，每个逻辑帧只执行一次。
 
@@ -144,7 +149,9 @@ Apple 后端（[audio_apple.mm](../src/platform/apple/audio_apple.mm)）已采�
 
 Android 绘制帧用 `eglSwapInterval(1)` 限速。没有交换缓冲或 swap 未限速时保留空闲等待，避免静止场景忙循环。`Renderer::ApplySwapInterval` 在 surface 初建和重新附着时设置 interval。
 
-macOS 宿主（`src/host/`）拆分为职责清晰的模块：`mac_main.mm`（窗口/渲染循环/菜单栏/Finder 选择器）、`mac_dev_script.{h,cpp}`（CLI 参数与 `-psn_*` 过滤、脚本自动化回放、60fps `VSyncFramePacer`、手柄键位状态归约与毫秒级截图落盘）、`mac_host_bridge.{h,mm}`（HTTP/IME/Dialog/窗口属性与 `iarsys64.dll` 桥接）和 `mac_gamepad.{h,mm}`（`GameController.framework` 热插拔）。交互模式下优先使用 `CADisplayLink`（`@available(macOS 14.0, *)`，旧系统回退 `CVDisplayLink` / `NSTimer`）并按 `VSyncFramePacer` 稳定步进 60fps，同时保留 `revision_` 静止帧跳过 `flushBuffer` 门控；当开启 `--frames` / `--exit-at-frame` / `ARTC_FIXED_CLOCK=1` / `ARTC_NO_PRESENT=1` 等自动化验收参数时，固定使用确定性 `NSTimer` 与既有退出契约。
+macOS 宿主（`src/host/`）拆分为职责清晰的模块：`mac_main.mm`（窗口/渲染循环/菜单栏/Finder 选择器）、`mac_dev_script.{h,cpp}`（CLI 参数与 `-psn_*` 过滤、重定位游戏目录持久化状态机、脚本自动化回放、60fps `VSyncFramePacer`、手柄键位状态归约与毫秒级截图落盘）、`mac_host_bridge.{h,mm}`（HTTP/IME/Dialog/窗口属性与 `iarsys64.dll` 桥接）和 `mac_gamepad.{h,mm}`（`GameController.framework` 热插拔）。交互模式下优先使用 `CADisplayLink`（`@available(macOS 14.0, *)`，旧系统回退 `CVDisplayLink` / `NSTimer`）并按 `VSyncFramePacer` 稳定步进 60fps，同时保留 `revision_` 静止帧跳过 `flushBuffer` 门控；当开启 `--frames` / `--exit-at-frame` / `ARTC_FIXED_CLOCK=1` / `ARTC_NO_PRESENT=1` 等自动化验收参数时，固定使用确定性 `NSTimer` 与既有退出契约。
+
+当 `.app` 启动器因原游戏目录移动而传入 `--missing-game-dir` 时，`ResolveAndOpenGamePath` 先读取 `~/Library/Application Support/<SanitizedAppName>/game_dir.txt`（可通过 `ARTC_GAME_DIR_PREF_PATH` 覆盖，按 `--app-name` > `ARTC_APP_NAME` > `"Artemis"` 确定应用名）；若记录路径存在且 `Engine::Open` 成功则静默启动，否则弹出提示与 `NSOpenPanel`，并在成功打开新目录后通过 `WritePersistedGameDirAtomic`（`O_CREAT|O_EXCL` 临时文件 + `fsync` + `rename`，权限 `0600`）原子更新记录。
 
 暂停时停止游戏时钟并丢弃物理输入；macOS 窗口失焦（`windowDidResignKey`）会同时释放键盘修饰键与手柄按键/快进状态。恢复后先处理已请求的 reset，否则取消暂停前的拖拽，再接收新输入。
 
@@ -162,4 +169,7 @@ Android 保留 `libartemis.so`、NativeActivity 入口、JNI 方法以及 C/C++ 
 
 `LuaEngine` 提供大小写不敏感、路径剥离与 `.dll` 后缀归一化的 `[callnative]` 注册表：`RegisterNativeModule(dll_name, handler)` / `UnregisterNativeModule` / `HasNativeModule`（同时保留旧版 `SetNativeCallHandler` 作为兜底）。内置 `iarsys64.dll`（及 `iarsys32.dll` / `iarsys.dll`）窗口工具包适配器位于 `src/script/native_modules.{h,cpp}`，由桌面宿主通过 `RegisterBuiltinIarsysModule` 安装；未注册的未知 DLL 返回 `""` 并按归一化模块名记录一次 `WARN` 诊断告警。
 
-顶层 `CMakeLists.txt`（独立 Darwin 构建且调用方未显式设置时）和 `tools/build-macos.sh --deployment-target` 默认锁定 `CMAKE_OSX_DEPLOYMENT_TARGET=12.0`；`tools/artemis-pack-macos.py` 在打包时解析 `artemis-mac` 及全部 `Contents/Frameworks/*.dylib` 的 `otool -l`（`LC_BUILD_VERSION` `minos` / `LC_VERSION_MIN_MACOSX` `version`），自动将 `Info.plist` 的 `LSMinimumSystemVersion` 设为所有 Mach-O 的最高最低版本（不低于 `11.0`）。
+顶层 `CMakeLists.txt`（独立 Darwin 构建且调用方未显式设置时）和 `tools/build-macos.sh --deployment-target` 默认锁定 `CMAKE_OSX_DEPLOYMENT_TARGET=12.0`；`tools/artemis-pack-macos.py` 提供两类重定位能力：
+
+- `--bundle-standalone <stage-dir>`（由 `.github/workflows/release.yml` 调用）：递归收集 `$STAGE/bin/*` 的全部传递非系统 `.dylib` 至 `$STAGE/lib/`，将 `lib/*.dylib` 的 `LC_ID_DYLIB` 与互依赖重写为 `@loader_path/<name>`、`bin/*` 依赖重写为 `@executable_path/../lib/<dep>`、删除所有 `/opt/homebrew` / `/usr/local` 及失效 `LC_RPATH`，经 `otool -L` 与 `otool -l` 全量断言零残留，并对 `lib/*.dylib` 和 `bin/*` 执行由内而外的 `codesign --force --sign -` 与 `codesign --verify --strict`。
+- `.app` 打包在解析 `artemis-mac` 及全部 `Contents/Frameworks/*.dylib` 的 `otool -l`（`LC_BUILD_VERSION` `minos` / `LC_VERSION_MIN_MACOSX` `version`）自动写入 `Info.plist` `LSMinimumSystemVersion`（不低于 `11.0`）的基础上，增加了轻量模式防悬空保护（`binary_has_relative_dylib_deps`）：若输入二进制已引用 `@executable_path/...`、`@loader_path/...` 或带相对 `LC_RPATH` 的 `@rpath/...` 非系统库（如解压后的独立发行归档 `bin/artemis-mac`），即使未传 `--bundle-libs` 也会自动启用 `Contents/Frameworks/` 打包与重定位。
