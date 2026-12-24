@@ -22,7 +22,8 @@ public:
 private:
     bool StartOpened(const std::string& layer, bool loop, bool fullscreen,
                      int volume, double now_ms);
-    void Present(const VideoDecoder::Frame& frame);
+    bool PresentStaged();
+    void ApplyFullscreenLayout(const std::string& id, int frame_w, int frame_h);
     Compositor& compositor_;
     Audio& audio_;
     VideoDecoder decoder_;

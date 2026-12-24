@@ -16,6 +16,9 @@
 #if defined(ARTC_HAS_GLES)
 #include "render/gles2_headers.h"
 #include "render/shader_compat.h"
+#if (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(STBI_NO_SIMD) && !defined(STBI_NEON)
+#define STBI_NEON
+#endif
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb/stb_image.h"
 #include "stb/stb_truetype.h"   // implementations live in glyph_atlas.cpp
@@ -24,6 +27,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <set>
 #include <cstdio>
 #include <limits>
@@ -31,19 +35,40 @@
 
 namespace artc {
 // Coarse alpha map for [lyprop clickablethreshold]: 32x32 max-alpha samples.
-static void BuildAlphaGrid(Layer &l, const uint8_t *rgba, int w, int h) {
-    if (!rgba || w < 1 || h < 1) return;
+static void BuildAlphaGrid(std::vector<uint8_t> &grid, int &gw, int &gh,
+                           const uint8_t *rgba, int w, int h) {
+    if (!rgba || w < 1 || h < 1) {
+        grid.clear();
+        gw = gh = 0;
+        return;
+    }
     constexpr int kGrid = 32;
-    l.alpha_grid.assign(kGrid * kGrid, 0);
-    l.alpha_grid_w = kGrid;
-    l.alpha_grid_h = kGrid;
+    grid.assign(kGrid * kGrid, 0);
+    gw = kGrid;
+    gh = kGrid;
     for (int gy = 0; gy < kGrid; ++gy) {
         const int sy = std::min(h - 1, (int)((gy + 0.5f) * h / kGrid));
         for (int gx = 0; gx < kGrid; ++gx) {
             const int sx = std::min(w - 1, (int)((gx + 0.5f) * w / kGrid));
-            l.alpha_grid[gy * kGrid + gx] = rgba[((size_t)sy * w + sx) * 4 + 3];
+            grid[gy * kGrid + gx] = rgba[((size_t)sy * w + sx) * 4 + 3];
         }
     }
+}
+
+static void BuildAlphaGrid(Layer &l, const uint8_t *rgba, int w, int h) {
+    BuildAlphaGrid(l.alpha_grid, l.alpha_grid_w, l.alpha_grid_h, rgba, w, h);
+}
+
+size_t Compositor::ImageCacheTextureCount() const {
+    size_t count = 0;
+    for (const auto &kv : image_cache_)
+        if (kv.second.texture != 0) ++count;
+    return count;
+}
+
+uint32_t Compositor::GlyphPageTextureHandle(size_t page) const {
+    const auto it = glyph_page_textures_.find(page);
+    return it == glyph_page_textures_.end() ? 0u : it->second;
 }
 
 // Glyph raster supersampling: the stage is authored at 1600x900 but Retina
@@ -1728,6 +1753,30 @@ void main() {
     gl_FragColor = vec4(c.rgb, c.a * a);
 })";
 
+// GPU YUV420P (+ optional *_m.ogv raw Y-luma alpha mask) fragment shader.
+// Compatible with both GLES2 and Desktop GL 2.1 via ShaderSourceForBackend().
+const char *kYuvFs = R"(precision mediump float;
+varying vec2 v_uv;
+varying float v_opacity;
+uniform sampler2D u_tex_y;
+uniform sampler2D u_tex_u;
+uniform sampler2D u_tex_v;
+uniform sampler2D u_tex_mask;
+uniform mat3 u_yuv_mat;
+uniform vec3 u_yuv_offset;
+uniform vec2 u_uv_scale;
+uniform float u_alpha;
+uniform float u_has_mask;
+void main() {
+    vec2 cuv = v_uv * u_uv_scale;
+    vec3 yuv = vec3(texture2D(u_tex_y, v_uv).r,
+                    texture2D(u_tex_u, cuv).r,
+                    texture2D(u_tex_v, cuv).r);
+    vec3 rgb = clamp(u_yuv_mat * (yuv - u_yuv_offset), 0.0, 1.0);
+    float mask_a = mix(1.0, texture2D(u_tex_mask, v_uv).r, u_has_mask);
+    gl_FragColor = vec4(rgb, mask_a * u_alpha * v_opacity);
+})";
+
 // Artemis layer ids sort by their leading integer ("600.4.0" → 600,
 // "1.80.mw" → 1, "-273" → -273); non-numeric ids keep insertion order.
 uint32_t CompileShader(uint32_t type, const char *src) {
@@ -1781,6 +1830,43 @@ bool Compositor::InitGl() {
     tprog_.u_t = glGetUniformLocation(tprog_.program, "u_t");
     tprog_.u_vague = glGetUniformLocation(tprog_.program, "u_vague");
     tprog_.u_use_rule = glGetUniformLocation(tprog_.program, "u_use_rule");
+
+    yuv_prog_.program = glCreateProgram();
+    uint32_t yvs = CompileShader(GL_VERTEX_SHADER, kVs);
+    uint32_t yfs = CompileShader(GL_FRAGMENT_SHADER, kYuvFs);
+    glAttachShader(yuv_prog_.program, yvs);
+    glAttachShader(yuv_prog_.program, yfs);
+    glBindAttribLocation(yuv_prog_.program, 0, "a_pos");
+    glBindAttribLocation(yuv_prog_.program, 1, "a_uv");
+    glBindAttribLocation(yuv_prog_.program, 2, "a_opacity");
+    glLinkProgram(yuv_prog_.program);
+    glDeleteShader(yvs);
+    glDeleteShader(yfs);
+    GLint yuv_linked = 0;
+    glGetProgramiv(yuv_prog_.program, GL_LINK_STATUS, &yuv_linked);
+    if (!yuv_linked) {
+        char log[1024] = {};
+        glGetProgramInfoLog(yuv_prog_.program, sizeof(log), nullptr, log);
+        Log(kLogError, std::string("compositor: YUV shader link failed: ") + log);
+        glDeleteProgram(yuv_prog_.program);
+        yuv_prog_ = {};
+    } else {
+        yuv_prog_.a_pos = glGetAttribLocation(yuv_prog_.program, "a_pos");
+        yuv_prog_.a_uv = glGetAttribLocation(yuv_prog_.program, "a_uv");
+        yuv_prog_.a_opacity = glGetAttribLocation(yuv_prog_.program, "a_opacity");
+        yuv_prog_.u_screen = glGetUniformLocation(yuv_prog_.program, "u_screen");
+        yuv_prog_.u_top_down = glGetUniformLocation(yuv_prog_.program, "u_top_down");
+        yuv_prog_.u_tex_y = glGetUniformLocation(yuv_prog_.program, "u_tex_y");
+        yuv_prog_.u_tex_u = glGetUniformLocation(yuv_prog_.program, "u_tex_u");
+        yuv_prog_.u_tex_v = glGetUniformLocation(yuv_prog_.program, "u_tex_v");
+        yuv_prog_.u_tex_mask = glGetUniformLocation(yuv_prog_.program, "u_tex_mask");
+        yuv_prog_.u_yuv_mat = glGetUniformLocation(yuv_prog_.program, "u_yuv_mat");
+        yuv_prog_.u_yuv_offset = glGetUniformLocation(yuv_prog_.program, "u_yuv_offset");
+        yuv_prog_.u_uv_scale = glGetUniformLocation(yuv_prog_.program, "u_uv_scale");
+        yuv_prog_.u_alpha = glGetUniformLocation(yuv_prog_.program, "u_alpha");
+        yuv_prog_.u_has_mask = glGetUniformLocation(yuv_prog_.program, "u_has_mask");
+    }
+
     EnsureDecodeMode();
     gl_ready_ = true;
     return true;
@@ -1862,7 +1948,7 @@ bool Compositor::LoadImageMasked(const std::string &id, const std::string &file,
     // Replace or create, mirroring the inline LoadImage path.
     if (const uint32_t found = FindLayer(id); found != kNoLayer) {
         auto &l = layers_[found];
-        if (l.texture) glDeleteTextures(1, &l.texture);
+        ReleaseLayerTexture(l);
         l.texture = tex;
         l.tex_w = bw; l.tex_h = bh;
         l.content_x = l.content_y = 0;
@@ -1977,12 +2063,15 @@ uint32_t Compositor::GlyphPageTexture(size_t page) {
     uint64_t &uploaded = glyph_page_uploaded_[page];
     if (tex && uploaded == p.generation) return tex;
     if (!tex) {
+        glActiveTexture(GL_TEXTURE0);
         tex = CreateTexture(p.pixels.data(), GlyphAtlas::Page::kWidth,
                             GlyphAtlas::Page::kHeight);
         glyph_atlas_.ClearDirty(page);
+        ++glyph_page_uploads_;
     } else {
         const auto dirty = p.Dirty();
         if (!dirty.Empty()) {
+            glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, tex);
             const uint8_t *upload_ptr = nullptr;
             if (dirty.x == 0 && dirty.w == GlyphAtlas::Page::kWidth) {
@@ -2003,6 +2092,7 @@ uint32_t Compositor::GlyphPageTexture(size_t page) {
             glTexSubImage2D(GL_TEXTURE_2D, 0, dirty.x, dirty.y, dirty.w, dirty.h,
                             GL_RGBA, GL_UNSIGNED_BYTE, upload_ptr);
             glyph_atlas_.ClearDirty(page);
+            ++glyph_page_uploads_;
         }
     }
     uploaded = p.generation;
@@ -2147,75 +2237,163 @@ void Compositor::DecodeWorkerLoop() {
     }
 }
 
-// Bounded RGBA cache: gallery/scene revisits re-issue lyc for the same file and
-// the repeat decode is what the cache exists to avoid.
-void Compositor::CacheDecodedImage(const std::string &key, const uint8_t *rgba, int w, int h,
-                                   size_t bytes) {
-    constexpr size_t kBudget = 128u * 1024u * 1024u;
-    if (!bytes || bytes > kBudget) return;
-    image_cache_tick_++;
-    while (image_cache_bytes_ + bytes > kBudget && !image_cache_.empty()) {
-        auto oldest = image_cache_.begin();
-        for (auto it = image_cache_.begin(); it != image_cache_.end(); ++it)
-            if (it->second.stamp < oldest->second.stamp) oldest = it;
-        image_cache_bytes_ -= oldest->second.rgba.size();
-        image_cache_.erase(oldest);
-    }
-    CachedImage &slot = image_cache_[key];
-    image_cache_bytes_ -= slot.rgba.size();
-    slot.rgba.assign(rgba, rgba + bytes);
-    slot.w = w; slot.h = h; slot.stamp = image_cache_tick_;
-    image_cache_bytes_ += bytes;
+void Compositor::RetainSharedTexture(uint32_t tex) {
+    if (!tex) return;
+    ++shared_tex_refs_[tex];
 }
 
-// Cache a finished decode by move (no copy of the pixels) and return the slot
-// holding it, or null when the image is too big for the budget. Every finished
-// decode goes through here, even one a newer request superseded: the E-mote
-// character alternates two sibling body sheets and a layer only keeps the last
-// one, so without this the other sheet would be decoded again on every single
-// frame it is asked for (15-20 ms each) — the stutter comes straight back.
-Compositor::CachedImage *Compositor::TakeDecodedImage(const std::string &key,
-                                                     std::vector<uint8_t> &&rgba, int w, int h) {
-    constexpr size_t kBudget = 128u * 1024u * 1024u;
-    const size_t bytes = rgba.size();
-    if (!bytes || bytes > kBudget) return nullptr;
-    image_cache_tick_++;
-    while (image_cache_bytes_ + bytes > kBudget && !image_cache_.empty()) {
+void Compositor::ReleaseSharedTexture(uint32_t tex) {
+    if (!tex) return;
+    auto it = shared_tex_refs_.find(tex);
+    if (it == shared_tex_refs_.end()) {
+        // Private (non-shared) texture.
+        glDeleteTextures(1, &tex);
+        return;
+    }
+    if (it->second > 1) {
+        --it->second;
+        return;
+    }
+    shared_tex_refs_.erase(it);
+    glDeleteTextures(1, &tex);
+}
+
+bool Compositor::IsSharedTexture(uint32_t tex) const {
+    return tex != 0 && shared_tex_refs_.find(tex) != shared_tex_refs_.end();
+}
+
+void Compositor::ReleaseLayerYuv(Layer &l) {
+    if (l.yuv_tex_y) { glDeleteTextures(1, &l.yuv_tex_y); l.yuv_tex_y = 0; }
+    if (l.yuv_tex_u) { glDeleteTextures(1, &l.yuv_tex_u); l.yuv_tex_u = 0; }
+    if (l.yuv_tex_v) { glDeleteTextures(1, &l.yuv_tex_v); l.yuv_tex_v = 0; }
+    if (l.yuv_tex_mask) { glDeleteTextures(1, &l.yuv_tex_mask); l.yuv_tex_mask = 0; }
+    l.yuv_y_w = l.yuv_y_h = 0;
+    l.yuv_u_w = l.yuv_u_h = 0;
+    l.yuv_v_w = l.yuv_v_h = 0;
+    l.yuv_mask_w = l.yuv_mask_h = 0;
+    l.yuv_has_mask = false;
+    if (l.yuv_active) {
+        l.yuv_active = false;
+        l.texture = 0;
+    }
+}
+
+void Compositor::ReleaseLayerTexture(Layer &l) {
+    if (l.yuv_active) {
+        ReleaseLayerYuv(l);
+        return;
+    }
+    if (l.texture) {
+        const uint32_t tex = l.texture;
+        l.texture = 0;
+        ReleaseSharedTexture(tex);
+    }
+}
+
+void Compositor::EvictImageCacheToBudget(size_t reserve_gpu_bytes) {
+    while (image_cache_gpu_bytes_ + reserve_gpu_bytes > image_cache_budget_bytes_ &&
+           !image_cache_.empty()) {
         auto oldest = image_cache_.begin();
         for (auto it = image_cache_.begin(); it != image_cache_.end(); ++it)
             if (it->second.stamp < oldest->second.stamp) oldest = it;
         if (LayerTraceEnabled())
             Log(kLogInfo, "layer-trace: cache-evict " + oldest->first + " " +
-                              std::to_string(oldest->second.rgba.size() / 1024) + "K total=" +
-                              std::to_string(image_cache_bytes_ / (1024 * 1024)) + "M");
-        image_cache_bytes_ -= oldest->second.rgba.size();
+                              std::to_string(oldest->second.gpu_bytes / 1024) + "K gpu_total=" +
+                              std::to_string(image_cache_gpu_bytes_ / (1024 * 1024)) + "M");
+        const uint32_t evicted_tex = oldest->second.texture;
+        image_cache_gpu_bytes_ -= oldest->second.gpu_bytes;
+        image_cache_bytes_ -= oldest->second.alpha_grid.size();
         image_cache_.erase(oldest);
+        ReleaseSharedTexture(evicted_tex);
     }
-    CachedImage &slot = image_cache_[key];
-    image_cache_bytes_ -= slot.rgba.size();
-    slot.rgba = std::move(rgba);
-    slot.w = w; slot.h = h; slot.stamp = image_cache_tick_;
-    image_cache_bytes_ += slot.rgba.size();
-    if (LayerTraceEnabled())
-        Log(kLogInfo, "layer-trace: cache-in " + key + " " + std::to_string(bytes / 1024) +
-                          "K total=" + std::to_string(image_cache_bytes_ / (1024 * 1024)) + "M");
-    return &slot;
 }
 
-// Upload one finished decode on the GL thread and attach the texture to its
-// layer. Shared by the async drain and the parallel frame barrier, so both land
-// on exactly the state the inline path produced.
-// Upload a decoded RGBA buffer and point the layer at it. Geometry is already
-// published when the lyc is issued (header peek) and a lyprop may have
-// re-cropped it since, so only the surface facts change here.
-bool Compositor::AttachDecoded(const std::string &id, const std::string &file, int w, int h,
-                               const uint8_t *pixels) {
-    uint32_t tex = CreateTexture(pixels, w, h);
-    if (!tex) return false;
+void Compositor::ClearImageCacheGl() {
+    for (auto &kv : image_cache_) {
+        if (kv.second.texture) ReleaseSharedTexture(kv.second.texture);
+    }
+    image_cache_.clear();
+    image_cache_bytes_ = 0;
+    image_cache_gpu_bytes_ = 0;
+    image_cache_tick_ = 0;
+    // Safety sweep: any remaining tracked shared texture (should already be
+    // empty once layers_ and image_cache_ are cleared) is freed cleanly.
+    for (auto &kv : shared_tex_refs_) {
+        uint32_t tex = kv.first;
+        if (tex) glDeleteTextures(1, &tex);
+    }
+    shared_tex_refs_.clear();
+}
+
+void Compositor::SetImageCacheBudgetBytes(size_t budget_bytes) {
+    image_cache_budget_bytes_ = budget_bytes;
+    EvictImageCacheToBudget(0);
+}
+
+// Upload decoded RGBA once to a ref-counted GPU texture, build its compact
+// 32x32 AlphaGrid (1 KB), and cache it in image_cache_ if within the GPU
+// budget. Returns the texture with +1 caller reference so it cannot be
+// evicted before the caller attaches it to waiting/target layers; the caller
+// MUST invoke ReleaseSharedTexture(tex) after attaching.
+uint32_t Compositor::UploadAndCacheTexture(const std::string &key, const uint8_t *pixels,
+                                           int w, int h, std::vector<uint8_t> *out_alpha_grid,
+                                           int *out_ag_w, int *out_ag_h) {
+    if (!pixels || w <= 0 || h <= 0) return 0;
+    const uint32_t tex = CreateTexture(pixels, w, h);
+    if (!tex) return 0;
+    RetainSharedTexture(tex); // caller's temporary reference
+
+    std::vector<uint8_t> ag;
+    int ag_w = 0, ag_h = 0;
+    BuildAlphaGrid(ag, ag_w, ag_h, pixels, w, h);
+
+    const size_t gpu_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    if (!key.empty() && gpu_bytes > 0 && gpu_bytes <= image_cache_budget_bytes_) {
+        if (auto existing = image_cache_.find(key); existing != image_cache_.end()) {
+            const uint32_t old_tex = existing->second.texture;
+            image_cache_gpu_bytes_ -= existing->second.gpu_bytes;
+            image_cache_bytes_ -= existing->second.alpha_grid.size();
+            image_cache_.erase(existing);
+            ReleaseSharedTexture(old_tex);
+        }
+        EvictImageCacheToBudget(gpu_bytes);
+        CachedImage slot;
+        slot.texture = tex;
+        slot.w = w;
+        slot.h = h;
+        slot.gpu_bytes = gpu_bytes;
+        slot.alpha_grid = ag;
+        slot.alpha_grid_w = ag_w;
+        slot.alpha_grid_h = ag_h;
+        slot.stamp = ++image_cache_tick_;
+        RetainSharedTexture(tex); // cache's reference
+        image_cache_gpu_bytes_ += slot.gpu_bytes;
+        image_cache_bytes_ += slot.alpha_grid.size();
+        image_cache_.emplace(key, std::move(slot));
+        if (LayerTraceEnabled())
+            Log(kLogInfo, "layer-trace: cache-in " + key + " " + std::to_string(gpu_bytes / 1024) +
+                              "K gpu_total=" + std::to_string(image_cache_gpu_bytes_ / (1024 * 1024)) + "M");
+    }
+
+    if (out_alpha_grid) *out_alpha_grid = std::move(ag);
+    if (out_ag_w) *out_ag_w = ag_w;
+    if (out_ag_h) *out_ag_h = ag_h;
+    return tex;
+}
+
+// Attach an already-uploaded shared GPU texture + AlphaGrid to an existing
+// layer. Geometry was already published when lyc was issued (header peek) and
+// a lyprop may have re-cropped it since, so only the surface facts change here.
+bool Compositor::AttachSharedDecoded(const std::string &id, const std::string &file, int w, int h,
+                                     uint32_t shared_tex, const std::vector<uint8_t> &alpha_grid,
+                                     int ag_w, int ag_h) {
+    if (!shared_tex) return false;
     if (const uint32_t found = FindLayer(id); found != kNoLayer) {
         auto &l = layers_[found];
-        if (l.texture) glDeleteTextures(1, &l.texture);
-        l.texture = tex;
+        // Retain before releasing so self-reattach never hits refcount 0.
+        RetainSharedTexture(shared_tex);
+        ReleaseLayerTexture(l);
+        l.texture = shared_tex;
         l.tex_w = w; l.tex_h = h;
         // A placeholder created before the decode only knows the size if the
         // header was peekable (PNG/BMP/JPEG). For other formats (TGA, WebP…)
@@ -2223,8 +2401,11 @@ bool Compositor::AttachDecoded(const std::string &id, const std::string &file, i
         // adopt the decoded size now — unless the script set one explicitly.
         if (l.w <= 0) l.w = (float)w;
         if (l.h <= 0) l.h = (float)h;
-        BuildAlphaGrid(l, pixels, w, h);
+        l.alpha_grid = alpha_grid;
+        l.alpha_grid_w = ag_w;
+        l.alpha_grid_h = ag_h;
         l.source_file = file;
+        draw_textures_rev_ = ~0ull;
         if (!l.pending_clip.empty()) {
             const std::string clip = std::move(l.pending_clip);
             l.pending_clip.clear();
@@ -2235,40 +2416,71 @@ bool Compositor::AttachDecoded(const std::string &id, const std::string &file, i
     // The layer is gone: a lyc followed by a lydel in the same frame tears the
     // scene down before Draw(), and the inline path leaves nothing behind
     // either. Re-creating it here would resurrect the previous scene's layers.
-    glDeleteTextures(1, &tex);
     return false;
 }
 
-// Hand a finished decode to every other layer that asked for the same file
-// while it was decoding, then forget the in-flight entry for that file.
-void Compositor::ApplyWaitingLayers(const DecodedImage &done) {
+bool Compositor::ApplyDecodedImage(DecodedImage &done, bool superseded) {
     std::vector<DecodeWait> waiters;
     {
         std::lock_guard<std::mutex> lock(decode_mutex_);
         decode_inflight_.erase(done.key);
         auto it = decode_waiters_.find(done.key);
-        if (it != decode_waiters_.end()) { waiters.swap(it->second); decode_waiters_.erase(it); }
+        if (it != decode_waiters_.end()) {
+            waiters.swap(it->second);
+            decode_waiters_.erase(it);
+        }
     }
+    if (done.w <= 0 || done.h <= 0) {
+        done.rgba.clear();
+        done.rgba.shrink_to_fit();
+        return false;
+    }
+    const size_t rgba_bytes = static_cast<size_t>(done.w) * static_cast<size_t>(done.h) * 4u;
+    if (done.rgba.size() < rgba_bytes) {
+        done.rgba.clear();
+        done.rgba.shrink_to_fit();
+        return false;
+    }
+
+    // Check whether any active consumer or the cache wants this surface.
+    bool any_live_waiter = false;
+    for (const auto &w : waiters) {
+        if (w.id == done.id && w.seq == done.seq) continue;
+        const auto want = layer_decode_seq_.find(w.id);
+        if (want == layer_decode_seq_.end() || want->second == w.seq) {
+            any_live_waiter = true;
+            break;
+        }
+    }
+    const bool will_cache = !done.key.empty() && rgba_bytes <= image_cache_budget_bytes_;
+    if (superseded && !any_live_waiter && !will_cache) {
+        done.rgba.clear();
+        done.rgba.shrink_to_fit();
+        return false;
+    }
+
+    std::vector<uint8_t> alpha_grid;
+    int ag_w = 0, ag_h = 0;
+    const uint32_t shared_tex = UploadAndCacheTexture(
+        done.key, done.rgba.data(), done.w, done.h, &alpha_grid, &ag_w, &ag_h);
+    done.rgba.clear();
+    done.rgba.shrink_to_fit();   // a 1600x900 frame is 5.8 MB; drop it now
+    if (!shared_tex) return false;
+
     for (const auto &w : waiters) {
         if (w.id == done.id && w.seq == done.seq) continue;
         const auto want = layer_decode_seq_.find(w.id);
         if (want == layer_decode_seq_.end() || want->second == w.seq)
-            AttachDecoded(w.id, done.file, done.w, done.h, done.rgba.data());
+            AttachSharedDecoded(w.id, done.file, done.w, done.h, shared_tex,
+                                alpha_grid, ag_w, ag_h);
     }
-}
 
-bool Compositor::ApplyDecodedImage(DecodedImage &done) {
-    if (done.w <= 0 || done.h <= 0) return false;
-    const size_t rgba_bytes = (size_t)done.w * (size_t)done.h * 4u;
-    if (done.rgba.size() < rgba_bytes) return false;
-    // Riders take the pixels before they move into the cache below.
-    ApplyWaitingLayers(done);
-    const std::vector<uint8_t> *pixels = &done.rgba;
-    if (const CachedImage *slot = TakeDecodedImage(done.key, std::move(done.rgba), done.w, done.h))
-        pixels = &slot->rgba;
-    const bool attached = AttachDecoded(done.id, done.file, done.w, done.h, pixels->data());
-    done.rgba.clear();
-    done.rgba.shrink_to_fit();   // a 1600x900 frame is 5.8 MB; drop it now
+    bool attached = false;
+    if (!superseded) {
+        attached = AttachSharedDecoded(done.id, done.file, done.w, done.h, shared_tex,
+                                       alpha_grid, ag_w, ag_h);
+    }
+    ReleaseSharedTexture(shared_tex);
     return attached;
 }
 
@@ -2284,12 +2496,9 @@ void Compositor::DrainDecodedImages() {
     }
     for (auto &done : finished) {
         const auto want = layer_decode_seq_.find(done.id);
-        if (want != layer_decode_seq_.end() && want->second != done.seq) {  // stale
-            TakeDecodedImage(done.key, std::move(done.rgba), done.w, done.h);
-            continue;
-        }
-        pending_decodes_.erase(done.id);
-        if (ApplyDecodedImage(done)) ++revision_;
+        const bool superseded = want != layer_decode_seq_.end() && want->second != done.seq;
+        if (!superseded) pending_decodes_.erase(done.id);
+        if (ApplyDecodedImage(done, superseded) && !superseded) ++revision_;
     }
 }
 
@@ -2315,15 +2524,7 @@ void Compositor::WaitForDecodeBatch() {
             Log(kLogInfo, "layer-trace: decode-done " + done.id + " " + std::to_string(done.w) +
                               "x" + std::to_string(done.h) + " seq=" + std::to_string(done.seq) + " " + done.file +
                               (superseded ? " (superseded)" : ""));
-        if (superseded) {
-            // Still worth caching: the next lyc for this file then resolves from
-            // the cache instead of paying for the decode again. Layers waiting
-            // on this file take the same pixels first.
-            ApplyWaitingLayers(done);
-            TakeDecodedImage(done.key, std::move(done.rgba), done.w, done.h);
-            continue;
-        }
-        if (ApplyDecodedImage(done)) ++applied;
+        if (ApplyDecodedImage(done, superseded) && !superseded) ++applied;
     }
     if (FrameTraceEnabled() && batch.size() > 1) {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2383,37 +2584,41 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
         layer_decode_seq_[id] = seq;
     }
     const auto cached = image_cache_.find(cache_key);
-    if (cached != image_cache_.end()) {
+    if (cached != image_cache_.end() && cached->second.texture != 0) {
         cached->second.stamp = ++image_cache_tick_;
-        uint32_t tex = CreateTexture(cached->second.rgba.data(), cached->second.w, cached->second.h);
-        if (tex) {
-            if (const uint32_t found = FindLayer(id); found != kNoLayer) {
-                auto &l = layers_[found];
-                if (l.texture) glDeleteTextures(1, &l.texture);
-                l.texture = tex; l.tex_w = cached->second.w; l.tex_h = cached->second.h;
-                l.content_x = l.content_y = 0; l.glyphs.clear(); l.text.clear();
-                l.pending_clip.clear();
-                l.source_file = file;
-                l.w = (float)cached->second.w; l.h = (float)cached->second.h;
-                l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
-                BuildAlphaGrid(l, cached->second.rgba.data(), cached->second.w, cached->second.h);
-                if (LayerTraceEnabled())
-                    Log(kLogInfo, "layer-trace: cache-hit " + id + " " + std::to_string(cached->second.w) +
-                                      "x" + std::to_string(cached->second.h) + " " + cache_key);
-                Log(kLogDebug, "lyc: cached " + cache_key);
-                return true;
-            }
-            Layer nc; nc.id = id; nc.source_file = file; nc.texture = tex;
-            nc.tex_w = cached->second.w; nc.tex_h = cached->second.h;
-            nc.w = (float)cached->second.w; nc.h = (float)cached->second.h;
-            BuildAlphaGrid(nc, cached->second.rgba.data(), cached->second.w, cached->second.h);
-            PushLayer(std::move(nc));
+        const uint32_t tex = cached->second.texture;
+        if (const uint32_t found = FindLayer(id); found != kNoLayer) {
+            auto &l = layers_[found];
+            RetainSharedTexture(tex);
+            ReleaseLayerTexture(l);
+            l.texture = tex; l.tex_w = cached->second.w; l.tex_h = cached->second.h;
+            l.content_x = l.content_y = 0; l.glyphs.clear(); l.text.clear();
+            l.pending_clip.clear();
+            l.source_file = file;
+            l.w = (float)cached->second.w; l.h = (float)cached->second.h;
+            l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
+            l.alpha_grid = cached->second.alpha_grid;
+            l.alpha_grid_w = cached->second.alpha_grid_w;
+            l.alpha_grid_h = cached->second.alpha_grid_h;
             if (LayerTraceEnabled())
-                Log(kLogInfo, "layer-trace: cache-hit-new " + id + " " + std::to_string(cached->second.w) +
+                Log(kLogInfo, "layer-trace: cache-hit " + id + " " + std::to_string(cached->second.w) +
                                   "x" + std::to_string(cached->second.h) + " " + cache_key);
-            Log(kLogDebug, "lyc: cached new " + cache_key);
+            Log(kLogDebug, "lyc: cached " + cache_key);
             return true;
         }
+        RetainSharedTexture(tex);
+        Layer nc; nc.id = id; nc.source_file = file; nc.texture = tex;
+        nc.tex_w = cached->second.w; nc.tex_h = cached->second.h;
+        nc.w = (float)cached->second.w; nc.h = (float)cached->second.h;
+        nc.alpha_grid = cached->second.alpha_grid;
+        nc.alpha_grid_w = cached->second.alpha_grid_w;
+        nc.alpha_grid_h = cached->second.alpha_grid_h;
+        PushLayer(std::move(nc));
+        if (LayerTraceEnabled())
+            Log(kLogInfo, "layer-trace: cache-hit-new " + id + " " + std::to_string(cached->second.w) +
+                              "x" + std::to_string(cached->second.h) + " " + cache_key);
+        Log(kLogDebug, "lyc: cached new " + cache_key);
+        return true;
     }
     // Large images decode off-thread (ARTC_ASYNC_DECODE=1): the layer appears
     // one or two frames later instead of stalling the frame for 20-30 ms.
@@ -2446,7 +2651,9 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
         const bool have_size = PeekImageSize(bytes, &peek_w, &peek_h);
         if (const uint32_t found = FindLayer(id); found != kNoLayer) {
             auto &l = layers_[found];
-            if (l.texture) { glDeleteTextures(1, &l.texture); l.texture = 0; }
+            ReleaseLayerTexture(l);
+            l.alpha_grid.clear();
+            l.alpha_grid_w = l.alpha_grid_h = 0;
             l.tex_w = have_size ? peek_w : 0;
             l.tex_h = have_size ? peek_h : 0;
             l.w = (float)l.tex_w;
@@ -2538,17 +2745,23 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
         Log(kLogWarn, "lyc: decode failed: " + file);
         return false;
     }
-    uint32_t tex = CreateTexture(pixels, w, h);
+    std::vector<uint8_t> alpha_grid;
+    int ag_w = 0, ag_h = 0;
+    const uint32_t tex = UploadAndCacheTexture(cache_key, pixels, w, h, &alpha_grid, &ag_w, &ag_h);
+    stbi_image_free(pixels);
+    if (!tex) {
+        Log(kLogWarn, "lyc: texture upload failed: " + file);
+        return false;
+    }
     if (LayerTraceEnabled())
         Log(kLogInfo, "layer-trace: applied " + id + " " + std::to_string(w) + "x" +
                           std::to_string(h) + " " + file);
-    CacheDecodedImage(cache_key, pixels, w, h, (size_t)w * (size_t)h * 4u);
-    stbi_image_free(pixels);
 
     // replace or create layer
     if (const uint32_t found = FindLayer(id); found != kNoLayer) {
         auto &l = layers_[found];
-        if (l.texture) glDeleteTextures(1, &l.texture);
+        RetainSharedTexture(tex);
+        ReleaseLayerTexture(l);
         l.texture = tex;
         l.tex_w = w; l.tex_h = h;
         l.content_x = l.content_y = 0;
@@ -2562,11 +2775,14 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
         // following lyc can apply a new sprite-sheet crop/display size.
         l.w = (float)w; l.h = (float)h;
         l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
-        if (const auto ci = image_cache_.find(cache_key); ci != image_cache_.end())
-            BuildAlphaGrid(l, ci->second.rgba.data(), ci->second.w, ci->second.h);
+        l.alpha_grid = std::move(alpha_grid);
+        l.alpha_grid_w = ag_w;
+        l.alpha_grid_h = ag_h;
+        ReleaseSharedTexture(tex);
         Log(kLogDebug, "lyc: replaced " + id);
         return true;
     }
+    RetainSharedTexture(tex);
     Layer l;
     l.id = id;
     l.source_file = file;
@@ -2574,9 +2790,11 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
     l.tex_w = w; l.tex_h = h;
     l.w = (float)w; l.h = (float)h;
     l.z = 0;
-    if (const auto ci = image_cache_.find(cache_key); ci != image_cache_.end())
-        BuildAlphaGrid(l, ci->second.rgba.data(), ci->second.w, ci->second.h);
+    l.alpha_grid = std::move(alpha_grid);
+    l.alpha_grid_w = ag_w;
+    l.alpha_grid_h = ag_h;
     PushLayer(std::move(l));
+    ReleaseSharedTexture(tex);
     Log(kLogDebug, "lyc: added " + id + " " + std::to_string(w) + "x" + std::to_string(h));
     return true;
 }
@@ -2658,22 +2876,208 @@ bool Compositor::SetPixels(const std::string& id, const uint8_t* rgba, int width
     SetProps(id,{});
     if(const uint32_t found=FindLayer(id);found!=kNoLayer) {
         auto& l=layers_[found];
-        if(!l.texture || l.w==l.tex_w) l.w=width;
-        if(!l.texture || l.h==l.tex_h) l.h=height;
-        if(l.texture && l.tex_w==width && l.tex_h==height) {
+        const bool had_tex = (l.texture != 0);
+        const int prev_w = l.tex_w, prev_h = l.tex_h;
+        if(!had_tex || l.w==prev_w) l.w=width;
+        if(!had_tex || l.h==prev_h) l.h=height;
+        // Never mutate a shared cached texture or a YUV plane texture in place.
+        if(!l.yuv_active && l.texture && !IsSharedTexture(l.texture) &&
+           l.tex_w==width && l.tex_h==height) {
             glBindTexture(GL_TEXTURE_2D,l.texture);
             glTexSubImage2D(GL_TEXTURE_2D,0,0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
         } else {
-            if(l.texture) glDeleteTextures(1,&l.texture);
+            ReleaseLayerTexture(l);
             l.texture=CreateTexture(rgba,width,height);
         }
         l.tex_w=width; l.tex_h=height;
         l.source_file.clear();
+        l.alpha_grid.clear(); l.alpha_grid_w=l.alpha_grid_h=0;
         l.glyphs.clear(); l.text.clear(); l.content_x=l.content_y=0;
         l.u0=l.v0=0; l.u1=l.v1=1;
         return l.texture!=0;
     }
     return false;
+}
+
+bool Compositor::SupportsYuvUpload() const {
+    return gl_ready_ && yuv_prog_.program != 0;
+}
+
+bool Compositor::UploadLuminancePlane(uint32_t &tex, int &cur_w, int &cur_h,
+                                      const uint8_t *data, int w, int h, int stride) {
+    if (!data || w <= 0 || h <= 0 || stride < w) return false;
+    const uint8_t *upload_ptr = data;
+#if defined(ARTC_USE_DESKTOP_GL)
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, stride == w ? 0 : stride);
+#else
+    if (stride != w) {
+        const size_t needed = static_cast<size_t>(w) * static_cast<size_t>(h);
+        if (yuv_upload_scratch_.size() < needed) yuv_upload_scratch_.resize(needed);
+        for (int row = 0; row < h; ++row) {
+            std::memcpy(yuv_upload_scratch_.data() + static_cast<size_t>(row) * static_cast<size_t>(w),
+                        data + static_cast<size_t>(row) * static_cast<size_t>(stride),
+                        static_cast<size_t>(w));
+        }
+        upload_ptr = yuv_upload_scratch_.data();
+    }
+#endif
+    if (!tex) {
+        glGenTextures(1, &tex);
+        if (!tex) return false;
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, w, h, 0,
+                     GL_LUMINANCE, GL_UNSIGNED_BYTE, upload_ptr);
+        cur_w = w;
+        cur_h = h;
+    } else if (cur_w != w || cur_h != h) {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, w, h, 0,
+                     GL_LUMINANCE, GL_UNSIGNED_BYTE, upload_ptr);
+        cur_w = w;
+        cur_h = h;
+    } else {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h,
+                        GL_LUMINANCE, GL_UNSIGNED_BYTE, upload_ptr);
+    }
+    return true;
+}
+
+bool Compositor::SetYuvPixels(const std::string& id, const VideoDecoder::Yuv420pFrameView& frame) {
+    if (!SupportsYuvUpload()) return false;
+    if (frame.width <= 0 || frame.height <= 0 || frame.width > 8192 || frame.height > 8192)
+        return false;
+    const int cw = frame.chroma_width > 0 ? frame.chroma_width : ((frame.width + 1) >> 1);
+    const int ch = frame.chroma_height > 0 ? frame.chroma_height : ((frame.height + 1) >> 1);
+    if (!frame.y || !frame.u || !frame.v ||
+        frame.y_stride < frame.width || frame.u_stride < cw || frame.v_stride < cw)
+        return false;
+    if (frame.has_mask) {
+        if (!frame.mask_y || frame.mask_width <= 0 || frame.mask_height <= 0 ||
+            frame.mask_width > 8192 || frame.mask_height > 8192 ||
+            frame.mask_stride < frame.mask_width)
+            return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(decode_mutex_);
+        layer_decode_seq_[id] = ++decode_seq_;
+    }
+    SetProps(id, {});
+    const uint32_t found = FindLayer(id);
+    if (found == kNoLayer) return false;
+    auto &l = layers_[found];
+    const bool had_tex = (l.texture != 0);
+    const int prev_w = l.tex_w, prev_h = l.tex_h;
+    if (!l.yuv_active && l.texture) {
+        ReleaseLayerTexture(l);
+    }
+
+    GLint prev_align = 4;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_align);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+#if defined(ARTC_USE_DESKTOP_GL)
+    GLint prev_row_len = 0;
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_len);
+#endif
+    glActiveTexture(GL_TEXTURE0);
+
+    bool ok = UploadLuminancePlane(l.yuv_tex_y, l.yuv_y_w, l.yuv_y_h,
+                                   frame.y, frame.width, frame.height, frame.y_stride) &&
+              UploadLuminancePlane(l.yuv_tex_u, l.yuv_u_w, l.yuv_u_h,
+                                   frame.u, cw, ch, frame.u_stride) &&
+              UploadLuminancePlane(l.yuv_tex_v, l.yuv_v_w, l.yuv_v_h,
+                                   frame.v, cw, ch, frame.v_stride);
+    if (ok && frame.has_mask) {
+        ok = UploadLuminancePlane(l.yuv_tex_mask, l.yuv_mask_w, l.yuv_mask_h,
+                                  frame.mask_y, frame.mask_width, frame.mask_height,
+                                  frame.mask_stride);
+    } else if (!frame.has_mask && l.yuv_tex_mask) {
+        glDeleteTextures(1, &l.yuv_tex_mask);
+        l.yuv_tex_mask = 0;
+        l.yuv_mask_w = l.yuv_mask_h = 0;
+    }
+
+#if defined(ARTC_USE_DESKTOP_GL)
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_len);
+#endif
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
+
+    if (!ok) {
+        ReleaseLayerYuv(l);
+        return false;
+    }
+
+    if (!had_tex || l.w == prev_w) l.w = static_cast<float>(frame.width);
+    if (!had_tex || l.h == prev_h) l.h = static_cast<float>(frame.height);
+    l.yuv_active = true;
+    l.texture = l.yuv_tex_y;
+    l.yuv_has_mask = frame.has_mask;
+    l.yuv_color_space = frame.color_space;
+    l.yuv_color_range = frame.color_range;
+    l.tex_w = frame.width;
+    l.tex_h = frame.height;
+    l.source_file.clear();
+    l.alpha_grid.clear(); l.alpha_grid_w = l.alpha_grid_h = 0;
+    l.glyphs.clear(); l.text.clear(); l.content_x = l.content_y = 0;
+    l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
+    return true;
+}
+
+void Compositor::BindYuvDrawState(const Layer &l, float alpha, bool top_down) const {
+    glUseProgram(yuv_prog_.program);
+    glUniform1f(yuv_prog_.u_top_down, top_down ? 1.0f : 0.0f);
+    glUniform2f(yuv_prog_.u_screen, static_cast<float>(stage_w_), static_cast<float>(stage_h_));
+    glUniform1f(yuv_prog_.u_alpha, alpha);
+    glUniform1f(yuv_prog_.u_has_mask, (l.yuv_has_mask && l.yuv_tex_mask) ? 1.0f : 0.0f);
+
+    const float uv_sx = (l.yuv_u_w > 0 && l.tex_w > 0)
+                            ? static_cast<float>(l.tex_w) / static_cast<float>(l.yuv_u_w * 2)
+                            : 1.0f;
+    const float uv_sy = (l.yuv_u_h > 0 && l.tex_h > 0)
+                            ? static_cast<float>(l.tex_h) / static_cast<float>(l.yuv_u_h * 2)
+                            : 1.0f;
+    glUniform2f(yuv_prog_.u_uv_scale, uv_sx, uv_sy);
+
+    const bool full = (l.yuv_color_range == VideoDecoder::YuvColorRange::Full);
+    const bool bt709 = (l.yuv_color_space == VideoDecoder::YuvColorSpace::Bt709);
+    const float y_off = full ? 0.0f : (16.0f / 255.0f);
+    const float c_off = 128.0f / 255.0f;
+    glUniform3f(yuv_prog_.u_yuv_offset, y_off, c_off, c_off);
+
+    const float ys = full ? 1.0f : (255.0f / 219.0f);
+    const float cs = full ? 1.0f : (255.0f / 224.0f);
+    const float rv = (bt709 ? 1.5748f : 1.4020f) * cs;
+    const float gu = (bt709 ? -0.18732427f : -0.34413629f) * cs;
+    const float gv = (bt709 ? -0.46812427f : -0.71413629f) * cs;
+    const float bu = (bt709 ? 1.8556f : 1.7720f) * cs;
+    const float mat[9] = {
+        ys, ys, ys,
+        0.0f, gu, bu,
+        rv, gv, 0.0f,
+    };
+    glUniformMatrix3fv(yuv_prog_.u_yuv_mat, 1, GL_FALSE, mat);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, l.yuv_tex_y);
+    glUniform1i(yuv_prog_.u_tex_y, 0);
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, l.yuv_tex_u);
+    glUniform1i(yuv_prog_.u_tex_u, 1);
+
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, l.yuv_tex_v);
+    glUniform1i(yuv_prog_.u_tex_v, 2);
+
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, (l.yuv_has_mask && l.yuv_tex_mask) ? l.yuv_tex_mask : l.yuv_tex_y);
+    glUniform1i(yuv_prog_.u_tex_mask, 3);
+
+    glActiveTexture(GL_TEXTURE0);
 }
 
 bool Compositor::SetText(const std::string &id, const std::string &text,
@@ -2697,8 +3101,8 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
             l.text_size = 0; l.text_color = 0; l.text_wrap_width = 0;
             l.text_style.clear(); l.text_ruby.clear();
             l.text_pen_x = l.text_pen_y = 0;
-            if (l.texture) glDeleteTextures(1, &l.texture);
-            l.texture = 0;
+            ReleaseLayerTexture(l);
+            l.alpha_grid.clear(); l.alpha_grid_w = l.alpha_grid_h = 0;
             l.tex_w = l.tex_h = 0;
             l.w = l.h = 0;
         }
@@ -3105,10 +3509,25 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
     const float rs = GlyphScale();
     const float inv = 1.0f / rs;
     const float ruby_baseline = max_outline + number("spacetop", 0) + ruby_face.ascent * ruby_scale;
+    const uint32_t target_idx = FindLayer(id);
     for (int attempt = 0;; ++attempt) {
         bool evicted = false;
         positioned.clear();
         cells.clear();
+        // Protect every atlas page referenced by other live layers (and every
+        // page placed so far in this SetText call) so single-page LRU evicts
+        // only cold unpinned pages without flickering or corrupting live text.
+        uint64_t pinned_pages = 0;
+        for (size_t li = 0; li < layers_.size(); ++li) {
+            if (li == target_idx) continue;
+            for (const auto &lg : layers_[li].glyphs) {
+                const uint64_t bit = GlyphAtlas::PageBit(lg.page);
+                if ((pinned_pages & bit) == 0) {
+                    pinned_pages |= bit;
+                    glyph_atlas_.TouchPage(lg.page);
+                }
+            }
+        }
         for (size_t k = 0; k < glyphs.size(); ++k) {
             if (lx[k] < 0) continue;
             const auto &gs = gstyles[k];
@@ -3117,9 +3536,29 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
             const auto *cell = glyph_atlas_.Lookup(
                 gs.face.info, {glyphs[k], gs.face.generation, gs.scale * rs,
                                outline_rs, gs.color, gs.outline_color,
-                               shadow_rs, gs.shadow_color});
-            if (!cell) return false; // degenerate cell (legacy failure)
+                               shadow_rs, gs.shadow_color},
+                pinned_pages);
+            if (!cell) {
+                if (target_idx != kNoLayer && target_idx < layers_.size()) {
+                    const auto &pages = glyph_atlas_.Pages();
+                    bool stale = false;
+                    for (const auto &lg : layers_[target_idx].glyphs) {
+                        const auto up = glyph_page_uploaded_.find(lg.page);
+                        if (lg.page >= pages.size() || up == glyph_page_uploaded_.end() ||
+                            up->second != pages[lg.page].generation) {
+                            stale = true;
+                            break;
+                        }
+                    }
+                    if (stale) {
+                        layers_[target_idx].glyphs.clear();
+                        layers_[target_idx].text.clear();
+                    }
+                }
+                return false; // degenerate cell (legacy failure)
+            }
             if (glyph_atlas_.WasReset()) { evicted = true; break; }
+            pinned_pages |= GlyphAtlas::PageBit(cell->page);
             const int free_width=tex_w-2*max_outline-line_w[ly[k]];
             const int shift=align=="center" ? free_width/2 : (align=="right" ? free_width : 0);
             TextGlyph g;
@@ -3130,6 +3569,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
             g.y=glyph_baseline+ly[k]*line_h+cell->yoff*inv-outline_rs*inv;
             g.w=cell->w*inv; g.h=cell->h*inv;
             g.u0=cell->u0; g.v0=cell->v0; g.u1=cell->u1; g.v1=cell->v1;
+            g.page=cell->page;
             positioned.push_back(g);
             cells.push_back(cell);
         }
@@ -3155,8 +3595,8 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
     // layers reference the shared atlas pages, not a per-SetText texture.
     if (const uint32_t found = FindLayer(id); found != kNoLayer) {
         auto &l = layers_[found];
-        if (l.texture) glDeleteTextures(1, &l.texture);
-        l.texture = 0;
+        ReleaseLayerTexture(l);
+        l.alpha_grid.clear(); l.alpha_grid_w = l.alpha_grid_h = 0;
         l.tex_w = tex_w; l.tex_h = tex_h;
         SetGlyphTimes(l, positioned, text);
         // The placeholder layer may carry a degenerate (0-sized) rect
@@ -3208,7 +3648,7 @@ void Compositor::DeleteLayer(const std::string &id) {
     for (auto it = layers_.begin(); it != layers_.end();) {
         if (it->id == id ||
             it->id.compare(0, prefix.size(), prefix) == 0) {
-            if (it->texture) glDeleteTextures(1, &it->texture);
+            ReleaseLayerTexture(*it);
             InvalidateLayerIndex();
             it = layers_.erase(it);
         } else {
@@ -3244,7 +3684,7 @@ void Compositor::ResetScene() {
         if (mask.second.texture) glDeleteTextures(1, &mask.second.texture);
     masks_.clear();
     for (auto &l : layers_) {
-        if (l.texture) glDeleteTextures(1, &l.texture);
+        ReleaseLayerTexture(l);
     }
     InvalidateLayerIndex();
     layers_.clear();
@@ -3272,10 +3712,11 @@ void Compositor::ReleaseGl() {
     DropGlyphGl();
     ++revision_;
     for (auto &l : layers_) {
-        if (l.texture) glDeleteTextures(1, &l.texture);
+        ReleaseLayerTexture(l);
     }
     InvalidateLayerIndex();
     layers_.clear();
+    ClearImageCacheGl();
     tweens_.clear();
     finished_tweens_.clear();
     tween_set_.clear(); collecting_tweens_ = false;
@@ -3289,6 +3730,7 @@ void Compositor::ReleaseGl() {
     ReleaseStageMaskGl();
     if (prog_.program) { glDeleteProgram(prog_.program); prog_.program = 0; }
     if (tprog_.program) { glDeleteProgram(tprog_.program); tprog_.program = 0; }
+    if (yuv_prog_.program) { glDeleteProgram(yuv_prog_.program); yuv_prog_ = {}; }
     trans_active_ = false;
     trans_have_frame_ = false;
     draw_textures_rev_ = ~0ull;
@@ -3352,6 +3794,66 @@ bool Compositor::SnapshotLayer(const std::string &id, SnapshotImage &output) con
     if (const uint32_t found = FindLayer(id); found != kNoLayer) {
         const auto &l = layers_[found];
         if (!l.texture || l.tex_w < 1 || l.tex_h < 1) return false;
+        if (l.yuv_active) {
+            if (!yuv_prog_.program || !l.yuv_tex_y || !l.yuv_tex_u || !l.yuv_tex_v ||
+                uint64_t(l.tex_w) * uint64_t(l.tex_h) > 16777216u)
+                return false;
+            GLint prev_fbo = 0, prev_vp[4] = {0, 0, 0, 0}, prev_align = 4;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+            glGetIntegerv(GL_VIEWPORT, prev_vp);
+            glGetIntegerv(GL_PACK_ALIGNMENT, &prev_align);
+            GLuint tmp_tex = 0, tmp_fbo = 0;
+            glGenTextures(1, &tmp_tex);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, tmp_tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, l.tex_w, l.tex_h, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glGenFramebuffers(1, &tmp_fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, tmp_fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                   GL_TEXTURE_2D, tmp_tex, 0);
+            bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+            SnapshotImage img;
+            if (ok) {
+                glViewport(0, 0, l.tex_w, l.tex_h);
+                glDisable(GL_BLEND);
+                BindYuvDrawState(l, 1.0f, true);
+                glUniform2f(yuv_prog_.u_screen, static_cast<float>(l.tex_w),
+                            static_cast<float>(l.tex_h));
+                glDisableVertexAttribArray(yuv_prog_.a_opacity);
+                glVertexAttrib1f(yuv_prog_.a_opacity, 1.0f);
+                const float fw = static_cast<float>(l.tex_w);
+                const float fh = static_cast<float>(l.tex_h);
+                const float verts[16] = {
+                    0, 0, 0, 0,   fw, 0, 1, 0,
+                    0, fh, 0, 1,  fw, fh, 1, 1,
+                };
+                glVertexAttribPointer(yuv_prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
+                glEnableVertexAttribArray(yuv_prog_.a_pos);
+                glVertexAttribPointer(yuv_prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
+                glEnableVertexAttribArray(yuv_prog_.a_uv);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                glDisableVertexAttribArray(yuv_prog_.a_pos);
+                glDisableVertexAttribArray(yuv_prog_.a_uv);
+                img.width = l.tex_w;
+                img.height = l.tex_h;
+                img.rgba.resize(static_cast<size_t>(l.tex_w) * static_cast<size_t>(l.tex_h) * 4u);
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glGetError();
+                glReadPixels(0, 0, l.tex_w, l.tex_h, GL_RGBA, GL_UNSIGNED_BYTE, img.rgba.data());
+                ok = (glGetError() == GL_NO_ERROR);
+            }
+            glPixelStorei(GL_PACK_ALIGNMENT, prev_align);
+            glBindFramebuffer(GL_FRAMEBUFFER, prev_fbo);
+            glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+            if (tmp_fbo) glDeleteFramebuffers(1, &tmp_fbo);
+            if (tmp_tex) glDeleteTextures(1, &tmp_tex);
+            if (!ok) return false;
+            output = std::move(img);
+            return true;
+        }
         SnapshotImage img;
         img.width = l.tex_w;
         img.height = l.tex_h;
@@ -3483,6 +3985,52 @@ bool Compositor::RenderSceneFbo() {
         const float ea=transform.alpha/inherited;
         if (!transform.visible || ea<=0) return;
         if (!l->texture && l->glyphs.empty()) return; // placeholder: nothing to draw
+        if (l->yuv_active && l->glyphs.empty()) {
+            if (!yuv_prog_.program || !l->yuv_tex_y || !l->yuv_tex_u || !l->yuv_tex_v) return;
+            BindYuvDrawState(*l, ea, top_down);
+            glDisableVertexAttribArray(yuv_prog_.a_opacity);
+            glVertexAttrib1f(yuv_prog_.a_opacity, 1.0f);
+            glEnable(GL_BLEND);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            if (!l->mesh.empty() && l->mesh.size() % 4 == 0) {
+                std::vector<float> &vertices = draw_mesh_vertices_;
+                vertices.clear();
+                vertices.reserve(l->mesh.size() / 4 * 5);
+                for (size_t i = 0; i + 3 < l->mesh.size(); i += 4) {
+                    const auto p = transform.Point(l->mesh[i], l->mesh[i + 1]);
+                    vertices.insert(vertices.end(),
+                                    {p.first, p.second, l->mesh[i + 2], l->mesh[i + 3], 1.0f});
+                }
+                if (!vertices.empty()) {
+                    glVertexAttribPointer(yuv_prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 20, vertices.data());
+                    glEnableVertexAttribArray(yuv_prog_.a_pos);
+                    glVertexAttribPointer(yuv_prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 20, vertices.data() + 2);
+                    glEnableVertexAttribArray(yuv_prog_.a_uv);
+                    glVertexAttribPointer(yuv_prog_.a_opacity, 1, GL_FLOAT, GL_FALSE, 20, vertices.data() + 4);
+                    glEnableVertexAttribArray(yuv_prog_.a_opacity);
+                    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices.size() / 5));
+                    glDisableVertexAttribArray(yuv_prog_.a_pos);
+                    glDisableVertexAttribArray(yuv_prog_.a_uv);
+                    glDisableVertexAttribArray(yuv_prog_.a_opacity);
+                    glVertexAttrib1f(yuv_prog_.a_opacity, 1.0f);
+                }
+                return;
+            }
+            const auto p0 = transform.Point(0, 0), p1 = transform.Point(l->w, 0);
+            const auto p2 = transform.Point(0, l->h), p3 = transform.Point(l->w, l->h);
+            float verts[16] = {
+                p0.first, p0.second, l->u0, l->v0, p1.first, p1.second, l->u1, l->v0,
+                p2.first, p2.second, l->u0, l->v1, p3.first, p3.second, l->u1, l->v1,
+            };
+            glVertexAttribPointer(yuv_prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
+            glEnableVertexAttribArray(yuv_prog_.a_pos);
+            glVertexAttribPointer(yuv_prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
+            glEnableVertexAttribArray(yuv_prog_.a_uv);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDisableVertexAttribArray(yuv_prog_.a_pos);
+            glDisableVertexAttribArray(yuv_prog_.a_uv);
+            return;
+        }
         glUseProgram(prog_.program);
         glUniform1f(prog_.u_top_down,top_down?1:0);
         glUniform2f(prog_.u_screen,float(stage_w_),float(stage_h_));
@@ -3841,8 +4389,23 @@ uint32_t Compositor::RenderStageMask(const std::string &key, const std::vector<s
         if (!layer || !layer->texture) continue;
         const auto transform = EffectiveTransform(*layer);
         if (!transform.visible || transform.alpha <= 0) continue;
-        glUniform1f(prog_.u_alpha, 1);
-        glBindTexture(GL_TEXTURE_2D, layer->texture);
+        const bool use_yuv = layer->yuv_active && yuv_prog_.program &&
+                             layer->yuv_tex_y && layer->yuv_tex_u && layer->yuv_tex_v;
+        const int a_pos = use_yuv ? yuv_prog_.a_pos : prog_.a_pos;
+        const int a_uv = use_yuv ? yuv_prog_.a_uv : prog_.a_uv;
+        if (use_yuv) {
+            BindYuvDrawState(*layer, 1.0f, true);
+            glDisableVertexAttribArray(yuv_prog_.a_opacity);
+            glVertexAttrib1f(yuv_prog_.a_opacity, 1.0f);
+        } else {
+            glUseProgram(prog_.program);
+            glUniform2f(prog_.u_screen, float(stage_w_), float(stage_h_));
+            glUniform1f(prog_.u_top_down, 1);
+            glUniform1i(prog_.u_tex, 0);
+            glActiveTexture(GL_TEXTURE0);
+            glUniform1f(prog_.u_alpha, 1);
+            glBindTexture(GL_TEXTURE_2D, layer->texture);
+        }
         if (!layer->mesh.empty() && layer->mesh.size() % 4 == 0) {
             // Match the leaf pass's warped xyuv triangle list, including its
             // explicit UVs (not the quad UV bounds). Render raw source alpha:
@@ -3864,13 +4427,13 @@ uint32_t Compositor::RenderStageMask(const std::string &key, const std::vector<s
                                 {p.first, p.second, layer->mesh[i + 2], layer->mesh[i + 3]});
             }
             if (vertices.empty()) continue;
-            glVertexAttribPointer(prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, vertices.data());
-            glEnableVertexAttribArray(prog_.a_pos);
-            glVertexAttribPointer(prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, vertices.data() + 2);
-            glEnableVertexAttribArray(prog_.a_uv);
+            glVertexAttribPointer(a_pos, 2, GL_FLOAT, GL_FALSE, 16, vertices.data());
+            glEnableVertexAttribArray(a_pos);
+            glVertexAttribPointer(a_uv, 2, GL_FLOAT, GL_FALSE, 16, vertices.data() + 2);
+            glEnableVertexAttribArray(a_uv);
             glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(count));
-            glDisableVertexAttribArray(prog_.a_pos);
-            glDisableVertexAttribArray(prog_.a_uv);
+            glDisableVertexAttribArray(a_pos);
+            glDisableVertexAttribArray(a_uv);
             any = true;
             continue;
         }
@@ -3882,13 +4445,13 @@ uint32_t Compositor::RenderStageMask(const std::string &key, const std::vector<s
             p2.first, p2.second, layer->u0, layer->v1,
             p3.first, p3.second, layer->u1, layer->v1,
         };
-        glVertexAttribPointer(prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
-        glEnableVertexAttribArray(prog_.a_pos);
-        glVertexAttribPointer(prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
-        glEnableVertexAttribArray(prog_.a_uv);
+        glVertexAttribPointer(a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
+        glEnableVertexAttribArray(a_pos);
+        glVertexAttribPointer(a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
+        glEnableVertexAttribArray(a_uv);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        glDisableVertexAttribArray(prog_.a_pos);
-        glDisableVertexAttribArray(prog_.a_uv);
+        glDisableVertexAttribArray(a_pos);
+        glDisableVertexAttribArray(a_uv);
         any = true;
     }
     glDisable(GL_BLEND);
@@ -3913,13 +4476,14 @@ bool Compositor::LoadSolidImage(const std::string &id, int w, int h, uint32_t ar
     }
     if (const uint32_t found = FindLayer(id); found != kNoLayer) {
         auto &l = layers_[found];
-        if (l.texture) glDeleteTextures(1, &l.texture);
+        ReleaseLayerTexture(l);
         l.texture = tex;
         l.tex_w = w; l.tex_h = h;
         l.content_x = l.content_y = 0;
         l.w = (float)w; l.h = (float)h;
         l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
         l.source_file.clear();
+        l.alpha_grid.clear(); l.alpha_grid_w = l.alpha_grid_h = 0;
         l.glyphs.clear(); l.text.clear();
         l.pending_clip.clear();
         return true;
@@ -3937,7 +4501,7 @@ void Compositor::DeleteLayerExact(const std::string &id) {
     text_rules_.erase(id);
     for (auto it = layers_.begin(); it != layers_.end(); ++it) {
         if (it->id != id) continue;
-        if (it->texture) glDeleteTextures(1, &it->texture);
+        ReleaseLayerTexture(*it);
         InvalidateLayerIndex();
         layers_.erase(it);
         ++revision_;
@@ -3948,8 +4512,19 @@ void Compositor::DeleteLayerExact(const std::string &id) {
 #else // host stubs — no GL; keep layer math (rects / z / hit-test) functional
       // so `artc drive` can trace and click real UI without a GPU.
 
+#if (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(STBI_NO_SIMD) && !defined(STBI_NEON)
+#define STBI_NEON
+#endif
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb/stb_image.h"
+
+void Compositor::SetImageCacheBudgetBytes(size_t budget_bytes) {
+    image_cache_budget_bytes_ = budget_bytes;
+}
+bool Compositor::SupportsYuvUpload() const { return false; }
+bool Compositor::SetYuvPixels(const std::string&, const VideoDecoder::Yuv420pFrameView&) {
+    return false;
+}
 
 bool Compositor::InitGl() { return false; }
 // A non-zero fake handle keeps Layer::texture a valid "has pixels" flag for
@@ -4028,12 +4603,14 @@ bool Compositor::LoadSolidImage(const std::string &id, int w, int h, uint32_t) {
     ++revision_;
     if (const uint32_t found = FindLayer(id); found != kNoLayer) {
         auto &l = layers_[found];
+        l.yuv_active = false;
         l.texture = kHostTexture;
         l.tex_w = w; l.tex_h = h;
         l.content_x = l.content_y = 0;
         l.w = (float)w; l.h = (float)h;
         l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
         l.source_file.clear();
+        l.alpha_grid.clear(); l.alpha_grid_w = l.alpha_grid_h = 0;
         l.glyphs.clear(); l.text.clear();
         l.pending_clip.clear();
         return true;
@@ -4065,8 +4642,10 @@ bool Compositor::SetPixels(const std::string& id, const uint8_t* rgba, int width
         auto& l=layers_[found];
         if(!l.texture || l.w==l.tex_w) l.w=width;
         if(!l.texture || l.h==l.tex_h) l.h=height;
+        l.yuv_active=false;
         l.texture=kHostTexture; l.tex_w=width; l.tex_h=height;
         l.source_file.clear();
+        l.alpha_grid.clear(); l.alpha_grid_w=l.alpha_grid_h=0;
         l.glyphs.clear(); l.text.clear(); l.content_x=l.content_y=0;
         l.u0=l.v0=0; l.u1=l.v1=1;
         return true;

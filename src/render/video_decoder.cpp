@@ -345,6 +345,7 @@ struct VideoDecoder::Impl {
     AVFrame* staged_mask = nullptr;
     SwsContext* sws = nullptr;
     int sws_w = 0, sws_h = 0, sws_fmt = -1;
+    int sws_cs = -1, sws_range = -1;
     SwsContext* mask_sws = nullptr;
     int mask_sws_src_w = 0, mask_sws_src_h = 0, mask_sws_src_fmt = -1;
     int mask_sws_dst_w = 0, mask_sws_dst_h = 0;
@@ -377,6 +378,28 @@ struct VideoDecoder::Impl {
                 return false;
         }
     }
+    static VideoDecoder::YuvColorSpace DetectColorSpace(const AVFrame* frame,
+                                                        const AVCodecContext* codec) {
+        AVColorSpace cs = frame ? frame->colorspace : AVCOL_SPC_UNSPECIFIED;
+        if (cs == AVCOL_SPC_UNSPECIFIED && codec) cs = codec->colorspace;
+        if (cs == AVCOL_SPC_BT709) return VideoDecoder::YuvColorSpace::Bt709;
+        return VideoDecoder::YuvColorSpace::Bt601;
+    }
+    static VideoDecoder::YuvColorRange DetectColorRange(const AVFrame* frame,
+                                                        const AVCodecContext* codec) {
+        if (!frame) return VideoDecoder::YuvColorRange::Limited;
+        if (frame->format == AV_PIX_FMT_YUVJ420P ||
+            frame->format == AV_PIX_FMT_YUVJ422P ||
+            frame->format == AV_PIX_FMT_YUVJ444P ||
+            frame->color_range == AVCOL_RANGE_JPEG) {
+            return VideoDecoder::YuvColorRange::Full;
+        }
+        if (frame->color_range == AVCOL_RANGE_UNSPECIFIED && codec &&
+            codec->color_range == AVCOL_RANGE_JPEG) {
+            return VideoDecoder::YuvColorRange::Full;
+        }
+        return VideoDecoder::YuvColorRange::Limited;
+    }
     bool ConvertFrame(const AVFrame* src, const AVFrame* mask_src,
                       double pts_ms, double dur_ms, VideoDecoder::Frame& out) {
         if (!src) return false;
@@ -386,7 +409,10 @@ struct VideoDecoder::Impl {
                                std::to_string(h));
             return false;
         }
-        if (!sws || sws_w != w || sws_h != h || sws_fmt != src->format) {
+        const int cs = static_cast<int>(DetectColorSpace(src, video.codec));
+        const int range = static_cast<int>(DetectColorRange(src, video.codec));
+        if (!sws || sws_w != w || sws_h != h || sws_fmt != src->format ||
+            sws_cs != cs || sws_range != range) {
             sws = sws_getCachedContext(sws, w, h, static_cast<AVPixelFormat>(src->format),
                                        w, h, AV_PIX_FMT_RGBA, SWS_BILINEAR,
                                        nullptr, nullptr, nullptr);
@@ -395,9 +421,36 @@ struct VideoDecoder::Impl {
                                    std::to_string(src->format) + " to RGBA");
                 return false;
             }
+            const bool need_cs_override =
+                (src->format == AV_PIX_FMT_YUV420P &&
+                 (cs == static_cast<int>(VideoDecoder::YuvColorSpace::Bt709) ||
+                  range == static_cast<int>(VideoDecoder::YuvColorRange::Full))) ||
+                (src->format == AV_PIX_FMT_YUVJ420P &&
+                 (cs == static_cast<int>(VideoDecoder::YuvColorSpace::Bt709) ||
+                  range == static_cast<int>(VideoDecoder::YuvColorRange::Limited)));
+            if (need_cs_override) {
+                int* inv_tbl = nullptr;
+                int* tbl = nullptr;
+                int old_src_range = 0, old_dst_range = 0;
+                int brightness = 0, contrast = 1 << 16, saturation = 1 << 16;
+                if (sws_getColorspaceDetails(sws, &inv_tbl, &old_src_range, &tbl,
+                                             &old_dst_range, &brightness, &contrast,
+                                             &saturation) >= 0) {
+                    const int* src_coeffs = sws_getCoefficients(
+                        cs == static_cast<int>(VideoDecoder::YuvColorSpace::Bt709)
+                            ? SWS_CS_ITU709
+                            : SWS_CS_ITU601);
+                    const int src_range =
+                        (range == static_cast<int>(VideoDecoder::YuvColorRange::Full)) ? 1 : 0;
+                    sws_setColorspaceDetails(sws, src_coeffs, src_range, tbl, old_dst_range,
+                                             brightness, contrast, saturation);
+                }
+            }
             sws_w = w;
             sws_h = h;
             sws_fmt = src->format;
+            sws_cs = cs;
+            sws_range = range;
         }
         const size_t needed_rgba = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
         out.width = w;
@@ -528,6 +581,50 @@ bool VideoDecoder::ConvertStaged(Frame& out) {
                                impl_->staged_dur, out);
 }
 
+bool VideoDecoder::ExportStagedYuv420p(Yuv420pFrameView& view) const {
+    view = {};
+    if (!impl_->has_staged || !impl_->staged) return false;
+    const AVFrame* src = impl_->staged;
+    if (src->format != AV_PIX_FMT_YUV420P && src->format != AV_PIX_FMT_YUVJ420P) return false;
+    const int w = src->width, h = src->height;
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return false;
+    const int cw = (w + 1) >> 1;
+    const int ch = (h + 1) >> 1;
+    if (!src->data[0] || !src->data[1] || !src->data[2]) return false;
+    if (src->linesize[0] < w || src->linesize[1] < cw || src->linesize[2] < cw) return false;
+
+    view.width = w;
+    view.height = h;
+    view.chroma_width = cw;
+    view.chroma_height = ch;
+    view.y = src->data[0];
+    view.u = src->data[1];
+    view.v = src->data[2];
+    view.y_stride = src->linesize[0];
+    view.u_stride = src->linesize[1];
+    view.v_stride = src->linesize[2];
+    view.color_space = Impl::DetectColorSpace(src, impl_->video.codec);
+    view.color_range = Impl::DetectColorRange(src, impl_->video.codec);
+    view.pts_ms = impl_->staged_pts;
+    view.duration_ms = impl_->staged_dur;
+
+    if (impl_->has_staged_mask && impl_->staged_mask) {
+        const AVFrame* m = impl_->staged_mask;
+        if (!m->data[0] || m->width <= 0 || m->height <= 0 || m->width > 8192 || m->height > 8192 ||
+            !Impl::HasDirectLumaPlane(m->format) || m->linesize[0] < m->width) {
+            view = {};
+            return false;
+        }
+        view.has_mask = true;
+        view.mask_y = m->data[0];
+        view.mask_width = m->width;
+        view.mask_height = m->height;
+        view.mask_stride = m->linesize[0];
+        view.mask_range = Impl::DetectColorRange(m, impl_->mask.codec);
+    }
+    return true;
+}
+
 bool VideoDecoder::Next(Frame& out) {
     double pts = 0, dur = 0;
     if (!Advance(pts, dur)) return false;
@@ -564,6 +661,10 @@ bool VideoDecoder::Next(Frame&) { return false; }
 bool VideoDecoder::Advance(double&, double&) { return false; }
 bool VideoDecoder::StageLookahead() { return false; }
 bool VideoDecoder::ConvertStaged(Frame&) { return false; }
+bool VideoDecoder::ExportStagedYuv420p(Yuv420pFrameView& view) const {
+    view = {};
+    return false;
+}
 bool VideoDecoder::Rewind() { return false; }
 double VideoDecoder::DurationMs() const { return 0; }
 std::unique_ptr<PcmStream> VideoDecoder::OpenAudio(bool) const { return {}; }

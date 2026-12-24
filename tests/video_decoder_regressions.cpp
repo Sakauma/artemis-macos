@@ -16,6 +16,13 @@
 #include <iterator>
 #include <thread>
 #include <vector>
+#if defined(ARTC_HAS_FFMPEG)
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/opt.h>
+}
+#endif
 
 static void Check(bool value, const char* message) {
     if(!value) { std::cerr<<message<<'\n'; std::exit(1); }
@@ -98,6 +105,152 @@ public:
 private:
     artc::VideoDecoder::Source inner_;
 };
+
+// CPU reference YUV420P -> RGB conversion for verifying ExportStagedYuv420p
+// parity against ConvertStaged() (which uses libswscale).
+void ReferenceYuvToRgb(uint8_t y_raw, uint8_t u_raw, uint8_t v_raw,
+                       artc::VideoDecoder::YuvColorSpace cs,
+                       artc::VideoDecoder::YuvColorRange range,
+                       uint8_t& r, uint8_t& g, uint8_t& b) {
+    const bool full = (range == artc::VideoDecoder::YuvColorRange::Full);
+    const bool bt709 = (cs == artc::VideoDecoder::YuvColorSpace::Bt709);
+    const double y = full ? (y_raw / 255.0) : ((y_raw - 16.0) / 219.0);
+    const double u = full ? ((u_raw - 128.0) / 255.0) : ((u_raw - 128.0) / 224.0);
+    const double v = full ? ((v_raw - 128.0) / 255.0) : ((v_raw - 128.0) / 224.0);
+    const double rv = bt709 ? 1.5748 : 1.4020;
+    const double gu = bt709 ? -0.18732427 : -0.34413629;
+    const double gv = bt709 ? -0.46812427 : -0.71413629;
+    const double bu = bt709 ? 1.8556 : 1.7720;
+    auto to_u8 = [](double x) -> uint8_t {
+        const double clamped = std::max(0.0, std::min(1.0, x));
+        return static_cast<uint8_t>(std::lround(clamped * 255.0));
+    };
+    r = to_u8(y + rv * v);
+    g = to_u8(y + gu * u + gv * v);
+    b = to_u8(y + bu * u);
+}
+
+#if defined(ARTC_HAS_FFMPEG)
+// Build a tiny 100% synthetic in-memory video container using libavformat +
+// libavcodec (no external files or game assets) to exercise YUVJ420P full-range,
+// BT.709 color metadata, and non-YUV420P fallback formats.
+artc::VideoDecoder::Bytes EncodeSyntheticVideo(AVCodecID codec_id,
+                                               AVPixelFormat pix_fmt,
+                                               AVColorSpace color_space,
+                                               AVColorRange color_range,
+                                               int width, int height,
+                                               const char* muxer_name) {
+    const AVCodec* codec = avcodec_find_encoder(codec_id);
+    if (!codec) return {};
+    AVFormatContext* fmt = nullptr;
+    if (avformat_alloc_output_context2(&fmt, nullptr, muxer_name, nullptr) < 0 || !fmt)
+        return {};
+    if (avio_open_dyn_buf(&fmt->pb) < 0) {
+        avformat_free_context(fmt);
+        return {};
+    }
+    AVStream* st = avformat_new_stream(fmt, nullptr);
+    AVCodecContext* ctx = avcodec_alloc_context3(codec);
+    if (!st || !ctx) {
+        uint8_t* dyn = nullptr;
+        avio_close_dyn_buf(fmt->pb, &dyn);
+        av_free(dyn);
+        avcodec_free_context(&ctx);
+        avformat_free_context(fmt);
+        return {};
+    }
+    ctx->width = width;
+    ctx->height = height;
+    ctx->pix_fmt = pix_fmt;
+    ctx->time_base = AVRational{1, 10};
+    ctx->framerate = AVRational{10, 1};
+    ctx->colorspace = color_space;
+    ctx->color_range = color_range;
+    if (codec_id == AV_CODEC_ID_MJPEG) {
+        ctx->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
+    }
+    if (fmt->oformat->flags & AVFMT_GLOBALHEADER)
+        ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    bool ok = (avcodec_open2(ctx, codec, nullptr) >= 0) &&
+              (avcodec_parameters_from_context(st->codecpar, ctx) >= 0);
+    st->time_base = ctx->time_base;
+    if (ok) ok = (avformat_write_header(fmt, nullptr) >= 0);
+
+    AVFrame* frame = av_frame_alloc();
+    AVPacket* pkt = av_packet_alloc();
+    if (ok && frame && pkt) {
+        frame->format = pix_fmt;
+        frame->width = width;
+        frame->height = height;
+        frame->colorspace = color_space;
+        frame->color_range = color_range;
+        ok = (av_frame_get_buffer(frame, 32) >= 0);
+        for (int f = 0; ok && f < 2; ++f) {
+            av_frame_make_writable(frame);
+            if (pix_fmt == AV_PIX_FMT_YUV420P || pix_fmt == AV_PIX_FMT_YUVJ420P) {
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        const int val = (color_range == AVCOL_RANGE_JPEG ||
+                                         pix_fmt == AV_PIX_FMT_YUVJ420P)
+                                            ? ((x * 255) / std::max(1, width - 1))
+                                            : (16 + ((x * 219) / std::max(1, width - 1)));
+                        frame->data[0][y * frame->linesize[0] + x] = static_cast<uint8_t>(val);
+                    }
+                }
+                const int cw = (width + 1) >> 1, ch = (height + 1) >> 1;
+                for (int y = 0; y < ch; ++y) {
+                    for (int x = 0; x < cw; ++x) {
+                        frame->data[1][y * frame->linesize[1] + x] =
+                            static_cast<uint8_t>(96 + ((y * 64) / std::max(1, ch)));
+                        frame->data[2][y * frame->linesize[2] + x] =
+                            static_cast<uint8_t>(160 - ((x * 48) / std::max(1, cw)));
+                    }
+                }
+            } else if (pix_fmt == AV_PIX_FMT_RGB24) {
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        uint8_t* p = frame->data[0] + y * frame->linesize[0] + x * 3;
+                        p[0] = static_cast<uint8_t>((x * 255) / std::max(1, width - 1));
+                        p[1] = static_cast<uint8_t>((y * 255) / std::max(1, height - 1));
+                        p[2] = 180;
+                    }
+                }
+            }
+            frame->pts = f;
+            ok = (avcodec_send_frame(ctx, frame) >= 0);
+            while (ok && avcodec_receive_packet(ctx, pkt) >= 0) {
+                av_packet_rescale_ts(pkt, ctx->time_base, st->time_base);
+                pkt->stream_index = st->index;
+                ok = (av_interleaved_write_frame(fmt, pkt) >= 0);
+                av_packet_unref(pkt);
+            }
+        }
+        if (ok) {
+            avcodec_send_frame(ctx, nullptr);
+            while (avcodec_receive_packet(ctx, pkt) >= 0) {
+                av_packet_rescale_ts(pkt, ctx->time_base, st->time_base);
+                pkt->stream_index = st->index;
+                av_interleaved_write_frame(fmt, pkt);
+                av_packet_unref(pkt);
+            }
+            av_write_trailer(fmt);
+        }
+    }
+    av_packet_free(&pkt);
+    av_frame_free(&frame);
+    avcodec_free_context(&ctx);
+    uint8_t* dyn = nullptr;
+    const int dyn_size = avio_close_dyn_buf(fmt->pb, &dyn);
+    fmt->pb = nullptr;
+    avformat_free_context(fmt);
+    artc::VideoDecoder::Bytes result;
+    if (ok && dyn && dyn_size > 0) {
+        result = std::make_shared<const std::vector<uint8_t>>(dyn, dyn + dyn_size);
+    }
+    av_free(dyn);
+    return result;
+}
+#endif
 } // namespace
 
 int main(int argc,char** argv) {
@@ -356,7 +509,156 @@ int main(int argc,char** argv) {
             if (fm.rgba[idx24] != 255 || fm.rgba[idx25] != 255) tail_written = true;
         }
         Check(tail_written, "odd-width trailing tail pixels receive mask luma alpha");
+
+        // Verify staged YUV420P plane export on odd-width (26x18) movie with padded
+        // linesize > width, both unmasked and masked, and verify parity with ConvertStaged().
+        {
+            artc::VideoDecoder exp_plain, exp_masked;
+            Check(exp_plain.Open(odd_bytes), "open odd movie for YUV420P export");
+            Check(exp_masked.Open(odd_bytes, odd_bytes), "open masked odd movie for YUV420P export");
+            artc::VideoDecoder::Yuv420pFrameView empty_view;
+            Check(!exp_plain.ExportStagedYuv420p(empty_view),
+                  "ExportStagedYuv420p returns false before staging a frame");
+            double pts = 0, dur = 0;
+            Check(exp_plain.Advance(pts, dur) && exp_plain.StageLookahead(),
+                  "stage odd unmasked frame");
+            artc::VideoDecoder::Yuv420pFrameView pv;
+            Check(exp_plain.ExportStagedYuv420p(pv), "export unmasked YUV420P planes");
+            Check(pv.width == 26 && pv.height == 18 &&
+                  pv.chroma_width == 13 && pv.chroma_height == 9,
+                  "exported YUV420P dimensions and chroma dimensions match 26x18");
+            Check(pv.y && pv.u && pv.v &&
+                  pv.y_stride >= 26 && pv.u_stride >= 13 && pv.v_stride >= 13 &&
+                  !pv.has_mask && pv.mask_y == nullptr,
+                  "unmasked YUV420P pointers, strides, and mask flag valid");
+            Check(pv.color_space == artc::VideoDecoder::YuvColorSpace::Bt601 &&
+                  pv.color_range == artc::VideoDecoder::YuvColorRange::Limited,
+                  "default mpeg4 color metadata reports BT.601 Limited");
+            artc::VideoDecoder::Frame ref_plain;
+            Check(exp_plain.ConvertStaged(ref_plain), "ConvertStaged reference on odd frame");
+            double err_sum = 0;
+            for (int y = 0; y < pv.height; ++y) {
+                for (int x = 0; x < pv.width; ++x) {
+                    uint8_t rr = 0, rg = 0, rb = 0;
+                    ReferenceYuvToRgb(pv.y[y * pv.y_stride + x],
+                                      pv.u[(y >> 1) * pv.u_stride + (x >> 1)],
+                                      pv.v[(y >> 1) * pv.v_stride + (x >> 1)],
+                                      pv.color_space, pv.color_range, rr, rg, rb);
+                    const size_t idx = (static_cast<size_t>(y) * pv.width + x) * 4u;
+                    err_sum += std::abs(int(rr) - int(ref_plain.rgba[idx + 0])) +
+                               std::abs(int(rg) - int(ref_plain.rgba[idx + 1])) +
+                               std::abs(int(rb) - int(ref_plain.rgba[idx + 2]));
+                }
+            }
+            const double mean_err = err_sum / (pv.width * pv.height * 3.0);
+            Check(mean_err < 3.0, "exported YUV420P planes match ConvertStaged RGBA closely");
+
+            // Masked YUV420P export: mask_y matches ConvertStaged alpha byte-for-byte!
+            Check(exp_masked.Advance(pts, dur) && exp_masked.StageLookahead(),
+                  "stage odd masked frame");
+            artc::VideoDecoder::Yuv420pFrameView mv;
+            Check(exp_masked.ExportStagedYuv420p(mv), "export masked YUV420P planes");
+            Check(mv.has_mask && mv.mask_y && mv.mask_width == 26 && mv.mask_height == 18 &&
+                  mv.mask_stride >= 26,
+                  "masked export exposes valid mask Y plane, dimensions, and stride");
+            artc::VideoDecoder::Frame ref_masked;
+            Check(exp_masked.ConvertStaged(ref_masked), "ConvertStaged reference on masked odd frame");
+            for (int y = 0; y < mv.height; ++y) {
+                for (int x = 0; x < mv.width; ++x) {
+                    const uint8_t exported_a = mv.mask_y[y * mv.mask_stride + x];
+                    const uint8_t sws_a = ref_masked.rgba[(static_cast<size_t>(y) * mv.width + x) * 4u + 3];
+                    Check(exported_a == sws_a,
+                          "exported mask Y byte matches ConvertStaged alpha channel bit-for-bit");
+                }
+            }
+        }
     }
+
+#if defined(ARTC_HAS_FFMPEG)
+    // ---- Synthetic YUVJ420P (Full range), BT.709 color metadata, and non-YUV420P fallback ----
+    {
+        // 1. Full-range YUVJ420P via synthetic MJPEG in matroska (streamable dyn buf).
+        auto full_bytes = EncodeSyntheticVideo(AV_CODEC_ID_MJPEG, AV_PIX_FMT_YUVJ420P,
+                                               AVCOL_SPC_BT470BG, AVCOL_RANGE_JPEG,
+                                               32, 24, "matroska");
+        Check(bool(full_bytes) && !full_bytes->empty(), "synthesize YUVJ420P full-range clip");
+        artc::VideoDecoder full_dec;
+        Check(full_dec.Open(full_bytes), "open synthetic YUVJ420P clip");
+        double pts = 0, dur = 0;
+        Check(full_dec.Advance(pts, dur) && full_dec.StageLookahead(), "stage YUVJ420P frame");
+        artc::VideoDecoder::Yuv420pFrameView fv;
+        Check(full_dec.ExportStagedYuv420p(fv), "export YUVJ420P staged planes");
+        Check(fv.width == 32 && fv.height == 24 &&
+              fv.color_range == artc::VideoDecoder::YuvColorRange::Full &&
+              fv.color_space == artc::VideoDecoder::YuvColorSpace::Bt601,
+              "YUVJ420P reports Full range and BT.601 color space");
+        artc::VideoDecoder::Frame full_ref;
+        Check(full_dec.ConvertStaged(full_ref), "ConvertStaged on YUVJ420P full-range frame");
+        double full_err = 0;
+        for (int y = 0; y < fv.height; ++y) {
+            for (int x = 0; x < fv.width; ++x) {
+                uint8_t rr = 0, rg = 0, rb = 0;
+                ReferenceYuvToRgb(fv.y[y * fv.y_stride + x],
+                                  fv.u[(y >> 1) * fv.u_stride + (x >> 1)],
+                                  fv.v[(y >> 1) * fv.v_stride + (x >> 1)],
+                                  fv.color_space, fv.color_range, rr, rg, rb);
+                const size_t idx = (static_cast<size_t>(y) * fv.width + x) * 4u;
+                full_err += std::abs(int(rr) - int(full_ref.rgba[idx + 0])) +
+                            std::abs(int(rg) - int(full_ref.rgba[idx + 1])) +
+                            std::abs(int(rb) - int(full_ref.rgba[idx + 2]));
+            }
+        }
+        Check(full_err / (fv.width * fv.height * 3.0) < 2.0,
+              "YUVJ420P full-range plane export matches ConvertStaged RGBA");
+
+        // 2. BT.709 Limited YUV420P via synthetic rawvideo in matroska.
+        auto bt709_bytes = EncodeSyntheticVideo(AV_CODEC_ID_RAWVIDEO, AV_PIX_FMT_YUV420P,
+                                                AVCOL_SPC_BT709, AVCOL_RANGE_MPEG,
+                                                32, 24, "matroska");
+        Check(bool(bt709_bytes) && !bt709_bytes->empty(), "synthesize BT.709 YUV420P clip");
+        artc::VideoDecoder bt709_dec;
+        Check(bt709_dec.Open(bt709_bytes), "open synthetic BT.709 clip");
+        Check(bt709_dec.Advance(pts, dur) && bt709_dec.StageLookahead(), "stage BT.709 frame");
+        artc::VideoDecoder::Yuv420pFrameView bv;
+        Check(bt709_dec.ExportStagedYuv420p(bv), "export BT.709 YUV420P staged planes");
+        Check(bv.color_space == artc::VideoDecoder::YuvColorSpace::Bt709 &&
+              bv.color_range == artc::VideoDecoder::YuvColorRange::Limited,
+              "BT.709 tagged stream reports Bt709 and Limited range");
+        artc::VideoDecoder::Frame bt709_ref;
+        Check(bt709_dec.ConvertStaged(bt709_ref), "ConvertStaged on BT.709 frame");
+        double bt709_err = 0;
+        for (int y = 0; y < bv.height; ++y) {
+            for (int x = 0; x < bv.width; ++x) {
+                uint8_t rr = 0, rg = 0, rb = 0;
+                ReferenceYuvToRgb(bv.y[y * bv.y_stride + x],
+                                  bv.u[(y >> 1) * bv.u_stride + (x >> 1)],
+                                  bv.v[(y >> 1) * bv.v_stride + (x >> 1)],
+                                  bv.color_space, bv.color_range, rr, rg, rb);
+                const size_t idx = (static_cast<size_t>(y) * bv.width + x) * 4u;
+                bt709_err += std::abs(int(rr) - int(bt709_ref.rgba[idx + 0])) +
+                             std::abs(int(rg) - int(bt709_ref.rgba[idx + 1])) +
+                             std::abs(int(rb) - int(bt709_ref.rgba[idx + 2]));
+            }
+        }
+        Check(bt709_err / (bv.width * bv.height * 3.0) < 2.0,
+              "BT.709 plane export matches ConvertStaged RGBA");
+
+        // 3. Non-YUV420P (RGB24) must cleanly reject ExportStagedYuv420p and fall back to ConvertStaged.
+        auto rgb_bytes = EncodeSyntheticVideo(AV_CODEC_ID_RAWVIDEO, AV_PIX_FMT_RGB24,
+                                              AVCOL_SPC_RGB, AVCOL_RANGE_JPEG,
+                                              16, 16, "nut");
+        Check(bool(rgb_bytes) && !rgb_bytes->empty(), "synthesize RGB24 fallback clip");
+        artc::VideoDecoder rgb_dec;
+        Check(rgb_dec.Open(rgb_bytes), "open synthetic RGB24 clip");
+        Check(rgb_dec.Advance(pts, dur) && rgb_dec.StageLookahead(), "stage RGB24 frame");
+        artc::VideoDecoder::Yuv420pFrameView rv;
+        Check(!rgb_dec.ExportStagedYuv420p(rv),
+              "ExportStagedYuv420p rejects non-YUV420P pixel format");
+        artc::VideoDecoder::Frame rgb_frame;
+        Check(rgb_dec.ConvertStaged(rgb_frame) && rgb_frame.width == 16 && rgb_frame.height == 16,
+              "ConvertStaged seamlessly decodes non-YUV420P fallback frame");
+    }
+#endif
 
     std::cout<<"video and synchronized PCM decoder regressions passed\n";
 }

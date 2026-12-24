@@ -11,6 +11,7 @@
 #pragma once
 #include "render/glyph_atlas.h"
 #include "render/layer_shader.h"
+#include "render/video_decoder.h"
 #include "save/native_save.h"
 #include "util/snapshot_image.h"
 #include "util/text.h"
@@ -35,6 +36,7 @@ struct TextGlyph {
     float x = 0, y = 0, w = 0, h = 0;
     float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
     uint32_t tex = 0;   // glyph-atlas page texture (persistent cache)
+    size_t page = 0;    // glyph-atlas page index (for LRU pinning)
     double start_ms = 0;
     size_t order = 0;
 };
@@ -98,6 +100,18 @@ struct Layer {
     std::string video_file;
     bool video_loop = false;
     bool video_companion = false;  // full-screen helper layer, not persisted
+    // GPU YUV420P (+ optional alpha mask Y) video surface state.
+    // When yuv_active is true, `texture` aliases `yuv_tex_y` so LayerKind /
+    // HitLayer / DrawList treat the layer as a textured surface.
+    bool yuv_active = false;
+    uint32_t yuv_tex_y = 0, yuv_tex_u = 0, yuv_tex_v = 0, yuv_tex_mask = 0;
+    int yuv_y_w = 0, yuv_y_h = 0;
+    int yuv_u_w = 0, yuv_u_h = 0;
+    int yuv_v_w = 0, yuv_v_h = 0;
+    int yuv_mask_w = 0, yuv_mask_h = 0;
+    bool yuv_has_mask = false;
+    VideoDecoder::YuvColorSpace yuv_color_space = VideoDecoder::YuvColorSpace::Bt601;
+    VideoDecoder::YuvColorRange yuv_color_range = VideoDecoder::YuvColorRange::Limited;
     float text_size = 0;
     uint32_t text_color = 0;
     float text_wrap_width = 0;
@@ -119,15 +133,32 @@ public:
     void SetSaveDirectory(const std::string& directory) { save_directory_=directory; }
     // Decoded-image cache: gallery/scene revisits re-issue lyc for the same
     // file, and a PNG decode costs 13-29 ms (~2-3 per scene change = a visible
-    // hitch). Cached RGBA avoids the repeat decode; first loads still decode.
+    // hitch). In GL builds we cache a ref-counted GPU texture handle plus its
+    // compact 32x32 AlphaGrid (1 KB) and immediately free the uncompressed CPU
+    // RGBA buffer after upload, eliminating CPU/GPU double residency.
     struct CachedImage {
-        std::vector<uint8_t> rgba;
+        uint32_t texture = 0;
         int w = 0, h = 0;
+        size_t gpu_bytes = 0;
+        std::vector<uint8_t> alpha_grid;
+        int alpha_grid_w = 0, alpha_grid_h = 0;
         uint64_t stamp = 0;
     };
     std::unordered_map<std::string, CachedImage> image_cache_;
-    size_t image_cache_bytes_ = 0;
+    size_t image_cache_bytes_ = 0;      // CPU bytes retained by image_cache_ (AlphaGrid only in GL)
+    size_t image_cache_gpu_bytes_ = 0;  // GPU RGBA texture bytes tracked against LRU budget
+    size_t image_cache_budget_bytes_ = 128u * 1024u * 1024u;
     uint64_t image_cache_tick_ = 0;
+
+    // Read-only diagnostics for image cache residency and texture ownership.
+    size_t ImageCacheCpuBytes() const { return image_cache_bytes_; }
+    size_t ImageCacheGpuBytes() const { return image_cache_gpu_bytes_; }
+    size_t ImageCacheTextureCount() const;
+    size_t SharedTextureCount() const { return shared_tex_refs_.size(); }
+    void SetImageCacheBudgetBytes(size_t budget_bytes);
+    const GlyphAtlas &Atlas() const { return glyph_atlas_; }
+    uint64_t GlyphPageUploadCount() const { return glyph_page_uploads_; }
+    uint32_t GlyphPageTextureHandle(size_t page) const;
 
     // Asynchronous decode (ARTC_ASYNC_DECODE=1): a large image is decoded on a
     // worker thread while the frame continues; the texture is uploaded on the
@@ -185,20 +216,23 @@ public:
     void DecodeWorkerLoop();
     void WaitForDecodeBatch();
     void DiscardPendingDecodes();
-    bool ApplyDecodedImage(DecodedImage &done);
-    CachedImage *TakeDecodedImage(const std::string &key, std::vector<uint8_t> &&rgba, int w, int h);
-    // Attach an already decoded RGBA buffer to a layer (texture upload only).
-    bool AttachDecoded(const std::string &id, const std::string &file, int w, int h,
-                       const uint8_t *pixels);
-    void ApplyWaitingLayers(const DecodedImage &done);
+    bool ApplyDecodedImage(DecodedImage &done, bool superseded = false);
+    // Upload decoded RGBA once to a ref-counted GPU texture, precompute its
+    // compact AlphaGrid, and insert into image_cache_ if within budget. Returns
+    // a GL texture with +1 caller reference (caller must ReleaseSharedTexture).
+    uint32_t UploadAndCacheTexture(const std::string &key, const uint8_t *pixels,
+                                   int w, int h, std::vector<uint8_t> *out_alpha_grid,
+                                   int *out_ag_w, int *out_ag_h);
+    // Attach an already-uploaded shared GPU texture + AlphaGrid to a layer.
+    bool AttachSharedDecoded(const std::string &id, const std::string &file, int w, int h,
+                             uint32_t shared_tex, const std::vector<uint8_t> &alpha_grid,
+                             int ag_w, int ag_h);
     // A character being set up asks for the same sheet several times before any
     // decode finishes; the second request rides on the first instead of queuing
     // another 15-20 ms decode of the identical bytes.
     struct DecodeWait { std::string id; uint64_t seq; };
     std::unordered_map<std::string, std::vector<DecodeWait>> decode_waiters_;  // key -> layers
     std::unordered_map<std::string, uint64_t> decode_inflight_;                // key -> seq
-    void CacheDecodedImage(const std::string &key, const uint8_t *rgba, int w, int h,
-                           size_t bytes);
 
     // Supersample the stage when the window has more physical pixels than the
     // authored stage (Retina): RenderScale() then exceeds 1 and both the scene
@@ -246,6 +280,12 @@ public:
     // [lyrename id=… to=…] — move a layer's state to a new id.
     bool RenameLayer(const std::string& id, const std::string& to);
     bool SetPixels(const std::string& id, const uint8_t* rgba, int width, int height);
+    // True when GL is active and the GPU YUV420P shader program is ready.
+    bool SupportsYuvUpload() const;
+    // Upload a YUV420P/YUVJ420P video frame (+ optional alpha mask Y plane)
+    // directly to per-plane single-channel GPU textures (zero sws_scale).
+    // Returns false if GL/shader is unavailable or arguments are invalid.
+    bool SetYuvPixels(const std::string& id, const VideoDecoder::Yuv420pFrameView& frame);
     // Capture the retained stage without redrawing the save/menu overlays.
     bool Snapshot(SnapshotImage& output) const;
     // [lysave] — read one layer's own surface (its texture) back as RGBA.
@@ -605,6 +645,14 @@ private:
         int a_pos = -1, a_uv = -1;
         int u_screen = -1, u_top_down = -1, u_tex = -1, u_rule = -1, u_t = -1, u_vague = -1, u_use_rule = -1;
     };
+    struct YuvProgram {
+        uint32_t program = 0;
+        int a_pos = -1, a_uv = -1, a_opacity = -1;
+        int u_screen = -1, u_top_down = -1;
+        int u_tex_y = -1, u_tex_u = -1, u_tex_v = -1, u_tex_mask = -1;
+        int u_yuv_mat = -1, u_yuv_offset = -1, u_uv_scale = -1;
+        int u_alpha = -1, u_has_mask = -1;
+    };
     struct Tween {
         std::string id;
         std::string param;
@@ -652,6 +700,19 @@ private:
     uint32_t GlyphPageTexture(size_t page);
     void DropGlyphGl();
 
+    // Shared GPU texture ownership (image_cache_ + layers_) and YUV helpers.
+    std::unordered_map<uint32_t, uint32_t> shared_tex_refs_;
+    void RetainSharedTexture(uint32_t tex);
+    void ReleaseSharedTexture(uint32_t tex);
+    bool IsSharedTexture(uint32_t tex) const;
+    void ReleaseLayerYuv(Layer &l);
+    void ReleaseLayerTexture(Layer &l);
+    void ClearImageCacheGl();
+    void EvictImageCacheToBudget(size_t reserve_gpu_bytes);
+    bool UploadLuminancePlane(uint32_t &tex, int &cur_w, int &cur_h,
+                              const uint8_t *data, int w, int h, int stride);
+    void BindYuvDrawState(const Layer &l, float alpha, bool top_down) const;
+
     int stage_w_ = 1280, stage_h_ = 720;
     LayerShaders shaders_;
     std::string save_directory_;
@@ -660,6 +721,8 @@ private:
     void LoadMask(const std::string& file);
     GlProgram prog_{};
     TransProgram tprog_{};
+    YuvProgram yuv_prog_{};
+    std::vector<uint8_t> yuv_upload_scratch_;
     bool gl_ready_ = false;
     // E-mote stencil composite: a stage-sized alpha texture rendered
     // from the scene's mask layers and sampled per masked layer. One target
@@ -738,6 +801,7 @@ private:
     std::vector<float> draw_mesh_vertices_;
     std::map<size_t, uint32_t> glyph_page_textures_;
     std::map<size_t, uint64_t> glyph_page_uploaded_;
+    uint64_t glyph_page_uploads_ = 0;
     std::vector<uint8_t> glyph_upload_scratch_;
 };
 

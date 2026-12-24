@@ -2302,6 +2302,624 @@ int main() {
         unsetenv("ARTC_ASYNC_DECODE");
     }
 
+    // ---- Phase 2 Task #6A: image_cache_ CPU/GPU dedup & texture lifetime stress ----
+    {
+        auto make_textured_tga = [](int w, int h, uint8_t r_base, uint8_t g_base, uint8_t b_base) {
+            std::vector<uint8_t> tga(18, 0);
+            tga[2] = 2;
+            tga[12] = static_cast<uint8_t>(w & 0xFF);
+            tga[13] = static_cast<uint8_t>((w >> 8) & 0xFF);
+            tga[14] = static_cast<uint8_t>(h & 0xFF);
+            tga[15] = static_cast<uint8_t>((h >> 8) & 0xFF);
+            tga[16] = 32;
+            tga[17] = 0x28; // top-down, 8-bit alpha
+            tga.reserve(18 + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const uint8_t r = static_cast<uint8_t>((r_base + x * 2) & 0xFF);
+                    const uint8_t g = static_cast<uint8_t>((g_base + y * 2) & 0xFF);
+                    const uint8_t b = b_base;
+                    // Top half opaque (255), bottom half semi-transparent (96) for AlphaGrid hit-test.
+                    const uint8_t a = (y < h / 2) ? 255 : 96;
+                    tga.push_back(b); // BGRA in TGA
+                    tga.push_back(g);
+                    tga.push_back(r);
+                    tga.push_back(a);
+                }
+            }
+            return tga;
+        };
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> cache_files;
+        for (int i = 0; i < 6; ++i) {
+            cache_files.emplace_back(
+                "img" + std::to_string(i) + ".tga",
+                make_textured_tga(64, 64, static_cast<uint8_t>(40 + i * 35),
+                                  static_cast<uint8_t>(220 - i * 30),
+                                  static_cast<uint8_t>(30 + i * 40)));
+        }
+        std::vector<uint8_t> cpack{'p', 'f', '8'};
+        auto put32 = [&](uint32_t n) {
+            for (int i = 0; i < 4; ++i) cpack.push_back(static_cast<uint8_t>((n >> (8 * i)) & 0xFF));
+        };
+        uint32_t idx_sz = 4;
+        for (const auto &f : cache_files) idx_sz += 16u + static_cast<uint32_t>(f.first.size());
+        put32(idx_sz);
+        put32(static_cast<uint32_t>(cache_files.size()));
+        uint32_t off = 7u + idx_sz;
+        for (const auto &f : cache_files) {
+            put32(static_cast<uint32_t>(f.first.size()));
+            cpack.insert(cpack.end(), f.first.begin(), f.first.end());
+            put32(0);
+            put32(off);
+            put32(static_cast<uint32_t>(f.second.size()));
+            off += static_cast<uint32_t>(f.second.size());
+        }
+        for (const auto &f : cache_files) cpack.insert(cpack.end(), f.second.begin(), f.second.end());
+        auto cpack_path = std::filesystem::temp_directory_path() /
+            ("artemis-cache-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".pfs");
+        { std::ofstream out(cpack_path, std::ios::binary); out.write((char *)cpack.data(), cpack.size()); }
+        artc::PackManager cpacks;
+        Check(cpacks.OpenChain(cpack_path.string(), {0}), "open synthetic image_cache pack");
+
+        for (int parallel_mode : {0, 1}) {
+            setenv("ARTC_PARALLEL_DECODE", parallel_mode ? "1" : "0", 1);
+            artc::Compositor cc;
+            cc.Init(64, 64);
+            cc.SetPackManager(&cpacks);
+            glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+            glViewport(0, 0, 64, 64);
+
+            // Load 4 distinct 64x64 RGBA images (16 KB GPU each = 64 KB total).
+            for (int i = 0; i < 4; ++i) {
+                Check(cc.LoadImage("l" + std::to_string(i), "img" + std::to_string(i) + ".tga"),
+                      "load cached test image");
+            }
+            cc.FlushPendingDecodes();
+            Check(cc.ImageCacheTextureCount() == 4, "all 4 images cached as GPU textures");
+            Check(cc.ImageCacheGpuBytes() == 4u * 64u * 64u * 4u,
+                  "GPU cache accounts exact 4 * 64x64 RGBA bytes");
+            // CPU cache keeps ONLY compact 32x32 AlphaGrid (1024 B/image), zero full RGBA!
+            Check(cc.ImageCacheCpuBytes() == 4u * 1024u &&
+                  cc.ImageCacheCpuBytes() < cc.ImageCacheGpuBytes() / 10u,
+                  "image_cache_ drops full CPU RGBA residency (keeps compact AlphaGrid only)");
+
+            // Cache hit reuses the exact same shared GL texture without creating another.
+            const uint32_t tex0 = cc.FindLayerById("l0")->texture;
+            const size_t shared_before_hit = cc.SharedTextureCount();
+            Check(tex0 != 0 && glIsTexture(tex0), "cached texture 0 is live GL texture");
+            Check(cc.LoadImage("l0_copy", "img0.tga"), "cache-hit load onto second layer");
+            cc.FlushPendingDecodes();
+            Check(cc.FindLayerById("l0_copy")->texture == tex0,
+                  "cache hit shares GPU texture handle across layers");
+            Check(cc.SharedTextureCount() == shared_before_hit,
+                  "cache hit does not allocate an extra GL texture");
+
+            // AlphaGrid clickablethreshold hit-test equivalence between original and cache-hit layer.
+            cc.SetProps("l0", {{"left", "0"}, {"top", "0"}, {"clickablethreshold", "200"}});
+            cc.SetProps("l0_copy", {{"left", "0"}, {"top", "0"}, {"clickablethreshold", "200"}});
+            for (int i = 1; i < 4; ++i) cc.SetProps("l" + std::to_string(i), {{"visible", "0"}});
+            cc.SetProps("l0", {{"visible", "1"}});
+            cc.SetProps("l0_copy", {{"visible", "0"}});
+            Check(cc.HitLayer(16, 10) == "l0" && cc.HitLayer(16, 50).empty(),
+                  "first-load layer uses AlphaGrid for clickablethreshold");
+            cc.Draw();
+            artc::SnapshotImage snap_orig;
+            Check(cc.Snapshot(snap_orig), "snapshot first-load layer");
+
+            cc.SetProps("l0", {{"visible", "0"}});
+            cc.SetProps("l0_copy", {{"visible", "1"}});
+            Check(cc.HitLayer(16, 10) == "l0_copy" && cc.HitLayer(16, 50).empty(),
+                  "cache-hit layer preserves exact AlphaGrid hit-testing");
+            cc.Draw();
+            artc::SnapshotImage snap_hit;
+            Check(cc.Snapshot(snap_hit) && snap_hit.rgba == snap_orig.rgba,
+                  "cache-hit layer Snapshot() matches first-load layer pixel-for-pixel");
+
+            // SetPixels on a layer holding a shared cached texture (same 64x64 dims) must NOT
+            // mutate the shared texture in place!
+            std::vector<uint8_t> white64(64u * 64u * 4u, 255);
+            Check(cc.SetPixels("l0", white64.data(), 64, 64), "SetPixels over shared cached layer");
+            Check(cc.FindLayerById("l0")->texture != tex0,
+                  "SetPixels allocates a private texture instead of mutating shared cached texture");
+            cc.SetProps("l0", {{"visible", "0"}});
+            cc.Draw();
+            artc::SnapshotImage snap_after_setpixels;
+            Check(cc.Snapshot(snap_after_setpixels) && snap_after_setpixels.rgba == snap_orig.rgba,
+                  "SetPixels on sibling layer leaves shared cached texture pixels untouched");
+
+            // LRU eviction while live layers still reference evicted textures:
+            // Set budget to 2 textures (32 KB), forcing eviction of oldest entries (img1, img2).
+            const uint32_t tex1 = cc.FindLayerById("l1")->texture;
+            const uint32_t tex2 = cc.FindLayerById("l2")->texture;
+            Check(glIsTexture(tex1) && glIsTexture(tex2), "l1/l2 textures live before eviction");
+            cc.SetImageCacheBudgetBytes(2u * 64u * 64u * 4u);
+            Check(cc.ImageCacheTextureCount() == 2, "budget shrink evicts down to 2 cached textures");
+            // Evicted textures MUST stay alive because l1 and l2 still hold references!
+            Check(glIsTexture(tex1) && glIsTexture(tex2),
+                  "LRU-evicted textures remain live while referenced by layers");
+            cc.SetProps("l0_copy", {{"visible", "0"}});
+            cc.SetProps("l1", {{"visible", "1"}});
+            cc.Draw();
+            Check(glGetError() == GL_NO_ERROR, "drawing evicted-from-cache live layer has no GL error");
+            // Deleting l1 drops the last reference to tex1 -> immediate glDeleteTextures!
+            cc.DeleteLayer("l1");
+            Check(!glIsTexture(tex1) && glIsTexture(tex2),
+                  "deleting last layer holding evicted texture frees GL texture immediately");
+            // LoadSolidImage replacing l2 frees tex2!
+            Check(cc.LoadSolidImage("l2", 8, 8, 0xFF112233u), "LoadSolidImage replaces evicted layer");
+            Check(!glIsTexture(tex2), "LoadSolidImage releases previous evicted shared texture");
+
+            // Stress loop: load/replace/evict/delete/ResetScene.
+            for (int r = 0; r < 12; ++r) {
+                const std::string f = "img" + std::to_string(r % 6) + ".tga";
+                Check(cc.LoadImage("s0", f) && cc.LoadImage("s1", f), "stress shared reload");
+                cc.FlushPendingDecodes();
+                cc.Draw();
+                if (r % 3 == 0) cc.DeleteLayerExact("s0");
+                if (r % 4 == 0) cc.ResetScene();
+            }
+            Check(glGetError() == GL_NO_ERROR, "image_cache_ stress loop produces GL_NO_ERROR");
+            // ResetScene retains image_cache_ textures!
+            cc.ResetScene();
+            Check(cc.ImageCacheTextureCount() > 0 && cc.SharedTextureCount() == cc.ImageCacheTextureCount(),
+                  "ResetScene frees scene layers while keeping image_cache_ GPU textures alive");
+            std::vector<uint32_t> cached_handles;
+            for (const auto &kv : cc.image_cache_) cached_handles.push_back(kv.second.texture);
+            // ReleaseGl deletes ALL cached & shared textures cleanly.
+            cc.ReleaseGl();
+            Check(cc.ImageCacheCpuBytes() == 0 && cc.ImageCacheGpuBytes() == 0 &&
+                  cc.ImageCacheTextureCount() == 0 && cc.SharedTextureCount() == 0,
+                  "ReleaseGl clears image_cache_ and shared texture ref table");
+            for (uint32_t h : cached_handles)
+                Check(!glIsTexture(h), "ReleaseGl deletes every cached GL texture");
+            // Recreate context state and verify clean reload after ReleaseGl().
+            cc.Init(64, 64);
+            Check(cc.LoadImage("reborn", "img0.tga"), "reload image cleanly after ReleaseGl+Init");
+            cc.FlushPendingDecodes();
+            cc.Draw();
+            artc::SnapshotImage snap_reborn;
+            Check(cc.Snapshot(snap_reborn) && snap_reborn.rgba == snap_orig.rgba &&
+                  glGetError() == GL_NO_ERROR,
+                  "reloaded image after ReleaseGl renders identical Snapshot pixels");
+            cc.Shutdown();
+        }
+        unsetenv("ARTC_PARALLEL_DECODE");
+        std::filesystem::remove(cpack_path);
+    }
+
+    // ---- Phase 2 Task #6B: GPU YUV420P (+ alpha mask) video shader fast path ----
+    {
+        auto render_cpu_yuv_ref = [](const artc::VideoDecoder::Yuv420pFrameView &f,
+                                     const std::vector<uint8_t> &bg_rgba) {
+            std::vector<uint8_t> out(static_cast<size_t>(f.width) * static_cast<size_t>(f.height) * 4u, 255);
+            const bool full = (f.color_range == artc::VideoDecoder::YuvColorRange::Full);
+            const bool bt709 = (f.color_space == artc::VideoDecoder::YuvColorSpace::Bt709);
+            const double ys = full ? 1.0 : (255.0 / 219.0);
+            const double cs = full ? 1.0 : (255.0 / 224.0);
+            const double y_off = full ? 0.0 : (16.0 / 255.0);
+            const double c_off = 128.0 / 255.0;
+            const double rv = (bt709 ? 1.5748 : 1.4020) * cs;
+            const double gu = (bt709 ? -0.18732427 : -0.34413629) * cs;
+            const double gv = (bt709 ? -0.46812427 : -0.71413629) * cs;
+            const double bu = (bt709 ? 1.8556 : 1.7720) * cs;
+            const int cw = f.chroma_width, ch = f.chroma_height;
+            auto sample_bilinear = [](const uint8_t *plane, int pw, int ph, int stride,
+                                      double u, double v) {
+                const double fx = std::clamp(u * pw - 0.5, 0.0, static_cast<double>(pw - 1));
+                const double fy = std::clamp(v * ph - 0.5, 0.0, static_cast<double>(ph - 1));
+                const int x0 = static_cast<int>(std::floor(fx));
+                const int y0 = static_cast<int>(std::floor(fy));
+                const int x1 = std::min(pw - 1, x0 + 1);
+                const int y1 = std::min(ph - 1, y0 + 1);
+                const double tx = fx - x0, ty = fy - y0;
+                const double c00 = plane[y0 * stride + x0] / 255.0;
+                const double c10 = plane[y0 * stride + x1] / 255.0;
+                const double c01 = plane[y1 * stride + x0] / 255.0;
+                const double c11 = plane[y1 * stride + x1] / 255.0;
+                return (c00 * (1.0 - tx) + c10 * tx) * (1.0 - ty) +
+                       (c01 * (1.0 - tx) + c11 * tx) * ty;
+            };
+            const double uv_sx = static_cast<double>(f.width) / static_cast<double>(cw * 2);
+            const double uv_sy = static_cast<double>(f.height) / static_cast<double>(ch * 2);
+            for (int y = 0; y < f.height; ++y) {
+                const double v_coord = (y + 0.5) / static_cast<double>(f.height);
+                for (int x = 0; x < f.width; ++x) {
+                    const double u_coord = (x + 0.5) / static_cast<double>(f.width);
+                    const double y_val = f.y[y * f.y_stride + x] / 255.0;
+                    const double u_val = sample_bilinear(f.u, cw, ch, f.u_stride,
+                                                         u_coord * uv_sx, v_coord * uv_sy);
+                    const double v_val = sample_bilinear(f.v, cw, ch, f.v_stride,
+                                                         u_coord * uv_sx, v_coord * uv_sy);
+                    const double yy = y_val - y_off;
+                    const double uu = u_val - c_off;
+                    const double vv = v_val - c_off;
+                    double r = std::clamp(ys * yy + rv * vv, 0.0, 1.0);
+                    double g = std::clamp(ys * yy + gu * uu + gv * vv, 0.0, 1.0);
+                    double b = std::clamp(ys * yy + bu * uu, 0.0, 1.0);
+                    double a = 1.0;
+                    if (f.has_mask && f.mask_y) {
+                        a = sample_bilinear(f.mask_y, f.mask_width, f.mask_height,
+                                            f.mask_stride, u_coord, v_coord);
+                    }
+                    const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(f.width) +
+                                        static_cast<size_t>(x)) * 4u;
+                    const double br = bg_rgba[idx + 0] / 255.0;
+                    const double bg = bg_rgba[idx + 1] / 255.0;
+                    const double bb = bg_rgba[idx + 2] / 255.0;
+                    out[idx + 0] = static_cast<uint8_t>(std::lround((r * a + br * (1.0 - a)) * 255.0));
+                    out[idx + 1] = static_cast<uint8_t>(std::lround((g * a + bg * (1.0 - a)) * 255.0));
+                    out[idx + 2] = static_cast<uint8_t>(std::lround((b * a + bb * (1.0 - a)) * 255.0));
+                    out[idx + 3] = 255;
+                }
+            }
+            return out;
+        };
+
+        auto measure_quality = [](const std::vector<uint8_t> &a, const std::vector<uint8_t> &b,
+                                  int w, int h, double &out_psnr, double &out_mean_err) {
+            double mse_sum = 0.0;
+            double abs_sum = 0.0;
+            const size_t n_rgb = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+            for (size_t px = 0; px < static_cast<size_t>(w) * static_cast<size_t>(h); ++px) {
+                for (int ch = 0; ch < 3; ++ch) {
+                    const double d = std::abs(double(a[px * 4 + ch]) - double(b[px * 4 + ch]));
+                    mse_sum += d * d;
+                    abs_sum += d;
+                }
+            }
+            const double mse = mse_sum / static_cast<double>(n_rgb);
+            out_mean_err = abs_sum / static_cast<double>(n_rgb);
+            out_psnr = (mse <= 1e-12) ? 99.0 : (10.0 * std::log10((255.0 * 255.0) / mse));
+        };
+
+        struct YuvCase {
+            const char *name;
+            int w, h;
+            int y_stride, u_stride, v_stride, mask_stride;
+            artc::VideoDecoder::YuvColorSpace cs;
+            artc::VideoDecoder::YuvColorRange range;
+            bool with_mask;
+        };
+        const YuvCase cases[] = {
+            {"BT.601 Limited no-mask", 64, 48, 64, 32, 32, 0,
+             artc::VideoDecoder::YuvColorSpace::Bt601, artc::VideoDecoder::YuvColorRange::Limited, false},
+            {"BT.601 Full no-mask", 64, 48, 64, 32, 32, 0,
+             artc::VideoDecoder::YuvColorSpace::Bt601, artc::VideoDecoder::YuvColorRange::Full, false},
+            {"BT.709 Limited no-mask", 64, 48, 64, 32, 32, 0,
+             artc::VideoDecoder::YuvColorSpace::Bt709, artc::VideoDecoder::YuvColorRange::Limited, false},
+            {"BT.709 Full no-mask", 64, 48, 64, 32, 32, 0,
+             artc::VideoDecoder::YuvColorSpace::Bt709, artc::VideoDecoder::YuvColorRange::Full, false},
+            {"BT.601 Limited + alpha mask", 64, 48, 64, 32, 32, 64,
+             artc::VideoDecoder::YuvColorSpace::Bt601, artc::VideoDecoder::YuvColorRange::Limited, true},
+            {"Padded stride + odd dims + mask", 37, 25, 64, 32, 32, 48,
+             artc::VideoDecoder::YuvColorSpace::Bt709, artc::VideoDecoder::YuvColorRange::Limited, true},
+        };
+
+        std::vector<uint8_t> snap_bt601_lim, snap_bt601_full, snap_bt709_lim;
+        for (const auto &tc : cases) {
+            const int cw = (tc.w + 1) >> 1;
+            const int ch = (tc.h + 1) >> 1;
+            // Fill padding bytes with canary values (0xDE / 0x00 / 0xFF) so any stride bug fails loudly.
+            std::vector<uint8_t> y_buf(static_cast<size_t>(tc.y_stride) * tc.h, 0xFF);
+            std::vector<uint8_t> u_buf(static_cast<size_t>(tc.u_stride) * ch, 0x00);
+            std::vector<uint8_t> v_buf(static_cast<size_t>(tc.v_stride) * ch, 0xFF);
+            std::vector<uint8_t> m_buf;
+            if (tc.with_mask) m_buf.assign(static_cast<size_t>(tc.mask_stride) * tc.h, 0xDE);
+
+            const bool full = (tc.range == artc::VideoDecoder::YuvColorRange::Full);
+            for (int y = 0; y < tc.h; ++y) {
+                for (int x = 0; x < tc.w; ++x) {
+                    const double t = static_cast<double>(x) / std::max(1, tc.w - 1);
+                    const double y_val = full ? (t * 255.0) : (16.0 + t * 219.0);
+                    y_buf[y * tc.y_stride + x] = static_cast<uint8_t>(std::lround(y_val));
+                    if (tc.with_mask) {
+                        uint8_t mv = 128;
+                        if (x < tc.w / 3) mv = 0;
+                        else if (x >= (tc.w * 2) / 3) mv = 255;
+                        else mv = static_cast<uint8_t>((y * 255) / std::max(1, tc.h - 1));
+                        m_buf[y * tc.mask_stride + x] = mv;
+                    }
+                }
+            }
+            for (int y = 0; y < ch; ++y) {
+                for (int x = 0; x < cw; ++x) {
+                    // Rich multi-hue pattern (quadrants with strong Cb/Cr excursions).
+                    const bool right = x >= cw / 2;
+                    const bool bottom = y >= ch / 2;
+                    const uint8_t u_val = full ? (right ? 40 : 215) : (right ? 48 : 208);
+                    const uint8_t v_val = full ? (bottom ? 225 : 35) : (bottom ? 216 : 44);
+                    u_buf[y * tc.u_stride + x] = u_val;
+                    v_buf[y * tc.v_stride + x] = v_val;
+                }
+            }
+
+            std::vector<uint8_t> bg(static_cast<size_t>(tc.w) * tc.h * 4u, 255);
+            for (int y = 0; y < tc.h; ++y) {
+                for (int x = 0; x < tc.w; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * tc.w + x) * 4u;
+                    const bool checker = ((x / 4) + (y / 4)) % 2 == 0;
+                    bg[idx + 0] = checker ? 20 : 230;
+                    bg[idx + 1] = checker ? 60 : 210;
+                    bg[idx + 2] = checker ? 220 : 30;
+                    bg[idx + 3] = 255;
+                }
+            }
+
+            artc::VideoDecoder::Yuv420pFrameView view;
+            view.width = tc.w;
+            view.height = tc.h;
+            view.chroma_width = cw;
+            view.chroma_height = ch;
+            view.y = y_buf.data();
+            view.u = u_buf.data();
+            view.v = v_buf.data();
+            view.y_stride = tc.y_stride;
+            view.u_stride = tc.u_stride;
+            view.v_stride = tc.v_stride;
+            view.color_space = tc.cs;
+            view.color_range = tc.range;
+            if (tc.with_mask) {
+                view.has_mask = true;
+                view.mask_y = m_buf.data();
+                view.mask_width = tc.w;
+                view.mask_height = tc.h;
+                view.mask_stride = tc.mask_stride;
+                view.mask_range = artc::VideoDecoder::YuvColorRange::Full;
+            }
+
+            artc::Compositor yc;
+            yc.Init(tc.w, tc.h);
+            Check(yc.SupportsYuvUpload(), "GL compositor supports GPU YUV420P upload");
+            Check(yc.SetPixels("1", bg.data(), tc.w, tc.h), "install YUV test background");
+            const uint64_t rev_before = yc.Revision();
+            Check(yc.SetYuvPixels("2", view), tc.name);
+            Check(yc.Revision() == rev_before + 1, "SetYuvPixels bumps Revision() by 1");
+            glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+            glViewport(0, 0, tc.w, tc.h);
+            yc.Draw();
+            artc::SnapshotImage gpu_snap;
+            Check(yc.Snapshot(gpu_snap) && gpu_snap.width == tc.w && gpu_snap.height == tc.h,
+                  "Snapshot GPU YUV420P frame");
+            const auto cpu_ref = render_cpu_yuv_ref(view, bg);
+            double psnr = 0.0, mean_err = 0.0;
+            measure_quality(gpu_snap.rgba, cpu_ref, tc.w, tc.h, psnr, mean_err);
+            if (psnr < 42.0 || mean_err > 1.5) {
+                std::cerr << "YUV case failed (" << tc.name << "): PSNR=" << psnr
+                          << " dB mean_err=" << mean_err << " LSB\n";
+            }
+            Check(psnr >= 42.0 && mean_err <= 1.5, tc.name);
+
+            if (tc.with_mask) {
+                // Verify mask alignment: left third (mask=0) shows pure background!
+                const size_t left_idx = (static_cast<size_t>(tc.h / 2) * tc.w + 2u) * 4u;
+                Check(std::abs(int(gpu_snap.rgba[left_idx + 0]) - int(bg[left_idx + 0])) <= 1 &&
+                      std::abs(int(gpu_snap.rgba[left_idx + 1]) - int(bg[left_idx + 1])) <= 1 &&
+                      std::abs(int(gpu_snap.rgba[left_idx + 2]) - int(bg[left_idx + 2])) <= 1,
+                      "alpha mask=0 exposes exact underlying background");
+                // SnapshotLayer on masked YUV layer preserves alpha channel!
+                artc::SnapshotImage lsnap;
+                Check(yc.SnapshotLayer("2", lsnap) && lsnap.width == tc.w && lsnap.height == tc.h,
+                      "SnapshotLayer succeeds on YUV video layer");
+                const size_t right_idx = (static_cast<size_t>(tc.h / 2) * tc.w + (tc.w - 2u)) * 4u;
+                Check(lsnap.rgba[left_idx + 3] <= 2 && lsnap.rgba[right_idx + 3] >= 253,
+                      "SnapshotLayer on masked YUV layer preserves aligned alpha mask");
+            }
+            if (std::string(tc.name) == "BT.601 Limited no-mask") snap_bt601_lim = gpu_snap.rgba;
+            if (std::string(tc.name) == "BT.601 Full no-mask") snap_bt601_full = gpu_snap.rgba;
+            if (std::string(tc.name) == "BT.709 Limited no-mask") snap_bt709_lim = gpu_snap.rgba;
+            Check(glGetError() == GL_NO_ERROR, "YUV shader draw has GL_NO_ERROR");
+            yc.Shutdown();
+        }
+        // Confirm color-space and color-range uniforms actually produce distinct outputs.
+        Check(snap_bt601_lim != snap_bt709_lim, "BT.601 and BT.709 shader matrices differ");
+        Check(snap_bt601_lim != snap_bt601_full, "Limited and Full range parameters differ");
+
+        // YUV layer texture reuse, resize, mask toggle, transform/tint/opacity/clip, and lifetime cleanup.
+        {
+            artc::Compositor yl;
+            yl.Init(32, 32);
+            std::vector<uint8_t> y32(32 * 32, 180), u16(16 * 16, 80), v16(16 * 16, 200), m32(32 * 32, 200);
+            artc::VideoDecoder::Yuv420pFrameView vf;
+            vf.width = 32; vf.height = 32; vf.chroma_width = 16; vf.chroma_height = 16;
+            vf.y = y32.data(); vf.u = u16.data(); vf.v = v16.data();
+            vf.y_stride = 32; vf.u_stride = 16; vf.v_stride = 16;
+            vf.has_mask = true; vf.mask_y = m32.data(); vf.mask_width = 32; vf.mask_height = 32; vf.mask_stride = 32;
+            Check(yl.SetYuvPixels("vid", vf), "upload initial masked YUV layer");
+            const auto *vl = yl.FindLayerById("vid");
+            Check(vl && vl->yuv_active && glIsTexture(vl->yuv_tex_y) && glIsTexture(vl->yuv_tex_u) &&
+                  glIsTexture(vl->yuv_tex_v) && glIsTexture(vl->yuv_tex_mask),
+                  "all 4 YUV+Mask GL textures allocated");
+            const uint32_t ty = vl->yuv_tex_y, tu = vl->yuv_tex_u, tv = vl->yuv_tex_v, tm = vl->yuv_tex_mask;
+            // Same-size frame update reuses all 4 textures in place!
+            Check(yl.SetYuvPixels("vid", vf), "in-place same-size YUV frame update");
+            vl = yl.FindLayerById("vid");
+            Check(vl->yuv_tex_y == ty && vl->yuv_tex_u == tu && vl->yuv_tex_v == tv && vl->yuv_tex_mask == tm,
+                  "same-size YUV update reuses GL textures via glTexSubImage2D");
+            // Toggle mask off -> mask texture freed cleanly.
+            vf.has_mask = false; vf.mask_y = nullptr;
+            Check(yl.SetYuvPixels("vid", vf), "toggle YUV mask off");
+            Check(!glIsTexture(tm) && yl.FindLayerById("vid")->yuv_tex_mask == 0,
+                  "disabling mask frees mask GL texture");
+            // Transform + opacity + tint + clip on YUV video layer.
+            const uint8_t black_px[4] = {0, 0, 0, 255};
+            Check(yl.SetPixels("0", black_px, 1, 1), "black bg for YUV effects");
+            yl.SetProps("0", {{"w", "32"}, {"h", "32"}});
+            yl.SetProps("vid", {{"left", "4"}, {"top", "4"}, {"w", "16"}, {"h", "16"},
+                                {"alpha", "128"}, {"colormultiply", "0x80FF80"}});
+            glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+            glViewport(0, 0, 32, 32);
+            yl.Draw();
+            artc::SnapshotImage eff_snap;
+            Check(yl.Snapshot(eff_snap), "snapshot YUV layer with opacity+tint+placement");
+            // Inside (10,10) has tinted video pixels; outside (28,28) stays black.
+            const size_t in_idx = (10u * 32u + 10u) * 4u;
+            const size_t out_idx = (28u * 32u + 28u) * 4u;
+            Check((eff_snap.rgba[in_idx + 0] > 20 || eff_snap.rgba[in_idx + 1] > 20) &&
+                  eff_snap.rgba[out_idx + 0] == 0 && eff_snap.rgba[out_idx + 1] == 0,
+                  "YUV layer preserves transform, opacity, and tint semantics");
+            // Format switch YUV -> SetPixels RGBA frees all Y/U/V textures!
+            // (glGenTextures may immediately reuse one freed handle for the new RGBA texture.)
+            Check(yl.SetPixels("vid", black_px, 1, 1), "switch YUV layer back to RGBA SetPixels");
+            const uint32_t rgba_tex = yl.FindLayerById("vid")->texture;
+            Check(!yl.FindLayerById("vid")->yuv_active && rgba_tex != 0 &&
+                  (ty == rgba_tex || !glIsTexture(ty)) &&
+                  (tu == rgba_tex || !glIsTexture(tu)) &&
+                  (tv == rgba_tex || !glIsTexture(tv)),
+                  "switching YUV layer to SetPixels deletes all Y/U/V GL textures");
+            // Re-attach YUV and verify ReleaseGl frees all 4 textures!
+            vf.has_mask = true; vf.mask_y = m32.data();
+            Check(yl.SetYuvPixels("vid", vf), "re-upload masked YUV layer before ReleaseGl");
+            vl = yl.FindLayerById("vid");
+            const uint32_t ty2 = vl->yuv_tex_y, tu2 = vl->yuv_tex_u, tv2 = vl->yuv_tex_v, tm2 = vl->yuv_tex_mask;
+            yl.ReleaseGl();
+            Check(!glIsTexture(ty2) && !glIsTexture(tu2) && !glIsTexture(tv2) && !glIsTexture(tm2) &&
+                  glGetError() == GL_NO_ERROR,
+                  "ReleaseGl frees all Y/U/V/Mask GL textures without error");
+            yl.Shutdown();
+        }
+
+#if defined(ARTC_TEST_MOVIE)
+        // End-to-end real VideoDecoder GPU YUV420P vs CPU ConvertStaged reference (unmasked & masked).
+        for (bool use_mask : {false, true}) {
+            artc::VideoDecoder dec;
+            Check(dec.Open(movie, use_mask ? movie : artc::VideoDecoder::Bytes{}),
+                  "open real synthetic movie for GPU vs CPU parity");
+            double pts = 0, dur = 0;
+            Check(dec.Advance(pts, dur) && dec.StageLookahead(), "stage movie frame 0");
+            artc::VideoDecoder::Yuv420pFrameView yv;
+            artc::VideoDecoder::Frame cf;
+            Check(dec.ExportStagedYuv420p(yv) && dec.ConvertStaged(cf),
+                  "export YUV420P and ConvertStaged reference on same staged frame");
+
+            artc::Compositor gc, rc;
+            gc.Init(cf.width, cf.height);
+            rc.Init(cf.width, cf.height);
+            const uint8_t bg_px[4] = {20, 80, 210, 255};
+            Check(gc.SetPixels("1", bg_px, 1, 1) && rc.SetPixels("1", bg_px, 1, 1), "parity bg");
+            gc.SetProps("1", {{"w", std::to_string(cf.width)}, {"h", std::to_string(cf.height)}});
+            rc.SetProps("1", {{"w", std::to_string(cf.width)}, {"h", std::to_string(cf.height)}});
+            Check(gc.SetYuvPixels("2", yv), "upload real staged YUV420P frame");
+            Check(rc.SetPixels("2", cf.rgba.data(), cf.width, cf.height), "upload ConvertStaged RGBA frame");
+            glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+            glViewport(0, 0, cf.width, cf.height);
+            gc.Draw();
+            artc::SnapshotImage gsnap, rsnap;
+            Check(gc.Snapshot(gsnap), "snapshot GPU YUV movie");
+            rc.Draw();
+            Check(rc.Snapshot(rsnap), "snapshot CPU ConvertStaged movie");
+            double psnr = 0.0, mean_err = 0.0;
+            measure_quality(gsnap.rgba, rsnap.rgba, cf.width, cf.height, psnr, mean_err);
+            Check(psnr >= 42.0 && mean_err <= 1.5 && glGetError() == GL_NO_ERROR,
+                  use_mask ? "real masked movie GPU YUV matches ConvertStaged CPU reference"
+                           : "real unmasked movie GPU YUV matches ConvertStaged CPU reference");
+            gc.Shutdown();
+            rc.Shutdown();
+        }
+#endif
+    }
+
+    // ---- Phase 2 Task #4: Compositor + GlyphAtlas safe single-page LRU integration ----
+    {
+        artc::Compositor ga;
+        ga.Init(256, 256);
+        ga.SetPackManager(&packs);
+        Check(ga.LoadFont("font.ttf"), "load font for GlyphAtlas LRU integration");
+        glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+        glViewport(0, 0, 256, 256);
+
+        // Pin page 0 with a red glyph on layer "pinned_msg".
+        // Use size=256 + outline=8 + shadow=120 so each cell is ~300x340px (~6 cells/page),
+        // filling all 16 pages cleanly in ~100 glyphs.
+        const std::map<std::string, std::string> big_style = {
+            {"outline", "8"}, {"outlinecolor", "0x000000"}, {"shadow", "120"}};
+        Check(ga.SetText("pinned_msg", "A", 256, 0xFF0000, 400, big_style),
+              "place pinned glyph on page 0");
+        const auto *pinned_layer = ga.FindLayerById("pinned_msg");
+        Check(pinned_layer && pinned_layer->glyphs.size() == 1, "pinned layer has 1 glyph");
+        const size_t pinned_page = pinned_layer->glyphs[0].page;
+        const uint32_t pinned_tex = ga.GlyphPageTextureHandle(pinned_page);
+        Check(pinned_tex != 0 && glIsTexture(pinned_tex), "pinned page has live GL texture");
+        ga.SetProps("pinned_msg", {{"left", "0"}, {"top", "0"}});
+
+        // Fill all kMaxPages (16) and overflow into single-page LRU evictions using a
+        // separate layer "scroll_msg" with distinct fill colors.
+        // Record pinned_page's generation once page 0 has filled and packing moved to page 1.
+        uint32_t color_id = 1;
+        uint64_t pinned_gen_stable = 0;
+        bool pinned_gen_captured = false;
+        while (ga.Atlas().PageEvictions() < 2 && color_id < 1000) {
+            Check(ga.SetText("scroll_msg", "A", 256, 0x000100u + color_id, 400, big_style),
+                  "fill atlas pages to trigger cold LRU eviction");
+            if (!pinned_gen_captured && ga.Atlas().Pages().size() > pinned_page + 1) {
+                pinned_gen_stable = ga.Atlas().Pages()[pinned_page].generation;
+                pinned_gen_captured = true;
+            }
+            ++color_id;
+        }
+        Check(pinned_gen_captured && ga.Atlas().PageEvictions() >= 2 && ga.Atlas().FullResets() == 0,
+              "overflow triggers single-page LRU eviction without full atlas reset");
+        // Verify pinned page was NEVER evicted or re-uploaded once filled, and its GL handle survived!
+        Check(ga.GlyphPageTextureHandle(pinned_page) == pinned_tex &&
+              ga.Atlas().Pages()[pinned_page].generation == pinned_gen_stable &&
+              glIsTexture(pinned_tex),
+              "pinned page keeps identical GL texture and generation across LRU evictions");
+        // The single SetText call that triggers a cold-page eviction must re-upload
+        // ONLY the single recycled victim page (delta == 1, NOT all 16 pages!).
+        const size_t evicts_before = ga.Atlas().PageEvictions();
+        uint64_t eviction_upload_delta = 0;
+        while (ga.Atlas().PageEvictions() == evicts_before && color_id < 2000) {
+            const uint64_t up_before = ga.GlyphPageUploadCount();
+            Check(ga.SetText("scroll_msg", "A", 256, 0x000100u + color_id, 400, big_style),
+                  "advance to next single-page LRU eviction");
+            if (ga.Atlas().PageEvictions() > evicts_before)
+                eviction_upload_delta = ga.GlyphPageUploadCount() - up_before;
+            ++color_id;
+        }
+        Check(ga.Atlas().PageEvictions() == evicts_before + 1 &&
+              eviction_upload_delta == 1,
+              "single-page eviction re-uploads ONLY the single recycled page (delta == 1)");
+        // Draw pinned_msg alone and confirm its red pixels are still 100% intact!
+        ga.SetProps("scroll_msg", {{"visible", "0"}});
+        ga.Draw();
+        artc::SnapshotImage pin_snap;
+        Check(ga.Snapshot(pin_snap), "snapshot pinned text after LRU evictions");
+        int red_pixels = 0;
+        for (size_t i = 0; i + 3 < pin_snap.rgba.size(); i += 4)
+            if (pin_snap.rgba[i] > 200 && pin_snap.rgba[i + 1] < 20 && pin_snap.rgba[i + 2] < 20)
+                ++red_pixels;
+        Check(red_pixels > 100, "pinned layer renders intact red pixels after cold page evictions");
+
+        // All-pinned fallback: pin every page across live layers, then overflow -> WasReset() full rebuild.
+        ga.DeleteLayer("scroll_msg");
+        std::set<size_t> pinned_set = {pinned_page};
+        int pin_layer_idx = 0;
+        while (pinned_set.size() < ga.Atlas().MaxPages() && color_id < 4000) {
+            const std::string lid = "pin_" + std::to_string(pin_layer_idx);
+            Check(ga.SetText(lid, "A", 256, 0x010000u + color_id, 400, big_style),
+                  "populate layer to pin each atlas page");
+            const auto *pl = ga.FindLayerById(lid);
+            Check(pl && !pl->glyphs.empty(), "pinned layer has glyph");
+            const size_t pg = pl->glyphs[0].page;
+            if (pinned_set.insert(pg).second) {
+                ++pin_layer_idx; // keep this layer alive so `pg` remains pinned
+            } else {
+                ga.DeleteLayer(lid);
+            }
+            ++color_id;
+        }
+        Check(pinned_set.size() == ga.Atlas().MaxPages(), "all 16 atlas pages pinned by live layers");
+        const size_t resets_before = ga.Atlas().FullResets();
+        while (ga.Atlas().FullResets() == resets_before && color_id < 6000) {
+            Check(ga.SetText("overflow_msg", "A", 256, 0x020000u + color_id, 400, big_style),
+                  "all-pinned overflow falls back to full reset cleanly");
+            ++color_id;
+        }
+        Check(ga.Atlas().FullResets() == resets_before + 1 && !ga.Atlas().WasReset() &&
+              glGetError() == GL_NO_ERROR,
+              "all-pinned overflow triggers WasReset() full rebuild cleanly with GL_NO_ERROR");
+        ga.Shutdown();
+    }
+
     c.Shutdown();
     Check(glGetError()==GL_NO_ERROR, "resource cleanup");
 #if defined(ARTC_TEST_CGL)
