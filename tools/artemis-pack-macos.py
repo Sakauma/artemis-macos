@@ -15,8 +15,14 @@ bundle powered by `artemis-mac`:
   - Optional --bundle-libs recursively bundles FFmpeg & all transitive non-system
     dylibs into Contents/Frameworks/, rewrites LC_ID_DYLIB / LC_LOAD_DYLIB to
     @loader_path / @executable_path/../Frameworks/, strips non-system LC_RPATHs,
-    verifies zero /opt/homebrew or /usr/local refs via otool -L, and ad-hoc signs
-    inside-out with codesign --verify --deep --strict.
+    verifies zero /opt/homebrew or /usr/local refs via otool -L / otool -l, and
+    ad-hoc signs inside-out with codesign --verify --deep --strict. Automatically
+    engaged if the input binary already links relative non-system dylibs (e.g.
+    @executable_path/../lib/ from a standalone release archive).
+  - --bundle-standalone <stage-dir> turns a staged release archive (<stage>/bin/*)
+    into a self-contained relocatable tree by collecting transitive dylibs into
+    <stage>/lib/, rewriting load commands, verifying zero Homebrew/usr/local refs,
+    and ad-hoc signing inside-out.
 """
 from __future__ import annotations
 
@@ -948,41 +954,72 @@ def _remove_signature_if_present(macho: Path) -> None:
         )
 
 
-def _is_stale_rpath(rp: str) -> bool:
+def _is_stale_rpath(rp: str, *, allow_frameworks: bool = True) -> bool:
     if any(sub in rp for sub in FORBIDDEN_BUNDLED_SUBSTRINGS):
         return True
     if rp.startswith("/") and not _is_system_lib(rp):
         return True
-    if rp.startswith("@loader_path/") or rp.startswith("@executable_path/"):
-        if "Frameworks" not in rp:
+    if (
+        rp in ("@loader_path", "@executable_path")
+        or rp.startswith("@loader_path/")
+        or rp.startswith("@executable_path/")
+    ):
+        if not allow_frameworks or "Frameworks" not in rp:
             return True
     return False
 
 
-def bundle_and_relocate_dylibs(
-    orig_exe_path: Path,
-    bundled_exe_path: Path,
-    frameworks_dir: Path,
+def binary_has_relative_dylib_deps(binary_path: Path) -> List[str]:
+    """Return non-system relative dylib refs on binary_path that would dangle if copied alone."""
+    if not binary_path.is_file() or not is_macho_file(binary_path) or not shutil.which("otool"):
+        return []
+    info = parse_macho_load_commands(binary_path)
+    has_relative_rpath = any(
+        rp in ("@loader_path", "@executable_path")
+        or rp.startswith("@loader_path/")
+        or rp.startswith("@executable_path/")
+        for rp in info.rpaths
+    )
+    relative_deps: List[str] = []
+    for dep_ref, _is_weak in info.deps:
+        if _is_system_lib(dep_ref):
+            continue
+        if dep_ref.startswith("@executable_path/") or dep_ref.startswith("@loader_path/"):
+            relative_deps.append(dep_ref)
+        elif dep_ref.startswith("@rpath/") and has_relative_rpath:
+            relative_deps.append(dep_ref)
+    return relative_deps
+
+
+def _collect_and_relocate_machos(
+    exe_pairs: Sequence[Tuple[Path, Path]],
+    lib_dir: Path,
+    exe_rel_prefix: str,
+    *,
+    allow_frameworks_rpath: bool = True,
 ) -> List[Path]:
-    """Recursively copy & relocate all non-system dylibs into Contents/Frameworks/."""
+    """Collect transitive non-system dylibs for exe_pairs into lib_dir and rewrite load paths."""
     for tool in ("otool", "install_name_tool"):
         if not shutil.which(tool):
-            raise PackagerError(f"--bundle-libs requires macOS tool '{tool}'")
+            raise PackagerError(f"Mach-O dylib bundling requires macOS tool '{tool}'")
 
-    frameworks_dir.mkdir(parents=True, exist_ok=True)
     fallback_dirs = _homebrew_fallback_dirs()
 
-    exe_info = parse_macho_load_commands(orig_exe_path)
-
-    # Map canonical real_path -> bundled filename inside Contents/Frameworks/
+    # Map canonical real_path -> bundled filename inside lib_dir
     real_to_name: Dict[Path, str] = {}
     used_names: Dict[str, Path] = {}
-    # Queue of (original_ref_path, canonical_real_path) for BFS
-    queue: deque[Tuple[Path, Path]] = deque()
-    # Map target Mach-O destination path -> (is_dylib, bundled_name, [(old_ref, dep_name)], stale_rpaths)
-    rewrite_plan: Dict[Path, Tuple[bool, str, List[Tuple[str, str]], List[str]]] = {}
+    # Queue of (original_ref_path, canonical_real_path, origin_exe_src, origin_exe_rpaths) for BFS
+    queue: deque[Tuple[Path, Path, Path, Sequence[str]]] = deque()
+    # Map target Mach-O path -> (is_dylib, bundled_name, orig_id, [(old_ref, dep_name)], stale_rpaths)
+    rewrite_plan: Dict[
+        Path, Tuple[bool, str, Optional[str], List[Tuple[str, str]], List[str]]
+    ] = {}
 
-    def register_dylib(resolved_path: Path) -> str:
+    def register_dylib(
+        resolved_path: Path,
+        origin_exe: Path,
+        origin_rpaths: Sequence[str],
+    ) -> str:
         real = resolved_path.resolve()
         existing = real_to_name.get(real)
         if existing is not None:
@@ -995,41 +1032,55 @@ def bundle_and_relocate_dylibs(
             name = f"{stem}_{tag}{suffix}"
         real_to_name[real] = name
         used_names[name] = real
-        dst = frameworks_dir / name
-        shutil.copyfile(real, dst)
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        dst = lib_dir / name
+        if not (dst.exists() and dst.resolve() == real):
+            shutil.copyfile(real, dst)
         os.chmod(dst, 0o755)
-        queue.append((resolved_path, real))
+        queue.append((resolved_path, real, origin_exe, origin_rpaths))
         return name
 
-    # 1. Process root executable dependencies.
-    exe_changes: List[Tuple[str, str]] = []
-    for dep_ref, is_weak in exe_info.deps:
-        if _is_system_lib(dep_ref):
-            continue
-        resolved = _resolve_dylib_ref(
-            dep_ref, orig_exe_path, exe_info.rpaths, orig_exe_path, exe_info.rpaths, fallback_dirs
-        )
-        if resolved is None:
-            if is_weak:
+    # 1. Process all root executable dependencies before modifying any Mach-O in place.
+    for orig_exe_path, dst_exe_path in exe_pairs:
+        exe_info = parse_macho_load_commands(orig_exe_path)
+        exe_changes: List[Tuple[str, str]] = []
+        for dep_ref, is_weak in exe_info.deps:
+            if _is_system_lib(dep_ref):
                 continue
-            raise PackagerError(
-                f"could not resolve dependency '{dep_ref}' of {orig_exe_path}"
+            resolved = _resolve_dylib_ref(
+                dep_ref,
+                orig_exe_path,
+                exe_info.rpaths,
+                orig_exe_path,
+                exe_info.rpaths,
+                fallback_dirs,
             )
-        dep_name = register_dylib(resolved)
-        exe_changes.append((dep_ref, dep_name))
+            if resolved is None:
+                if is_weak:
+                    continue
+                raise PackagerError(
+                    f"could not resolve dependency '{dep_ref}' of {orig_exe_path}"
+                )
+            dep_name = register_dylib(resolved, orig_exe_path, exe_info.rpaths)
+            exe_changes.append((dep_ref, dep_name))
 
-    rewrite_plan[bundled_exe_path] = (
-        False,
-        bundled_exe_path.name,
-        exe_changes,
-        [rp for rp in exe_info.rpaths if _is_stale_rpath(rp)],
-    )
+        rewrite_plan[dst_exe_path] = (
+            False,
+            dst_exe_path.name,
+            exe_info.install_id,
+            exe_changes,
+            [
+                rp
+                for rp in exe_info.rpaths
+                if _is_stale_rpath(rp, allow_frameworks=allow_frameworks_rpath)
+            ],
+        )
 
     # 2. BFS over all transitive dylib dependencies.
     while queue:
-        src_ref_path, real_path = queue.popleft()
+        src_ref_path, real_path, origin_exe, origin_rpaths = queue.popleft()
         bundled_name = real_to_name[real_path]
-        dst_path = frameworks_dir / bundled_name
+        dst_path = lib_dir / bundled_name
         info = parse_macho_load_commands(real_path)
 
         dep_changes: List[Tuple[str, str]] = []
@@ -1044,8 +1095,8 @@ def bundle_and_relocate_dylibs(
                 dep_ref,
                 src_ref_path,
                 info.rpaths,
-                orig_exe_path,
-                exe_info.rpaths,
+                origin_exe,
+                origin_rpaths,
                 fallback_dirs,
             )
             if resolved is None:
@@ -1054,22 +1105,34 @@ def bundle_and_relocate_dylibs(
                 raise PackagerError(
                     f"could not resolve transitive dependency '{dep_ref}' of {real_path}"
                 )
-            dep_name = register_dylib(resolved)
+            dep_name = register_dylib(resolved, origin_exe, origin_rpaths)
             dep_changes.append((dep_ref, dep_name))
 
         rewrite_plan[dst_path] = (
             True,
             bundled_name,
+            info.install_id,
             dep_changes,
-            [rp for rp in info.rpaths if _is_stale_rpath(rp)],
+            [
+                rp
+                for rp in info.rpaths
+                if _is_stale_rpath(rp, allow_frameworks=allow_frameworks_rpath)
+            ],
         )
 
-    # 3. Apply install_name_tool rewrites to every bundled dylib & artemis-mac.
-    for target_path, (is_dylib, bundled_name, changes, stale_rpaths) in rewrite_plan.items():
-        _remove_signature_if_present(target_path)
+    # 3. Apply install_name_tool rewrites to every bundled dylib & executable.
+    for target_path, (
+        is_dylib,
+        bundled_name,
+        orig_install_id,
+        changes,
+        stale_rpaths,
+    ) in rewrite_plan.items():
         cmd: List[str] = ["install_name_tool"]
         if is_dylib:
-            cmd.extend(["-id", f"@loader_path/{bundled_name}"])
+            target_id = f"@loader_path/{bundled_name}"
+            if orig_install_id != target_id:
+                cmd.extend(["-id", target_id])
         seen_old: set[str] = set()
         for old_ref, dep_name in changes:
             if old_ref in seen_old:
@@ -1078,56 +1141,270 @@ def bundle_and_relocate_dylibs(
             new_ref = (
                 f"@loader_path/{dep_name}"
                 if is_dylib
-                else f"@executable_path/../Frameworks/{dep_name}"
+                else f"{exe_rel_prefix}{dep_name}"
             )
             if old_ref != new_ref:
                 cmd.extend(["-change", old_ref, new_ref])
         for rp in stale_rpaths:
             cmd.extend(["-delete_rpath", rp])
         if len(cmd) > 1:
+            _remove_signature_if_present(target_path)
             cmd.append(str(target_path))
             _run_checked(cmd, f"install_name_tool {target_path.name}")
 
-    bundled_dylibs = sorted(p for p in frameworks_dir.iterdir() if p.is_file())
+        # Strip any duplicate identical stale LC_RPATH entries cleanly.
+        for _ in range(8):
+            post_info = parse_macho_load_commands(target_path)
+            remaining = [
+                rp
+                for rp in post_info.rpaths
+                if _is_stale_rpath(rp, allow_frameworks=allow_frameworks_rpath)
+            ]
+            if not remaining:
+                break
+            _remove_signature_if_present(target_path)
+            rp_cmd = ["install_name_tool"]
+            for rp in remaining:
+                rp_cmd.extend(["-delete_rpath", rp])
+            rp_cmd.append(str(target_path))
+            _run_checked(rp_cmd, f"install_name_tool delete_rpath {target_path.name}")
 
-    # 4. Strict verification via `otool -L` and `otool -l` across ALL Mach-Os.
+    if not lib_dir.is_dir():
+        return []
+    return sorted(
+        p for p in lib_dir.iterdir() if p.is_file() and not p.is_symlink() and is_macho_file(p)
+    )
+
+
+def _verify_relocated_machos(
+    exe_paths: Sequence[Path],
+    lib_dir: Path,
+    exe_rel_prefix: str,
+    *,
+    allow_frameworks_rpath: bool = True,
+    extra_machos: Sequence[Path] = (),
+) -> None:
+    """Assert zero /opt/homebrew or /usr/local refs and valid relative deps across Mach-Os."""
+    exe_set = {p.resolve() for p in exe_paths}
+    dylib_paths = (
+        sorted(
+            p
+            for p in lib_dir.iterdir()
+            if p.is_file() and not p.is_symlink() and is_macho_file(p)
+        )
+        if lib_dir.is_dir()
+        else []
+    )
+    dylib_set = {p.resolve() for p in dylib_paths}
+
+    seen_machos: set[Path] = set()
+    all_machos: List[Path] = []
+    for p in list(exe_paths) + dylib_paths + list(extra_machos):
+        rp = p.resolve()
+        if rp not in seen_machos:
+            seen_machos.add(rp)
+            all_machos.append(p)
+
+    violations: List[str] = []
+    for macho in all_machos:
+        resolved = macho.resolve()
+        is_exe = resolved in exe_set
+        is_dylib = resolved in dylib_set
+
+        linked = _otool_linked_libs(macho)
+        for lib in linked:
+            if any(bad in lib for bad in FORBIDDEN_BUNDLED_SUBSTRINGS):
+                violations.append(f"{macho.name}: forbidden otool -L ref '{lib}'")
+                continue
+            if is_exe:
+                allowed = SYSTEM_LIB_PREFIXES + (exe_rel_prefix,)
+                if not any(lib.startswith(ok) for ok in allowed):
+                    violations.append(f"{macho.name}: unexpected non-bundled ref '{lib}'")
+                    continue
+                if lib.startswith(exe_rel_prefix):
+                    rel_name = lib[len(exe_rel_prefix) :]
+                    if not rel_name or "/" in rel_name or rel_name in (".", ".."):
+                        violations.append(f"{macho.name}: invalid relative dylib ref '{lib}'")
+                    elif not (lib_dir / rel_name).is_file():
+                        violations.append(f"{macho.name}: missing bundled dylib '{lib}'")
+            elif is_dylib:
+                allowed = SYSTEM_LIB_PREFIXES + ("@loader_path/",)
+                if not any(lib.startswith(ok) for ok in allowed):
+                    violations.append(f"{macho.name}: unexpected non-bundled ref '{lib}'")
+                    continue
+                if lib.startswith("@loader_path/"):
+                    rel_name = lib[len("@loader_path/") :]
+                    if not rel_name or "/" in rel_name or rel_name in (".", ".."):
+                        violations.append(f"{macho.name}: invalid relative dylib ref '{lib}'")
+                    elif not (lib_dir / rel_name).is_file():
+                        violations.append(f"{macho.name}: missing bundled dylib '{lib}'")
+
+        info = parse_macho_load_commands(macho)
+        if info.install_id:
+            if any(bad in info.install_id for bad in FORBIDDEN_BUNDLED_SUBSTRINGS):
+                violations.append(f"{macho.name}: forbidden LC_ID_DYLIB '{info.install_id}'")
+            elif is_dylib and info.install_id != f"@loader_path/{macho.name}":
+                violations.append(
+                    f"{macho.name}: LC_ID_DYLIB '{info.install_id}' != '@loader_path/{macho.name}'"
+                )
+        for dep_ref, _is_weak in info.deps:
+            if any(bad in dep_ref for bad in FORBIDDEN_BUNDLED_SUBSTRINGS):
+                violations.append(f"{macho.name}: forbidden LC_LOAD_DYLIB '{dep_ref}'")
+        for rp in info.rpaths:
+            if any(bad in rp for bad in FORBIDDEN_BUNDLED_SUBSTRINGS):
+                violations.append(f"{macho.name}: forbidden LC_RPATH '{rp}'")
+            elif (is_exe or is_dylib) and _is_stale_rpath(
+                rp, allow_frameworks=allow_frameworks_rpath
+            ):
+                violations.append(f"{macho.name}: stale LC_RPATH '{rp}'")
+
+    if violations:
+        raise PackagerError(
+            "dylib relocation verification failed:\n  - " + "\n  - ".join(violations)
+        )
+
+
+def bundle_and_relocate_dylibs(
+    orig_exe_path: Path,
+    bundled_exe_path: Path,
+    frameworks_dir: Path,
+) -> List[Path]:
+    """Recursively copy & relocate all non-system dylibs into Contents/Frameworks/."""
+    frameworks_dir.mkdir(parents=True, exist_ok=True)
+    bundled_dylibs = _collect_and_relocate_machos(
+        exe_pairs=[(orig_exe_path, bundled_exe_path)],
+        lib_dir=frameworks_dir,
+        exe_rel_prefix="@executable_path/../Frameworks/",
+        allow_frameworks_rpath=True,
+    )
     verify_relocated_bundle(bundled_exe_path, frameworks_dir)
     return bundled_dylibs
 
 
 def verify_relocated_bundle(bundled_exe_path: Path, frameworks_dir: Path) -> None:
     """Assert zero /opt/homebrew or /usr/local refs remain in any Mach-O."""
-    machos = [bundled_exe_path] + sorted(
-        p for p in frameworks_dir.iterdir() if p.is_file()
+    _verify_relocated_machos(
+        exe_paths=[bundled_exe_path],
+        lib_dir=frameworks_dir,
+        exe_rel_prefix="@executable_path/../Frameworks/",
+        allow_frameworks_rpath=True,
     )
-    violations: List[str] = []
-    for macho in machos:
-        linked = _otool_linked_libs(macho)
-        for lib in linked:
-            if any(bad in lib for bad in FORBIDDEN_BUNDLED_SUBSTRINGS):
-                violations.append(f"{macho.name}: forbidden ref '{lib}'")
-                continue
-            if not any(lib.startswith(ok) for ok in ALLOWED_BUNDLED_PREFIXES):
-                violations.append(f"{macho.name}: unexpected non-bundled ref '{lib}'")
-                continue
-            if lib.startswith("@loader_path/"):
-                target = frameworks_dir / lib[len("@loader_path/") :]
-                if not target.is_file():
-                    violations.append(f"{macho.name}: missing bundled dylib '{lib}'")
-            elif lib.startswith("@executable_path/../Frameworks/"):
-                target = frameworks_dir / lib[len("@executable_path/../Frameworks/") :]
-                if not target.is_file():
-                    violations.append(f"{macho.name}: missing bundled dylib '{lib}'")
 
-        info = parse_macho_load_commands(macho)
-        for rp in info.rpaths:
-            if any(bad in rp for bad in FORBIDDEN_BUNDLED_SUBSTRINGS):
-                violations.append(f"{macho.name}: forbidden LC_RPATH '{rp}'")
 
-    if violations:
-        raise PackagerError(
-            "dylib relocation verification failed:\n  - " + "\n  - ".join(violations)
+def verify_standalone_stage(stage_dir: Path) -> List[Path]:
+    """Verify every Mach-O in a staged release archive via otool -L and otool -l."""
+    stage_root = stage_dir.expanduser().resolve()
+    bin_dir = stage_root / "bin"
+    lib_dir = stage_root / "lib"
+    bin_machos = (
+        sorted(
+            p
+            for p in bin_dir.iterdir()
+            if p.is_file() and not p.is_symlink() and is_macho_file(p)
         )
+        if bin_dir.is_dir()
+        else []
+    )
+    all_machos = sorted(
+        p
+        for p in stage_root.rglob("*")
+        if p.is_file() and not p.is_symlink() and is_macho_file(p)
+    )
+    if not bin_machos:
+        raise PackagerError(f"no Mach-O binaries found in {bin_dir}")
+    _verify_relocated_machos(
+        exe_paths=bin_machos,
+        lib_dir=lib_dir,
+        exe_rel_prefix="@executable_path/../lib/",
+        allow_frameworks_rpath=False,
+        extra_machos=all_machos,
+    )
+    return all_machos
+
+
+def sign_standalone_stage(stage_dir: Path) -> Tuple[List[Path], List[Path]]:
+    """Ad-hoc sign and strictly verify lib/*.dylib then bin/* inside-out."""
+    if not shutil.which("codesign"):
+        raise PackagerError("codesign not found (pass --no-sign on non-macOS hosts)")
+
+    stage_root = stage_dir.expanduser().resolve()
+    lib_dir = stage_root / "lib"
+    bin_dir = stage_root / "bin"
+
+    lib_machos = (
+        sorted(
+            p
+            for p in lib_dir.iterdir()
+            if p.is_file() and not p.is_symlink() and is_macho_file(p)
+        )
+        if lib_dir.is_dir()
+        else []
+    )
+    bin_machos = (
+        sorted(
+            p
+            for p in bin_dir.iterdir()
+            if p.is_file() and not p.is_symlink() and is_macho_file(p)
+        )
+        if bin_dir.is_dir()
+        else []
+    )
+
+    for dylib in lib_machos:
+        _run_checked(
+            ["codesign", "--force", "--sign", "-", str(dylib)],
+            f"codesign {dylib.name}",
+        )
+        _run_checked(
+            ["codesign", "--verify", "--strict", str(dylib)],
+            f"codesign --verify {dylib.name}",
+        )
+
+    for binary in bin_machos:
+        _run_checked(
+            ["codesign", "--force", "--sign", "-", str(binary)],
+            f"codesign {binary.name}",
+        )
+        _run_checked(
+            ["codesign", "--verify", "--strict", str(binary)],
+            f"codesign --verify {binary.name}",
+        )
+
+    return lib_machos, bin_machos
+
+
+def bundle_standalone_stage(
+    stage_dir: Path,
+    *,
+    sign: bool = True,
+) -> Tuple[List[Path], List[Path]]:
+    """Make a staged release directory self-contained by bundling transitive dylibs into lib/."""
+    stage_root = stage_dir.expanduser().resolve()
+    if not stage_root.is_dir():
+        raise PackagerError(f"standalone stage directory does not exist: {stage_dir}")
+    bin_dir = stage_root / "bin"
+    if not bin_dir.is_dir():
+        raise PackagerError(f"standalone stage is missing bin/ directory: {bin_dir}")
+
+    bin_machos = sorted(
+        p
+        for p in bin_dir.iterdir()
+        if p.is_file() and not p.is_symlink() and is_macho_file(p)
+    )
+    if not bin_machos:
+        raise PackagerError(f"no Mach-O binaries found in {bin_dir}")
+
+    lib_dir = stage_root / "lib"
+    bundled_dylibs = _collect_and_relocate_machos(
+        exe_pairs=[(b, b) for b in bin_machos],
+        lib_dir=lib_dir,
+        exe_rel_prefix="@executable_path/../lib/",
+        allow_frameworks_rpath=False,
+    )
+    verify_standalone_stage(stage_root)
+    if sign:
+        sign_standalone_stage(stage_root)
+    return bin_machos, bundled_dylibs
 
 
 def sign_app_bundle(app_path: Path) -> None:
@@ -1184,6 +1461,7 @@ class PackPlan:
     no_sign: bool
     min_macos_version: str = DEFAULT_MIN_MACOS_VERSION
     min_macos_source: Optional[str] = None
+    auto_bundled_reason: Optional[str] = None
 
 
 def build_pack_plan(args: argparse.Namespace) -> PackPlan:
@@ -1242,10 +1520,25 @@ def build_pack_plan(args: argparse.Namespace) -> PackPlan:
         args.binary, args.build_dir, dry_run=args.dry_run
     )
 
+    # Anti-dangling guard: if the input binary already links relative non-system
+    # dylibs (e.g. @executable_path/../lib/ from a self-contained release archive
+    # or @loader_path/), force Frameworks bundling so the resulting .app never
+    # points to a nonexistent Contents/lib/.
+    bundle_libs = bool(args.bundle_libs)
+    auto_bundled_reason: Optional[str] = None
+    if not bundle_libs and binary_path is not None:
+        rel_deps = binary_has_relative_dylib_deps(binary_path)
+        if rel_deps:
+            bundle_libs = True
+            auto_bundled_reason = (
+                f"input binary references {len(rel_deps)} relative dylib(s) "
+                f"(e.g. {rel_deps[0]})"
+            )
+
     min_macos_version = DEFAULT_MIN_MACOS_VERSION
     min_macos_source: Optional[str] = None
     if binary_path is not None and is_macho_file(binary_path) and shutil.which("otool"):
-        if args.bundle_libs:
+        if bundle_libs:
             macho_inputs = _discover_transitive_macho_paths(binary_path)
         else:
             macho_inputs = [binary_path]
@@ -1266,11 +1559,12 @@ def build_pack_plan(args: argparse.Namespace) -> PackPlan:
         icon_explicit=icon_explicit,
         target_os=args.os,
         save_dir=save_dir,
-        bundle_libs=bool(args.bundle_libs),
+        bundle_libs=bundle_libs,
         install_applications=bool(args.install_applications),
         no_sign=bool(args.no_sign),
         min_macos_version=min_macos_version,
         min_macos_source=min_macos_source,
+        auto_bundled_reason=auto_bundled_reason,
     )
 
 
@@ -1305,7 +1599,13 @@ def print_plan(plan: PackPlan, dry_run: bool) -> None:
     elif plan.autobuild_dir is not None:
         print(f"  Binary:        (will auto-build via tools/build-macos.sh -> {plan.autobuild_dir})")
     print(f"  Icon source:   {plan.icon_source or '(none)'}")
-    print(f"  Bundle libs:   {'yes (self-contained Frameworks)' if plan.bundle_libs else 'no (lightweight)'}")
+    if plan.bundle_libs:
+        if plan.auto_bundled_reason:
+            print(f"  Bundle libs:   yes (auto-enabled: {plan.auto_bundled_reason})")
+        else:
+            print("  Bundle libs:   yes (self-contained Frameworks)")
+    else:
+        print("  Bundle libs:   no (lightweight)")
     if plan.binary_path is None:
         print(f"  Min macOS:     >={DEFAULT_MIN_MACOS_VERSION} (computed from Mach-O after build)")
     elif plan.min_macos_source:
@@ -1441,7 +1741,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "game_dir",
+        nargs="?",
         help="Path to the Artemis game directory (or base .pfs archive)",
+    )
+    parser.add_argument(
+        "--bundle-standalone",
+        metavar="STAGE_DIR",
+        help="Collect & relocate transitive non-system dylibs for <STAGE_DIR>/bin/* into <STAGE_DIR>/lib/, verify zero /opt/homebrew or /usr/local refs, and ad-hoc sign inside-out",
     )
     parser.add_argument(
         "--output",
@@ -1509,6 +1815,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     try:
+        if args.bundle_standalone:
+            if args.game_dir:
+                raise PackagerError("--bundle-standalone cannot be combined with game_dir")
+            stage_path = Path(args.bundle_standalone).expanduser().resolve()
+            bin_machos, bundled_dylibs = bundle_standalone_stage(
+                stage_path, sign=not args.no_sign
+            )
+            bins_str = ", ".join(p.name for p in bin_machos)
+            sign_note = "skipped (--no-sign)" if args.no_sign else "ad-hoc signed & verified"
+            print(
+                f"[standalone] stage={stage_path} binaries=[{bins_str}] "
+                f"bundled_dylibs={len(bundled_dylibs)} (0 /opt/homebrew or /usr/local refs; {sign_note})"
+            )
+            return 0
+        if not args.game_dir:
+            parser.error("the following arguments are required: game_dir")
         plan = build_pack_plan(args)
         print_plan(plan, dry_run=args.dry_run)
         if args.dry_run:

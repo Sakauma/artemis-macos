@@ -1193,6 +1193,390 @@ class TestEndToEndAppAssembly(unittest.TestCase):
             )
             self.assertIn("RELOC_OK=42", run_res.stdout)
 
+    @unittest.skipUnless(
+        sys.platform == "darwin"
+        and shutil.which("clang")
+        and shutil.which("otool")
+        and shutil.which("install_name_tool")
+        and shutil.which("codesign"),
+        "macOS standalone archive & auto-bundle guard test",
+    )
+    def test_bundle_standalone_and_auto_bundle_guard_macos(self) -> None:
+        """Test --bundle-standalone on a multi-binary stage and packager auto-bundle guard."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ext_lib_dir = tmp_path / "external_deps"
+            ext_lib_dir.mkdir()
+
+            # Build 2-level dylib chain with deliberate /opt/homebrew and /usr/local
+            # LC_RPATH entries (including a duplicate rpath) so we prove every
+            # Homebrew/usr/local reference is stripped from both otool -L and otool -l.
+            leaf_c = tmp_path / "leaf.c"
+            leaf_c.write_text("int leaf_val(void) { return 40; }\n", encoding="utf-8")
+            leaf_dylib = ext_lib_dir / "libleaf.1.dylib"
+            subprocess.run(
+                [
+                    "clang",
+                    "-mmacosx-version-min=13.5",
+                    "-dynamiclib",
+                    "-install_name",
+                    "@rpath/libleaf.1.dylib",
+                    "-Wl,-rpath,/opt/homebrew/lib",
+                    "-Wl,-rpath,/usr/local/lib",
+                    str(leaf_c),
+                    "-o",
+                    str(leaf_dylib),
+                ],
+                check=True,
+            )
+
+            mid_c = tmp_path / "mid.c"
+            mid_c.write_text(
+                "extern int leaf_val(void);\nint mid_val(void) { return leaf_val() + 2; }\n",
+                encoding="utf-8",
+            )
+            mid_dylib = ext_lib_dir / "libmid.1.dylib"
+            subprocess.run(
+                [
+                    "clang",
+                    "-mmacosx-version-min=12.3",
+                    "-dynamiclib",
+                    "-install_name",
+                    str(mid_dylib),
+                    f"-Wl,-rpath,{ext_lib_dir}",
+                    "-Wl,-rpath,/opt/homebrew/opt/ffmpeg/lib",
+                    "-Wl,-rpath,/opt/homebrew/opt/ffmpeg/lib",
+                    str(mid_c),
+                    str(leaf_dylib),
+                    "-o",
+                    str(mid_dylib),
+                ],
+                check=True,
+            )
+
+            main_c = tmp_path / "main.c"
+            main_c.write_text(
+                "#include <stdio.h>\n"
+                "extern int mid_val(void);\n"
+                "int main(int argc, char **argv) {\n"
+                '    printf("STANDALONE_OK=%d argc=%d\\n", mid_val(), argc);\n'
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            cli_c = tmp_path / "cli.c"
+            cli_c.write_text(
+                "#include <stdio.h>\n"
+                "extern int mid_val(void);\n"
+                "int main(void) {\n"
+                '    printf("ARTC_OK=%d\\n", mid_val());\n'
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            stage = tmp_path / "artemis-macos-v3.0.0-macos-arm64"
+            (stage / "bin").mkdir(parents=True)
+            (stage / "tools").mkdir(parents=True)
+            shutil.copyfile(
+                TOOLS_DIR / "artemis-pack-macos.py",
+                stage / "tools" / "artemis-pack-macos.py",
+            )
+            shutil.copyfile(TOOLS_DIR / "pe_icon.py", stage / "tools" / "pe_icon.py")
+
+            stage_artemis = stage / "bin" / "artemis-mac"
+            stage_artc = stage / "bin" / "artc"
+            subprocess.run(
+                [
+                    "clang",
+                    "-mmacosx-version-min=12.0",
+                    str(main_c),
+                    str(mid_dylib),
+                    f"-Wl,-rpath,{ext_lib_dir}",
+                    "-Wl,-rpath,/opt/homebrew/lib",
+                    "-Wl,-rpath,/usr/local/lib",
+                    "-o",
+                    str(stage_artemis),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "clang",
+                    "-mmacosx-version-min=12.0",
+                    str(cli_c),
+                    str(mid_dylib),
+                    f"-Wl,-rpath,{ext_lib_dir}",
+                    "-Wl,-rpath,/opt/homebrew/lib",
+                    "-o",
+                    str(stage_artc),
+                ],
+                check=True,
+            )
+
+            # Precondition: staged binary indeed contains Homebrew/usr/local LC_RPATHs.
+            pre_otool = subprocess.run(
+                ["otool", "-l", str(stage_artemis)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn("/opt/homebrew/lib", pre_otool)
+            self.assertIn("/usr/local/lib", pre_otool)
+
+            # 1. Run --bundle-standalone on the stage directory.
+            rc = packager.main(["--bundle-standalone", str(stage)])
+            self.assertEqual(rc, 0)
+
+            stage_lib = stage / "lib"
+            self.assertTrue((stage_lib / "libmid.1.dylib").is_file())
+            self.assertTrue((stage_lib / "libleaf.1.dylib").is_file())
+
+            # Verify EVERY Mach-O in the staged archive has ZERO /opt/homebrew or
+            # /usr/local references in both otool -L and otool -l, correct load
+            # commands, and passes codesign --verify --strict.
+            stage_machos = [
+                stage_artemis,
+                stage_artc,
+                stage_lib / "libmid.1.dylib",
+                stage_lib / "libleaf.1.dylib",
+            ]
+            for macho in stage_machos:
+                otool_L = subprocess.run(
+                    ["otool", "-L", str(macho)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                otool_l = subprocess.run(
+                    ["otool", "-l", str(macho)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                for bad in ("/opt/homebrew", "/usr/local", str(ext_lib_dir)):
+                    self.assertNotIn(bad, otool_L, f"{macho.name} otool -L leaked {bad}")
+                    self.assertNotIn(bad, otool_l, f"{macho.name} otool -l leaked {bad}")
+
+                cs = subprocess.run(
+                    ["codesign", "--verify", "--strict", str(macho)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(cs.returncode, 0, f"{macho.name}: {cs.stderr}")
+
+            # Check exact rewritten load commands.
+            self.assertIn(
+                "@executable_path/../lib/libmid.1.dylib",
+                packager._otool_linked_libs(stage_artemis),
+            )
+            self.assertIn(
+                "@executable_path/../lib/libmid.1.dylib",
+                packager._otool_linked_libs(stage_artc),
+            )
+            mid_info = packager.parse_macho_load_commands(stage_lib / "libmid.1.dylib")
+            self.assertEqual(mid_info.install_id, "@loader_path/libmid.1.dylib")
+            self.assertIn("@loader_path/libleaf.1.dylib", [d for d, _ in mid_info.deps])
+            self.assertEqual(mid_info.rpaths, [])
+            leaf_info = packager.parse_macho_load_commands(stage_lib / "libleaf.1.dylib")
+            self.assertEqual(leaf_info.install_id, "@loader_path/libleaf.1.dylib")
+            self.assertEqual(leaf_info.rpaths, [])
+
+            # Delete original external_deps completely and verify staged binaries run!
+            shutil.rmtree(ext_lib_dir)
+            self.assertIn(
+                "STANDALONE_OK=42",
+                subprocess.run(
+                    [str(stage_artemis)], capture_output=True, text=True, check=True
+                ).stdout,
+            )
+            self.assertIn(
+                "ARTC_OK=42",
+                subprocess.run(
+                    [str(stage_artc)], capture_output=True, text=True, check=True
+                ).stdout,
+            )
+
+            # 2. Pass standalone bin/artemis-mac into packager WITHOUT --bundle-libs:
+            #    anti-dangling guard MUST automatically trigger Contents/Frameworks/
+            #    bundling, update LSMinimumSystemVersion from transitive dylibs,
+            #    and pass codesign --verify --deep --strict.
+            game_dir = tmp_path / "StandalonePackGame"
+            game_dir.mkdir()
+            (game_dir / "system.ini").write_text(
+                "[WINDOWS]\nTITLE=AutoBundleGuard\nWIDTH=1280\nHEIGHT=720\n",
+                encoding="utf-8",
+            )
+            out_app = tmp_path / "AutoBundleGuard.app"
+            rc_pack = packager.main(
+                [
+                    str(game_dir),
+                    "--binary",
+                    str(stage_artemis),
+                    "--output",
+                    str(out_app),
+                ]
+            )
+            self.assertEqual(rc_pack, 0)
+
+            fw = out_app / "Contents" / "Frameworks"
+            self.assertTrue((fw / "libmid.1.dylib").is_file())
+            self.assertTrue((fw / "libleaf.1.dylib").is_file())
+
+            plist_data = plistlib.loads((out_app / "Contents" / "Info.plist").read_bytes())
+            self.assertEqual(plist_data["LSMinimumSystemVersion"], "13.5")
+
+            bundled_exe = out_app / "Contents" / "MacOS" / "artemis-mac"
+            exe_libs = packager._otool_linked_libs(bundled_exe)
+            self.assertIn("@executable_path/../Frameworks/libmid.1.dylib", exe_libs)
+            self.assertFalse(any("../lib/" in lib for lib in exe_libs), exe_libs)
+
+            verify_app = subprocess.run(
+                ["codesign", "--verify", "--deep", "--strict", str(out_app)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(verify_app.returncode, 0, verify_app.stderr)
+
+            # Also test auto-discovery from extracted standalone archive (NO --binary, NO --bundle-libs).
+            out_app2 = tmp_path / "AutoDiscoverStandalone.app"
+            sub_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(stage / "tools" / "artemis-pack-macos.py"),
+                    str(game_dir),
+                    "--output",
+                    str(out_app2),
+                ],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+            self.assertEqual(sub_res.returncode, 0, sub_res.stderr + sub_res.stdout)
+            self.assertIn("auto-enabled", sub_res.stdout)
+            self.assertTrue((out_app2 / "Contents" / "Frameworks" / "libleaf.1.dylib").is_file())
+
+            # Also test a binary with direct @loader_path/ dependency without --bundle-libs.
+            loader_dir = tmp_path / "loader_rel"
+            loader_dir.mkdir()
+            shutil.copyfile(stage_lib / "libleaf.1.dylib", loader_dir / "libleaf.1.dylib")
+            loader_c = tmp_path / "loader_main.c"
+            loader_c.write_text(
+                "#include <stdio.h>\n"
+                "extern int leaf_val(void);\n"
+                'int main(void) { printf("LOADER_OK=%d\\n", leaf_val()); return 0; }\n',
+                encoding="utf-8",
+            )
+            loader_exe = loader_dir / "artemis-mac"
+            subprocess.run(
+                [
+                    "clang",
+                    "-mmacosx-version-min=12.0",
+                    str(loader_c),
+                    str(loader_dir / "libleaf.1.dylib"),
+                    "-o",
+                    str(loader_exe),
+                ],
+                check=True,
+            )
+            out_app3 = tmp_path / "LoaderRelGuard.app"
+            self.assertEqual(
+                packager.main(
+                    [str(game_dir), "--binary", str(loader_exe), "--output", str(out_app3)]
+                ),
+                0,
+            )
+            self.assertTrue((out_app3 / "Contents" / "Frameworks" / "libleaf.1.dylib").is_file())
+
+            # Delete the ENTIRE stage and loader_dir so bundled .apps MUST be 100% self-contained!
+            shutil.rmtree(stage)
+            shutil.rmtree(loader_dir)
+
+            for app_bundle, expect_str in (
+                (out_app, "STANDALONE_OK=42"),
+                (out_app2, "STANDALONE_OK=42"),
+                (out_app3, "LOADER_OK=40"),
+            ):
+                cs_app = subprocess.run(
+                    ["codesign", "--verify", "--deep", "--strict", str(app_bundle)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(cs_app.returncode, 0, cs_app.stderr)
+                run_app = subprocess.run(
+                    ["env", "-i", str(app_bundle / "Contents" / "MacOS" / "run"), "-psn_0_888"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn(expect_str, run_app.stdout)
+
+
+class TestRelativeDylibGuardCrossPlatform(unittest.TestCase):
+    """Cross-platform unit tests for anti-dangling guard detection logic."""
+
+    def test_relative_dylib_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_macho = Path(tmp) / "artemis-mac"
+            fake_macho.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 16)
+
+            orig_parse = packager.parse_macho_load_commands
+            orig_which = packager.shutil.which
+            try:
+                packager.shutil.which = (
+                    lambda name: "/usr/bin/otool" if name == "otool" else orig_which(name)
+                )
+
+                # Absolute Homebrew dep -> lightweight mode stays disabled.
+                packager.parse_macho_load_commands = lambda _p: packager.MachOInfo(
+                    deps=[
+                        ("/usr/lib/libSystem.B.dylib", False),
+                        ("/opt/homebrew/opt/ffmpeg/lib/libavcodec.61.dylib", False),
+                    ],
+                    rpaths=["/opt/homebrew/lib"],
+                )
+                self.assertEqual(packager.binary_has_relative_dylib_deps(fake_macho), [])
+
+                # @executable_path/../lib/ dep -> triggers auto-bundle guard.
+                packager.parse_macho_load_commands = lambda _p: packager.MachOInfo(
+                    deps=[
+                        ("/usr/lib/libSystem.B.dylib", False),
+                        ("@executable_path/../lib/libavcodec.61.dylib", False),
+                    ],
+                    rpaths=[],
+                )
+                self.assertEqual(
+                    packager.binary_has_relative_dylib_deps(fake_macho),
+                    ["@executable_path/../lib/libavcodec.61.dylib"],
+                )
+
+                # @loader_path/ dep -> triggers auto-bundle guard.
+                packager.parse_macho_load_commands = lambda _p: packager.MachOInfo(
+                    deps=[
+                        ("/usr/lib/libSystem.B.dylib", False),
+                        ("@loader_path/libfoo.dylib", False),
+                    ],
+                    rpaths=[],
+                )
+                self.assertEqual(
+                    packager.binary_has_relative_dylib_deps(fake_macho),
+                    ["@loader_path/libfoo.dylib"],
+                )
+
+                # @rpath/ with relative LC_RPATH -> triggers auto-bundle guard.
+                packager.parse_macho_load_commands = lambda _p: packager.MachOInfo(
+                    deps=[("@rpath/libfoo.dylib", False)],
+                    rpaths=["@executable_path/../lib"],
+                )
+                self.assertEqual(
+                    packager.binary_has_relative_dylib_deps(fake_macho),
+                    ["@rpath/libfoo.dylib"],
+                )
+            finally:
+                packager.parse_macho_load_commands = orig_parse
+                packager.shutil.which = orig_which
+
 
 class TestMachOMinVersionParsing(unittest.TestCase):
     def test_lc_build_version_ignores_tool_version(self) -> None:

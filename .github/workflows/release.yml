@@ -118,6 +118,14 @@ jobs:
           cp build-macos/artc "$STAGE/bin/artc"
           chmod 0755 "$STAGE/bin/artemis-mac" "$STAGE/bin/artc"
 
+          # Collect transitive non-system dylibs (FFmpeg, etc.) into $STAGE/lib/,
+          # rewrite Mach-O load commands, assert zero /opt/homebrew or /usr/local
+          # refs via otool -L / otool -l, and ad-hoc sign inside-out.
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/artemis-pack-macos.py \
+            --bundle-standalone "$STAGE"
+          "$STAGE/bin/artemis-mac" --help >/dev/null 2>&1
+          "$STAGE/bin/artc" --version
+
           for f in \
             artemis-pack-macos.py \
             pe_icon.py \
