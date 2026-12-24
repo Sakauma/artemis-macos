@@ -2263,6 +2263,8 @@ bool Compositor::IsSharedTexture(uint32_t tex) const {
 }
 
 void Compositor::ReleaseLayerYuv(Layer &l) {
+    if (l.yuv_rgba_fbo) { glDeleteFramebuffers(1, &l.yuv_rgba_fbo); l.yuv_rgba_fbo = 0; }
+    if (l.yuv_rgba_tex) { glDeleteTextures(1, &l.yuv_rgba_tex); l.yuv_rgba_tex = 0; }
     if (l.yuv_tex_y) { glDeleteTextures(1, &l.yuv_tex_y); l.yuv_tex_y = 0; }
     if (l.yuv_tex_u) { glDeleteTextures(1, &l.yuv_tex_u); l.yuv_tex_u = 0; }
     if (l.yuv_tex_v) { glDeleteTextures(1, &l.yuv_tex_v); l.yuv_tex_v = 0; }
@@ -2271,7 +2273,9 @@ void Compositor::ReleaseLayerYuv(Layer &l) {
     l.yuv_u_w = l.yuv_u_h = 0;
     l.yuv_v_w = l.yuv_v_h = 0;
     l.yuv_mask_w = l.yuv_mask_h = 0;
+    l.yuv_rgba_w = l.yuv_rgba_h = 0;
     l.yuv_has_mask = false;
+    l.yuv_rgba_dirty = false;
     if (l.yuv_active) {
         l.yuv_active = false;
         l.texture = 0;
@@ -3016,6 +3020,7 @@ bool Compositor::SetYuvPixels(const std::string& id, const VideoDecoder::Yuv420p
     l.yuv_active = true;
     l.texture = l.yuv_tex_y;
     l.yuv_has_mask = frame.has_mask;
+    l.yuv_rgba_dirty = true;
     l.yuv_color_space = frame.color_space;
     l.yuv_color_range = frame.color_range;
     l.tex_w = frame.width;
@@ -3024,7 +3029,97 @@ bool Compositor::SetYuvPixels(const std::string& id, const VideoDecoder::Yuv420p
     l.alpha_grid.clear(); l.alpha_grid_w = l.alpha_grid_h = 0;
     l.glyphs.clear(); l.text.clear(); l.content_x = l.content_y = 0;
     l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
+    draw_textures_rev_ = ~0ull;
     return true;
+}
+
+bool Compositor::RenderYuvLayerToFbo(const Layer &l, uint32_t target_fbo) const {
+    if (!l.yuv_active || !yuv_prog_.program || !l.yuv_tex_y || !l.yuv_tex_u || !l.yuv_tex_v ||
+        l.tex_w < 1 || l.tex_h < 1 || uint64_t(l.tex_w) * uint64_t(l.tex_h) > 16777216u)
+        return false;
+    glBindFramebuffer(GL_FRAMEBUFFER, target_fbo);
+    glViewport(0, 0, l.tex_w, l.tex_h);
+    glDisable(GL_BLEND);
+    BindYuvDrawState(l, 1.0f, true);
+    glUniform2f(yuv_prog_.u_screen, static_cast<float>(l.tex_w), static_cast<float>(l.tex_h));
+    glDisableVertexAttribArray(yuv_prog_.a_opacity);
+    glVertexAttrib1f(yuv_prog_.a_opacity, 1.0f);
+    const float fw = static_cast<float>(l.tex_w);
+    const float fh = static_cast<float>(l.tex_h);
+    const float verts[16] = {
+        0, 0, 0, 0,   fw, 0, 1, 0,
+        0, fh, 0, 1,  fw, fh, 1, 1,
+    };
+    glVertexAttribPointer(yuv_prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
+    glEnableVertexAttribArray(yuv_prog_.a_pos);
+    glVertexAttribPointer(yuv_prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
+    glEnableVertexAttribArray(yuv_prog_.a_uv);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray(yuv_prog_.a_pos);
+    glDisableVertexAttribArray(yuv_prog_.a_uv);
+    return true;
+}
+
+uint32_t Compositor::ResolveYuvLayerRgba(Layer &l) {
+    if (!l.yuv_active || !yuv_prog_.program || !l.yuv_tex_y || !l.yuv_tex_u || !l.yuv_tex_v ||
+        l.tex_w < 1 || l.tex_h < 1 || uint64_t(l.tex_w) * uint64_t(l.tex_h) > 16777216u)
+        return 0;
+    if (l.yuv_rgba_tex && l.yuv_rgba_fbo && !l.yuv_rgba_dirty &&
+        l.yuv_rgba_w == l.tex_w && l.yuv_rgba_h == l.tex_h)
+        return l.yuv_rgba_tex;
+
+    GLint prev_fbo = 0, prev_vp[4] = {0, 0, 0, 0}, prev_prog = 0, prev_active = GL_TEXTURE0;
+    const GLboolean was_blend = glIsEnabled(GL_BLEND);
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    glGetIntegerv(GL_VIEWPORT, prev_vp);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
+
+    if (!l.yuv_rgba_tex) {
+        glGenTextures(1, &l.yuv_rgba_tex);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, l.yuv_rgba_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    if (l.yuv_rgba_w != l.tex_w || l.yuv_rgba_h != l.tex_h) {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, l.yuv_rgba_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, l.tex_w, l.tex_h, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        l.yuv_rgba_w = l.tex_w;
+        l.yuv_rgba_h = l.tex_h;
+    }
+    if (!l.yuv_rgba_fbo) {
+        glGenFramebuffers(1, &l.yuv_rgba_fbo);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, l.yuv_rgba_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, l.yuv_rgba_tex, 0);
+    bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) &&
+              RenderYuvLayerToFbo(l, l.yuv_rgba_fbo);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, prev_fbo);
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    glUseProgram(static_cast<GLuint>(prev_prog));
+    if (was_blend) {
+        glEnable(GL_BLEND);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    } else {
+        glDisable(GL_BLEND);
+    }
+    glActiveTexture(static_cast<GLenum>(prev_active));
+
+    if (!ok) {
+        if (l.yuv_rgba_fbo) { glDeleteFramebuffers(1, &l.yuv_rgba_fbo); l.yuv_rgba_fbo = 0; }
+        if (l.yuv_rgba_tex) { glDeleteTextures(1, &l.yuv_rgba_tex); l.yuv_rgba_tex = 0; }
+        l.yuv_rgba_w = l.yuv_rgba_h = 0;
+        return 0;
+    }
+    l.yuv_rgba_dirty = false;
+    return l.yuv_rgba_tex;
 }
 
 void Compositor::BindYuvDrawState(const Layer &l, float alpha, bool top_down) const {
@@ -3798,10 +3893,12 @@ bool Compositor::SnapshotLayer(const std::string &id, SnapshotImage &output) con
             if (!yuv_prog_.program || !l.yuv_tex_y || !l.yuv_tex_u || !l.yuv_tex_v ||
                 uint64_t(l.tex_w) * uint64_t(l.tex_h) > 16777216u)
                 return false;
-            GLint prev_fbo = 0, prev_vp[4] = {0, 0, 0, 0}, prev_align = 4;
+            GLint prev_fbo = 0, prev_vp[4] = {0, 0, 0, 0}, prev_align = 4, prev_prog = 0;
+            const GLboolean was_blend = glIsEnabled(GL_BLEND);
             glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
             glGetIntegerv(GL_VIEWPORT, prev_vp);
             glGetIntegerv(GL_PACK_ALIGNMENT, &prev_align);
+            glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
             GLuint tmp_tex = 0, tmp_fbo = 0;
             glGenTextures(1, &tmp_tex);
             glActiveTexture(GL_TEXTURE0);
@@ -3814,29 +3911,10 @@ bool Compositor::SnapshotLayer(const std::string &id, SnapshotImage &output) con
             glBindFramebuffer(GL_FRAMEBUFFER, tmp_fbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                    GL_TEXTURE_2D, tmp_tex, 0);
-            bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+            bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) &&
+                      RenderYuvLayerToFbo(l, tmp_fbo);
             SnapshotImage img;
             if (ok) {
-                glViewport(0, 0, l.tex_w, l.tex_h);
-                glDisable(GL_BLEND);
-                BindYuvDrawState(l, 1.0f, true);
-                glUniform2f(yuv_prog_.u_screen, static_cast<float>(l.tex_w),
-                            static_cast<float>(l.tex_h));
-                glDisableVertexAttribArray(yuv_prog_.a_opacity);
-                glVertexAttrib1f(yuv_prog_.a_opacity, 1.0f);
-                const float fw = static_cast<float>(l.tex_w);
-                const float fh = static_cast<float>(l.tex_h);
-                const float verts[16] = {
-                    0, 0, 0, 0,   fw, 0, 1, 0,
-                    0, fh, 0, 1,  fw, fh, 1, 1,
-                };
-                glVertexAttribPointer(yuv_prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
-                glEnableVertexAttribArray(yuv_prog_.a_pos);
-                glVertexAttribPointer(yuv_prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
-                glEnableVertexAttribArray(yuv_prog_.a_uv);
-                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-                glDisableVertexAttribArray(yuv_prog_.a_pos);
-                glDisableVertexAttribArray(yuv_prog_.a_uv);
                 img.width = l.tex_w;
                 img.height = l.tex_h;
                 img.rgba.resize(static_cast<size_t>(l.tex_w) * static_cast<size_t>(l.tex_h) * 4u);
@@ -3848,6 +3926,9 @@ bool Compositor::SnapshotLayer(const std::string &id, SnapshotImage &output) con
             glPixelStorei(GL_PACK_ALIGNMENT, prev_align);
             glBindFramebuffer(GL_FRAMEBUFFER, prev_fbo);
             glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+            glUseProgram(static_cast<GLuint>(prev_prog));
+            if (was_blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+            glActiveTexture(GL_TEXTURE0);
             if (tmp_fbo) glDeleteFramebuffers(1, &tmp_fbo);
             if (tmp_tex) glDeleteTextures(1, &tmp_tex);
             if (!ok) return false;
@@ -4135,12 +4216,41 @@ bool Compositor::RenderSceneFbo() {
         glDisableVertexAttribArray(prog_.a_uv);
     };
     // Texture table for effect bindings: rebuilt only when a mutation bumped
-    // the revision; the vector keeps its capacity so steady state is
-    // allocation-free (T2-2).
+    // the revision (or when a custom shader cross-samples a dirty YUV layer);
+    // the vector keeps its capacity so steady state is allocation-free (T2-2).
+    auto is_yuv_referenced_by_custom_shader = [&](const std::string &target_id) {
+        for (const auto &el : layers_) {
+            if (el.effect.shader.empty() || el.effect.parameters.empty()) continue;
+            for (const auto &kv : el.effect.parameters) {
+                if (kv.first == "shader" || kv.first == "layermode" ||
+                    kv.first == "intermediate_render" ||
+                    kv.first == "intermediate_render_mask")
+                    continue;
+                if (kv.second == target_id) return true;
+            }
+        }
+        return false;
+    };
+    if (draw_textures_rev_ == revision_) {
+        for (const auto &l : layers_) {
+            if (l.yuv_active && (l.yuv_rgba_dirty || !l.yuv_rgba_tex) &&
+                is_yuv_referenced_by_custom_shader(l.id)) {
+                draw_textures_rev_ = ~0ull;
+                break;
+            }
+        }
+    }
     if (draw_textures_rev_ != revision_) {
         draw_textures_.clear();
-        for (const auto &l : layers_)
-            if (l.texture) draw_textures_.emplace_back(l.id, l.texture);
+        for (auto &l : layers_) {
+            if (!l.texture) continue;
+            uint32_t bound_tex = l.texture;
+            if (l.yuv_active && is_yuv_referenced_by_custom_shader(l.id)) {
+                if (const uint32_t resolved = ResolveYuvLayerRgba(l))
+                    bound_tex = resolved;
+            }
+            draw_textures_.emplace_back(l.id, bound_tex);
+        }
         draw_textures_rev_ = revision_;
     }
     const std::vector<std::pair<std::string, uint32_t>> &textures = draw_textures_;

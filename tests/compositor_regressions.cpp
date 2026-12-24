@@ -2757,15 +2757,59 @@ int main() {
             Check((eff_snap.rgba[in_idx + 0] > 20 || eff_snap.rgba[in_idx + 1] > 20) &&
                   eff_snap.rgba[out_idx + 0] == 0 && eff_snap.rgba[out_idx + 1] == 0,
                   "YUV layer preserves transform, opacity, and tint semantics");
-            // Format switch YUV -> SetPixels RGBA frees all Y/U/V textures!
+            // Normal YUV playback (not cross-sampled as a custom shader uniform) must
+            // allocate zero auxiliary RGBA resolve texture/FBO.
+            Check(yl.FindLayerById("vid")->yuv_rgba_tex == 0 &&
+                  yl.FindLayerById("vid")->yuv_rgba_fbo == 0,
+                  "unreferenced YUV layer keeps zero auxiliary RGBA resolve FBO");
+            // Custom HLSL/GLSL shader cross-sampling a playing YUV layer (e.g. textureUser)
+            // lazily resolves full RGB+Alpha instead of sampling raw grayscale Y-luma!
+            yl.SetPackManager(&packs);
+            Check(yl.LoadShader("sample_user_yuv", "filter.glsl"),
+                  "compile custom shader cross-sampling textureUser");
+            // Strong chroma (Cb=40, Cr=240 -> vivid red-magenta, R >> B and R >> G)
+            // with left-half transparent mask (0) and right-half opaque mask (255).
+            std::vector<uint8_t> cy(32 * 32, 128), cu(16 * 16, 40), cv(16 * 16, 240), cm(32 * 32, 255);
+            for (int r = 0; r < 32; ++r)
+                for (int col = 0; col < 16; ++col)
+                    cm[r * 32 + col] = 0;
+            vf.y = cy.data(); vf.u = cu.data(); vf.v = cv.data();
+            vf.has_mask = true; vf.mask_y = cm.data();
+            Check(yl.SetYuvPixels("vid", vf), "upload vivid-chroma masked YUV source");
+            yl.SetProps("vid", {{"visible", "0"}}); // hidden source layer still usable as textureUser
+            const uint8_t white_px[4] = {255, 255, 255, 255};
+            Check(yl.SetPixels("fx", white_px, 1, 1), "create custom-shader receiver layer");
+            yl.SetProps("fx", {{"left", "0"}, {"top", "0"}, {"w", "32"}, {"h", "32"},
+                               {"shader", "sample_user_yuv"}, {"textureUser", "vid"},
+                               {"userMix", "1"}});
+            glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+            glViewport(0, 0, 32, 32);
+            yl.Draw();
+            const uint32_t resolved_tex = yl.FindLayerById("vid")->yuv_rgba_tex;
+            const uint32_t resolved_fbo = yl.FindLayerById("vid")->yuv_rgba_fbo;
+            Check(resolved_tex != 0 && glIsTexture(resolved_tex) && resolved_fbo != 0,
+                  "cross-sampled YUV layer lazily allocates RGBA resolve texture");
+            artc::SnapshotImage xsnap;
+            Check(yl.Snapshot(xsnap), "snapshot custom shader cross-sampling YUV textureUser");
+            const size_t x_left = (16u * 32u + 4u) * 4u;   // mask=0 -> black background (0,0,0)
+            const size_t x_right = (16u * 32u + 24u) * 4u; // mask=255 -> vivid red (R > 200, G < 90, B < 60)
+            Check(xsnap.rgba[x_left + 0] <= 2 && xsnap.rgba[x_left + 1] <= 2 && xsnap.rgba[x_left + 2] <= 2,
+                  "cross-sampled YUV textureUser preserves alpha mask=0");
+            Check(xsnap.rgba[x_right + 0] > 200 && xsnap.rgba[x_right + 1] < 90 && xsnap.rgba[x_right + 2] < 60,
+                  "cross-sampled YUV textureUser resolves full RGB chroma (not grayscale Y)");
+            yl.DeleteLayer("fx");
+            // Format switch YUV -> SetPixels RGBA frees all Y/U/V + resolved RGBA textures/FBO!
             // (glGenTextures may immediately reuse one freed handle for the new RGBA texture.)
             Check(yl.SetPixels("vid", black_px, 1, 1), "switch YUV layer back to RGBA SetPixels");
             const uint32_t rgba_tex = yl.FindLayerById("vid")->texture;
             Check(!yl.FindLayerById("vid")->yuv_active && rgba_tex != 0 &&
+                  yl.FindLayerById("vid")->yuv_rgba_tex == 0 &&
+                  yl.FindLayerById("vid")->yuv_rgba_fbo == 0 &&
+                  (resolved_tex == rgba_tex || !glIsTexture(resolved_tex)) &&
                   (ty == rgba_tex || !glIsTexture(ty)) &&
                   (tu == rgba_tex || !glIsTexture(tu)) &&
                   (tv == rgba_tex || !glIsTexture(tv)),
-                  "switching YUV layer to SetPixels deletes all Y/U/V GL textures");
+                  "switching YUV layer to SetPixels deletes all Y/U/V and resolved RGBA GL objects");
             // Re-attach YUV and verify ReleaseGl frees all 4 textures!
             vf.has_mask = true; vf.mask_y = m32.data();
             Check(yl.SetYuvPixels("vid", vf), "re-upload masked YUV layer before ReleaseGl");

@@ -105,11 +105,14 @@ struct Layer {
     // HitLayer / DrawList treat the layer as a textured surface.
     bool yuv_active = false;
     uint32_t yuv_tex_y = 0, yuv_tex_u = 0, yuv_tex_v = 0, yuv_tex_mask = 0;
+    uint32_t yuv_rgba_tex = 0, yuv_rgba_fbo = 0; // lazy RGBA resolve when cross-sampled as shader uniform
     int yuv_y_w = 0, yuv_y_h = 0;
     int yuv_u_w = 0, yuv_u_h = 0;
     int yuv_v_w = 0, yuv_v_h = 0;
     int yuv_mask_w = 0, yuv_mask_h = 0;
+    int yuv_rgba_w = 0, yuv_rgba_h = 0;
     bool yuv_has_mask = false;
+    bool yuv_rgba_dirty = false;
     VideoDecoder::YuvColorSpace yuv_color_space = VideoDecoder::YuvColorSpace::Bt601;
     VideoDecoder::YuvColorRange yuv_color_range = VideoDecoder::YuvColorRange::Limited;
     float text_size = 0;
@@ -712,6 +715,8 @@ private:
     bool UploadLuminancePlane(uint32_t &tex, int &cur_w, int &cur_h,
                               const uint8_t *data, int w, int h, int stride);
     void BindYuvDrawState(const Layer &l, float alpha, bool top_down) const;
+    bool RenderYuvLayerToFbo(const Layer &l, uint32_t target_fbo) const;
+    uint32_t ResolveYuvLayerRgba(Layer &l);
 
     int stage_w_ = 1280, stage_h_ = 720;
     LayerShaders shaders_;
