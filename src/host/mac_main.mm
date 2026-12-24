@@ -1271,62 +1271,56 @@ int main(int argc, char **argv) {
 
         const bool interactive =
             IsInteractiveGuiSession(g_opts, QueryInteractiveSessionEnv());
-
-        // Handle missing game directory delegated by .app launcher.
-        if (g_opts.game_path.empty() && !g_opts.missing_game_dir.empty()) {
-            if (!interactive) {
-                std::fprintf(stderr, "artemis-mac: game directory not found: %s\n",
-                             g_opts.missing_game_dir.c_str());
-                return 1;
-            }
-            if (!PromptMissingGameDirectoryAlert(g_opts.missing_game_dir)) {
-                return 1;
-            }
-            if (!PromptUserForGamePath(g_opts.game_path,
-                                       "请选择新的游戏目录（包含 .pfs 或 system.ini）或主 .pfs 文件：")) {
-                return 0;
-            }
-        }
-
-        // Finder / interactive no-arg launch opens a native NSOpenPanel.
-        if (g_opts.game_path.empty()) {
-            if (!interactive) {
-                PrintMacHostUsage(stderr);
-                return 2;
-            }
-            if (!PromptUserForGamePath(g_opts.game_path,
-                                       "请选择包含 .pfs 封包或 system.ini 的游戏目录，或直接选择主 .pfs 文件。")) {
-                Log(kLogInfo, "mac host: game selection canceled");
-                return 0;
-            }
-        }
+        const std::string initial_app_name = ResolveInitialAppName(g_opts);
+        const std::string game_dir_pref_path = ResolveGameDirPrefPath(initial_app_name);
 
         auto engine = std::make_unique<Engine>();
-        for (;;) {
+        GameLaunchCallbacks launch_cbs;
+        launch_cbs.try_open = [&](const std::string &path) -> bool {
             std::string resolved_save_dir = g_opts.save_dir;
             if (resolved_save_dir.empty()) {
                 std::error_code ec;
                 std::error_code kind;
-                const auto game_dir = fs::is_directory(fs::path(g_opts.game_path), kind)
-                                          ? fs::path(g_opts.game_path)
-                                          : fs::path(g_opts.game_path).parent_path();
+                const auto game_dir = fs::is_directory(fs::path(path), kind)
+                                          ? fs::path(path)
+                                          : fs::path(path).parent_path();
                 const auto candidate = game_dir / "savedata";
                 if (fs::is_directory(candidate, ec)) resolved_save_dir = candidate.string();
             }
-            if (engine->Open(g_opts.game_path, g_opts.os, resolved_save_dir)) {
-                break;
+            return engine->Open(path, g_opts.os, resolved_save_dir);
+        };
+        launch_cbs.confirm_missing_dir = [](const std::string &missing_path) -> bool {
+            return PromptMissingGameDirectoryAlert(missing_path);
+        };
+        launch_cbs.confirm_open_failed = [](const std::string &failed_path) -> bool {
+            return PromptOpenFailedAlert(failed_path);
+        };
+        launch_cbs.prompt_game_path = [](std::string &chosen_out,
+                                         const std::string &prompt_msg) -> bool {
+            return PromptUserForGamePath(chosen_out, prompt_msg);
+        };
+
+        const GameLaunchResult launch_result = ResolveAndOpenGamePath(
+            g_opts, interactive, game_dir_pref_path, launch_cbs);
+        if (launch_result.status == GameLaunchStatus::kUsageError) {
+            PrintMacHostUsage(stderr);
+            return 2;
+        }
+        if (launch_result.status == GameLaunchStatus::kCanceled) {
+            Log(kLogInfo, "mac host: game selection canceled");
+            return 0;
+        }
+        if (launch_result.status != GameLaunchStatus::kOpened) {
+            if (!launch_result.error_message.empty()) {
+                std::fprintf(stderr, "artemis-mac: %s\n", launch_result.error_message.c_str());
             }
             if (!interactive) {
                 engine->exit_code = 1;
                 engine->FinishAcceptance();
-                return 1;
             }
-            if (!PromptOpenFailedAlert(g_opts.game_path) ||
-                !PromptUserForGamePath(g_opts.game_path,
-                                       "请重新选择包含 .pfs 封包或 system.ini 的游戏目录，或直接选择主 .pfs 文件。")) {
-                return 1;
-            }
+            return 1;
         }
+        g_opts.game_path = launch_result.opened_path;
         g_engine = engine.get();
 
         // Window/menu titles and preference folders follow:

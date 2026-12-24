@@ -384,6 +384,285 @@ void TestScreenshotPathsAndCollisionSafety() {
     std::filesystem::remove_all(tmp);
 }
 
+void TestPersistedRelocatedGameDirectory() {
+    using namespace artc::host;
+    namespace fs = std::filesystem;
+
+    // 1. Path resolution defaults & ARTC_GAME_DIR_PREF_PATH env override.
+    {
+        MacHostOptions opts;
+        Check(ResolveInitialAppName(opts, "") == "Artemis",
+              "ResolveInitialAppName falls back to Artemis");
+        Check(ResolveInitialAppName(opts, "Env Title") == "Env Title",
+              "ResolveInitialAppName honors ARTC_APP_NAME");
+        opts.app_name_arg = "Arg/Title:1";
+        Check(ResolveInitialAppName(opts, "Env Title") == "Arg/Title:1",
+              "ResolveInitialAppName prioritizes --app-name over ARTC_APP_NAME");
+
+        const std::string def_pref =
+            ResolveGameDirPrefPath("My/Novel:Title", "", "/Users/tester");
+        Check(def_pref ==
+                  "/Users/tester/Library/Application Support/My_Novel_Title/game_dir.txt",
+              "ResolveGameDirPrefPath uses ~/Library/Application Support/<SanitizedAppName>/game_dir.txt");
+
+        const std::string ovr_pref =
+            ResolveGameDirPrefPath("My Novel", "/tmp/custom_game_dir.txt", "/Users/tester");
+        Check(ovr_pref == "/tmp/custom_game_dir.txt",
+              "ResolveGameDirPrefPath honors explicit override");
+
+        // Verify live process env var ARTC_GAME_DIR_PREF_PATH override.
+        const char *prev = std::getenv("ARTC_GAME_DIR_PREF_PATH");
+        std::string saved = prev ? std::string(prev) : std::string();
+        const bool had_prev = prev != nullptr;
+        ::setenv("ARTC_GAME_DIR_PREF_PATH", "/tmp/env_override_game_dir.txt", 1);
+        Check(ResolveGameDirPrefPath("My Novel") == "/tmp/env_override_game_dir.txt",
+              "ResolveGameDirPrefPath honors ARTC_GAME_DIR_PREF_PATH env var");
+        if (had_prev) {
+            ::setenv("ARTC_GAME_DIR_PREF_PATH", saved.c_str(), 1);
+        } else {
+            ::unsetenv("ARTC_GAME_DIR_PREF_PATH");
+        }
+    }
+
+    const fs::path tmp_root = fs::temp_directory_path() / "artc_relocated_game_dir_test";
+    fs::remove_all(tmp_root);
+    fs::create_directories(tmp_root);
+
+    const fs::path pref_dir = tmp_root / "AppSupport" / "SynthNovel";
+    const fs::path pref_file = pref_dir / "game_dir.txt";
+    const fs::path game_v1 = tmp_root / "Relocated Game 1";
+    const fs::path game_v2 = tmp_root / "Relocated Game 2 (UTF8 テスト)";
+    const fs::path empty_invalid_dir = tmp_root / "NotAGameDir";
+    fs::create_directories(game_v1);
+    fs::create_directories(game_v2);
+    fs::create_directories(empty_invalid_dir);
+
+    auto count_tmp_leftovers = [&]() -> int {
+        int count = 0;
+        if (!fs::exists(pref_dir)) return 0;
+        for (const auto &entry : fs::directory_iterator(pref_dir)) {
+            const std::string name = entry.path().filename().string();
+            if (name.find(".tmp.") != std::string::npos) ++count;
+        }
+        return count;
+    };
+
+    // 2. First relocation: --missing-game-dir with no game_dir.txt prompts user,
+    //    retries once if first selection fails open, then atomically writes game_dir.txt.
+    {
+        MacHostOptions opts;
+        opts.missing_game_dir = (tmp_root / "OldMissingPath").string();
+
+        int alert_count = 0;
+        int open_fail_alert_count = 0;
+        int picker_count = 0;
+        std::vector<std::string> tried_opens;
+
+        GameLaunchCallbacks cbs;
+        cbs.confirm_missing_dir = [&](const std::string &missing) {
+            ++alert_count;
+            Check(missing == opts.missing_game_dir,
+                  "first relocation alert receives missing_game_dir");
+            return true;
+        };
+        cbs.confirm_open_failed = [&](const std::string &failed) {
+            ++open_fail_alert_count;
+            Check(failed == empty_invalid_dir.string(),
+                  "open-failed alert receives invalid selection");
+            return true;
+        };
+        cbs.prompt_game_path = [&](std::string &out, const std::string &) {
+            ++picker_count;
+            out = (picker_count == 1) ? empty_invalid_dir.string() : game_v1.string();
+            return true;
+        };
+        cbs.try_open = [&](const std::string &path) {
+            tried_opens.push_back(path);
+            return path == game_v1.string();
+        };
+
+        const GameLaunchResult res =
+            ResolveAndOpenGamePath(opts, /*interactive=*/true, pref_file.string(), cbs);
+        Check(res.status == GameLaunchStatus::kOpened, "first relocation opens game");
+        Check(res.opened_path == game_v1.string(), "first relocation returns chosen path");
+        Check(!res.used_persisted_dir, "first relocation did not use persisted dir");
+        Check(res.persisted_new_dir, "first relocation persisted new dir");
+        Check(alert_count == 1, "first relocation showed missing-dir alert once");
+        Check(open_fail_alert_count == 1, "first relocation showed open-failed alert once");
+        Check(picker_count == 2, "first relocation prompted picker twice (retry after invalid dir)");
+        Check(tried_opens.size() == 2, "try_open attempted invalid dir then valid dir");
+
+        std::string persisted;
+        Check(ReadPersistedGameDir(pref_file.string(), persisted),
+              "game_dir.txt readable after atomic write");
+        Check(persisted == game_v1.string(), "game_dir.txt contains relocated path");
+        Check(count_tmp_leftovers() == 0, "atomic write leaves zero .tmp.* leftovers");
+    }
+
+    // 3. Second launch with same --missing-game-dir: reads game_dir.txt and silently
+    //    launches with ZERO alerts and ZERO picker prompts!
+    {
+        MacHostOptions opts;
+        opts.missing_game_dir = (tmp_root / "OldMissingPath").string();
+
+        int alert_count = 0;
+        int picker_count = 0;
+        std::vector<std::string> tried_opens;
+
+        GameLaunchCallbacks cbs;
+        cbs.confirm_missing_dir = [&](const std::string &) {
+            ++alert_count;
+            return true;
+        };
+        cbs.confirm_open_failed = [&](const std::string &) {
+            ++alert_count;
+            return true;
+        };
+        cbs.prompt_game_path = [&](std::string &, const std::string &) {
+            ++picker_count;
+            return true;
+        };
+        cbs.try_open = [&](const std::string &path) {
+            tried_opens.push_back(path);
+            return path == game_v1.string();
+        };
+
+        const GameLaunchResult res =
+            ResolveAndOpenGamePath(opts, /*interactive=*/true, pref_file.string(), cbs);
+        Check(res.status == GameLaunchStatus::kOpened, "second launch opens silently");
+        Check(res.opened_path == game_v1.string(), "second launch opens persisted path");
+        Check(res.used_persisted_dir, "second launch reports used_persisted_dir=true");
+        Check(!res.persisted_new_dir, "second launch does not rewrite unchanged pref");
+        Check(alert_count == 0, "second launch shows ZERO alerts");
+        Check(picker_count == 0, "second launch shows ZERO NSOpenPanel prompts");
+        Check(tried_opens.size() == 1 && tried_opens[0] == game_v1.string(),
+              "second launch calls try_open once with persisted path");
+    }
+
+    // 4. Persisted path deleted on disk: skips try_open on deleted path, falls back
+    //    to alert + picker, and atomically updates game_dir.txt to game_v2.
+    {
+        fs::remove_all(game_v1);
+        MacHostOptions opts;
+        opts.missing_game_dir = (tmp_root / "OldMissingPath").string();
+
+        int alert_count = 0;
+        int picker_count = 0;
+        std::vector<std::string> tried_opens;
+
+        GameLaunchCallbacks cbs;
+        cbs.confirm_missing_dir = [&](const std::string &) {
+            ++alert_count;
+            return true;
+        };
+        cbs.prompt_game_path = [&](std::string &out, const std::string &) {
+            ++picker_count;
+            out = game_v2.string();
+            return true;
+        };
+        cbs.try_open = [&](const std::string &path) {
+            tried_opens.push_back(path);
+            return path == game_v2.string();
+        };
+
+        const GameLaunchResult res =
+            ResolveAndOpenGamePath(opts, /*interactive=*/true, pref_file.string(), cbs);
+        Check(res.status == GameLaunchStatus::kOpened, "deleted persisted path recovers via prompt");
+        Check(res.opened_path == game_v2.string(), "deleted persisted path opens game_v2");
+        Check(!res.used_persisted_dir && res.persisted_new_dir,
+              "deleted persisted path writes updated game_dir.txt");
+        Check(alert_count == 1 && picker_count == 1,
+              "deleted persisted path prompts once");
+        Check(tried_opens.size() == 1 && tried_opens[0] == game_v2.string(),
+              "try_open skipped nonexistent deleted persisted path");
+
+        std::string persisted;
+        Check(ReadPersistedGameDir(pref_file.string(), persisted) &&
+                  persisted == game_v2.string(),
+              "game_dir.txt atomically updated to UTF-8 game_v2 path");
+        Check(count_tmp_leftovers() == 0, "atomic update leaves zero .tmp.* leftovers");
+    }
+
+    // 5. Persisted path exists on disk, but Engine::Open fails on it (e.g. folder emptied):
+    //    falls back to alert + picker and updates game_dir.txt upon valid selection.
+    {
+        Check(WritePersistedGameDirAtomic(pref_file.string(), empty_invalid_dir.string()),
+              "seed game_dir.txt with existing non-game folder");
+
+        MacHostOptions opts;
+        opts.missing_game_dir = (tmp_root / "OldMissingPath").string();
+
+        int alert_count = 0;
+        int picker_count = 0;
+        std::vector<std::string> tried_opens;
+
+        GameLaunchCallbacks cbs;
+        cbs.confirm_missing_dir = [&](const std::string &) {
+            ++alert_count;
+            return true;
+        };
+        cbs.prompt_game_path = [&](std::string &out, const std::string &) {
+            ++picker_count;
+            out = game_v2.string();
+            return true;
+        };
+        cbs.try_open = [&](const std::string &path) {
+            tried_opens.push_back(path);
+            return path == game_v2.string();
+        };
+
+        const GameLaunchResult res =
+            ResolveAndOpenGamePath(opts, /*interactive=*/true, pref_file.string(), cbs);
+        Check(res.status == GameLaunchStatus::kOpened, "failed-open persisted path recovers via prompt");
+        Check(res.opened_path == game_v2.string() && res.persisted_new_dir,
+              "failed-open persisted path updates game_dir.txt");
+        Check(alert_count == 1 && picker_count == 1,
+              "failed-open persisted path prompts alert + picker");
+        Check(tried_opens.size() == 2 && tried_opens[0] == empty_invalid_dir.string() &&
+                  tried_opens[1] == game_v2.string(),
+              "try_open attempted persisted existing path first, then newly selected path");
+
+        std::string persisted;
+        Check(ReadPersistedGameDir(pref_file.string(), persisted) &&
+                  persisted == game_v2.string(),
+              "game_dir.txt updated back to game_v2");
+    }
+
+    // 6. Cancel / Quit during relocation does NOT overwrite existing game_dir.txt, and
+    //    non-interactive --missing-game-dir without valid record returns kError.
+    {
+        MacHostOptions opts;
+        opts.missing_game_dir = (tmp_root / "OldMissingPath").string();
+        const fs::path no_pref = tmp_root / "AppSupport" / "NoRecord" / "game_dir.txt";
+
+        GameLaunchCallbacks cancel_cbs;
+        cancel_cbs.confirm_missing_dir = [](const std::string &) { return true; };
+        cancel_cbs.prompt_game_path = [](std::string &, const std::string &) { return false; };
+        cancel_cbs.try_open = [](const std::string &) { return true; };
+
+        const GameLaunchResult cancel_res =
+            ResolveAndOpenGamePath(opts, /*interactive=*/true, no_pref.string(), cancel_cbs);
+        Check(cancel_res.status == GameLaunchStatus::kCanceled,
+              "canceling NSOpenPanel returns kCanceled");
+        Check(!fs::exists(no_pref), "canceled relocation does not create game_dir.txt");
+
+        const GameLaunchResult nonint_res =
+            ResolveAndOpenGamePath(opts, /*interactive=*/false, no_pref.string(), cancel_cbs);
+        Check(nonint_res.status == GameLaunchStatus::kError,
+              "non-interactive missing dir without valid record returns kError");
+
+        // Reject newline/NUL injection in WritePersistedGameDirAtomic without corrupting file.
+        Check(!WritePersistedGameDirAtomic(pref_file.string(), "/bad\npath"),
+              "WritePersistedGameDirAtomic rejects embedded newline");
+        std::string still_valid;
+        Check(ReadPersistedGameDir(pref_file.string(), still_valid) &&
+                  still_valid == game_v2.string(),
+              "rejected write preserves previous game_dir.txt intact");
+    }
+
+    fs::remove_all(tmp_root);
+}
+
 } // namespace
 
 int main() {
@@ -392,6 +671,7 @@ int main() {
     TestGamepadReducerAndHysteresis();
     TestVSyncFramePacer();
     TestScreenshotPathsAndCollisionSafety();
+    TestPersistedRelocatedGameDirectory();
     if (g_failures == 0) std::cout << "mac_host_logic_regressions: ok\n";
     return g_failures == 0 ? 0 : 1;
 }

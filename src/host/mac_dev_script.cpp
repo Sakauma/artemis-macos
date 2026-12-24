@@ -7,6 +7,7 @@
 #include "script/lua_engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <unistd.h>
 
@@ -522,6 +524,194 @@ std::string ResolveScreenshotDir(const std::string &app_name,
     const std::string base = (home && *home) ? std::string(home) : std::string("/tmp");
     return base + "/Library/Application Support/" + SanitizeAppFolderName(app_name) +
            "/Screenshots";
+}
+
+std::string ResolveInitialAppName(const MacHostOptions &opts,
+                                  const char *app_name_env) {
+    if (!opts.app_name_arg.empty()) {
+        return opts.app_name_arg;
+    }
+    const char *env_val =
+        app_name_env ? app_name_env : std::getenv("ARTC_APP_NAME");
+    if (env_val && *env_val) {
+        return std::string(env_val);
+    }
+    return "Artemis";
+}
+
+std::string ResolveGameDirPrefPath(const std::string &app_name,
+                                   const char *env_override,
+                                   const char *home_dir) {
+    const char *override_val =
+        env_override ? env_override : std::getenv("ARTC_GAME_DIR_PREF_PATH");
+    if (override_val && *override_val) {
+        return std::string(override_val);
+    }
+    const char *home = home_dir ? home_dir : std::getenv("HOME");
+    const std::string base = (home && *home) ? std::string(home) : std::string("/tmp");
+    return base + "/Library/Application Support/" + SanitizeAppFolderName(app_name) +
+           "/game_dir.txt";
+}
+
+bool ReadPersistedGameDir(const std::string &pref_path,
+                          std::string &game_path_out) {
+    game_path_out.clear();
+    if (pref_path.empty()) return false;
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::path(pref_path), ec) || ec) return false;
+    const auto sz = fs::file_size(fs::path(pref_path), ec);
+    if (ec || sz == 0 || sz > 65536) return false;
+
+    std::ifstream in(pref_path, std::ios::binary);
+    if (!in) return false;
+    std::string line;
+    if (!std::getline(in, line)) return false;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line.find('\0') != std::string::npos) return false;
+    game_path_out = std::move(line);
+    return true;
+}
+
+bool WritePersistedGameDirAtomic(const std::string &pref_path,
+                                 const std::string &game_path) {
+    if (pref_path.empty() || game_path.empty()) return false;
+    if (game_path.find('\n') != std::string::npos ||
+        game_path.find('\r') != std::string::npos ||
+        game_path.find('\0') != std::string::npos) {
+        return false;
+    }
+
+    const fs::path target(pref_path);
+    const fs::path parent = target.parent_path();
+    if (!parent.empty()) {
+        std::error_code ec;
+        fs::create_directories(parent, ec);
+        if (ec) return false;
+    }
+
+    static std::atomic<uint64_t> serial{0};
+    const std::string tmp =
+        pref_path + ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+        "." + std::to_string(++serial);
+
+    const int fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) return false;
+
+    const std::string payload = game_path + "\n";
+    size_t done = 0;
+    while (done < payload.size()) {
+        const ssize_t n =
+            ::write(fd, payload.data() + done, payload.size() - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += static_cast<size_t>(n);
+    }
+
+    bool ok = (done == payload.size()) && (::fsync(fd) == 0);
+    if (::close(fd) != 0) ok = false;
+    if (ok) ok = (std::rename(tmp.c_str(), pref_path.c_str()) == 0);
+    if (!ok) ::unlink(tmp.c_str());
+    return ok;
+}
+
+GameLaunchResult ResolveAndOpenGamePath(const MacHostOptions &opts,
+                                        bool interactive,
+                                        const std::string &pref_path,
+                                        const GameLaunchCallbacks &callbacks) {
+    GameLaunchResult result;
+    if (!callbacks.try_open) {
+        result.status = GameLaunchStatus::kError;
+        result.error_message = "internal error: missing try_open callback";
+        return result;
+    }
+
+    std::string candidate = opts.game_path;
+    bool needs_persist = false;
+
+    // 1. Missing game directory delegated by .app launcher: consult game_dir.txt
+    //    first so relocated games launch silently without re-prompting.
+    if (candidate.empty() && !opts.missing_game_dir.empty()) {
+        std::string persisted;
+        if (ReadPersistedGameDir(pref_path, persisted)) {
+            std::error_code ec;
+            const bool exists = fs::exists(fs::path(persisted), ec) && !ec;
+            if (exists && callbacks.try_open(persisted)) {
+                Log(kLogInfo, "mac host: using persisted relocated game dir: " + persisted);
+                result.status = GameLaunchStatus::kOpened;
+                result.opened_path = persisted;
+                result.used_persisted_dir = true;
+                return result;
+            }
+            Log(kLogWarn,
+                "mac host: persisted game dir is invalid or failed to open (" +
+                    persisted + "); falling back to relocation prompt");
+        }
+
+        needs_persist = true;
+        if (!interactive) {
+            result.status = GameLaunchStatus::kError;
+            result.error_message = "game directory not found: " + opts.missing_game_dir;
+            return result;
+        }
+        if (!callbacks.confirm_missing_dir ||
+            !callbacks.confirm_missing_dir(opts.missing_game_dir)) {
+            result.status = GameLaunchStatus::kError;
+            return result;
+        }
+        if (!callbacks.prompt_game_path ||
+            !callbacks.prompt_game_path(
+                candidate,
+                "请选择新的游戏目录（包含 .pfs 或 system.ini）或主 .pfs 文件：")) {
+            result.status = GameLaunchStatus::kCanceled;
+            return result;
+        }
+    }
+
+    // 2. Finder / interactive no-arg launch opens a native file picker.
+    if (candidate.empty()) {
+        if (!interactive) {
+            result.status = GameLaunchStatus::kUsageError;
+            return result;
+        }
+        if (!callbacks.prompt_game_path ||
+            !callbacks.prompt_game_path(
+                candidate,
+                "请选择包含 .pfs 封包或 system.ini 的游戏目录，或直接选择主 .pfs 文件。")) {
+            result.status = GameLaunchStatus::kCanceled;
+            return result;
+        }
+    }
+
+    // 3. Open loop with interactive retry on failure.
+    for (;;) {
+        if (callbacks.try_open(candidate)) {
+            result.status = GameLaunchStatus::kOpened;
+            result.opened_path = candidate;
+            if (needs_persist && !pref_path.empty()) {
+                if (WritePersistedGameDirAtomic(pref_path, candidate)) {
+                    result.persisted_new_dir = true;
+                    Log(kLogInfo, "mac host: persisted relocated game dir -> " + pref_path);
+                } else {
+                    Log(kLogWarn, "mac host: failed to persist relocated game dir to " + pref_path);
+                }
+            }
+            return result;
+        }
+        if (!interactive) {
+            result.status = GameLaunchStatus::kError;
+            return result;
+        }
+        if (!callbacks.confirm_open_failed ||
+            !callbacks.confirm_open_failed(candidate) ||
+            !callbacks.prompt_game_path ||
+            !callbacks.prompt_game_path(
+                candidate,
+                "请重新选择包含 .pfs 封包或 system.ini 的游戏目录，或直接选择主 .pfs 文件。")) {
+            result.status = GameLaunchStatus::kError;
+            return result;
+        }
+    }
 }
 
 bool SaveTimestampedScreenshot(const std::string &dir,

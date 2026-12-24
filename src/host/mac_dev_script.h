@@ -152,6 +152,64 @@ std::string ResolveScreenshotDir(const std::string &app_name,
                                  const char *env_override = nullptr,
                                  const char *home_dir = nullptr);
 
+// Resolve the initial application name prior to Engine::Open:
+// --app-name > ARTC_APP_NAME > "Artemis".
+std::string ResolveInitialAppName(const MacHostOptions &opts,
+                                  const char *app_name_env = nullptr);
+
+// Resolve the persisted relocated game directory record path:
+// ARTC_GAME_DIR_PREF_PATH env override, else
+// ~/Library/Application Support/<SanitizedAppName>/game_dir.txt.
+std::string ResolveGameDirPrefPath(const std::string &app_name,
+                                   const char *env_override = nullptr,
+                                   const char *home_dir = nullptr);
+
+// Read a persisted game directory path from `pref_path`.
+bool ReadPersistedGameDir(const std::string &pref_path,
+                          std::string &game_path_out);
+
+// Atomically persist `game_path` to `pref_path` via O_EXCL temp file + fsync +
+// rename (matching save_storage.cpp conventions).
+bool WritePersistedGameDirAtomic(const std::string &pref_path,
+                                 const std::string &game_path);
+
+enum class GameLaunchStatus {
+    kOpened,
+    kCanceled,
+    kUsageError,
+    kError,
+};
+
+struct GameLaunchCallbacks {
+    std::function<bool(const std::string &path)> try_open;
+    std::function<bool(const std::string &missing_path)> confirm_missing_dir;
+    std::function<bool(const std::string &failed_path)> confirm_open_failed;
+    std::function<bool(std::string &chosen_path_out,
+                       const std::string &prompt_message)>
+        prompt_game_path;
+};
+
+struct GameLaunchResult {
+    GameLaunchStatus status = GameLaunchStatus::kError;
+    std::string opened_path;
+    bool used_persisted_dir = false;
+    bool persisted_new_dir = false;
+    std::string error_message;
+};
+
+// Pure startup & missing-directory relocation state machine shared between
+// mac_main.mm and mac_host_logic_regressions.cpp.
+// When `opts.missing_game_dir` is set:
+//   1. Reads `pref_path` (game_dir.txt). If the persisted path exists on disk
+//      and `try_open` succeeds, opens silently with zero user prompts.
+//   2. Otherwise prompts via `confirm_missing_dir` + `prompt_game_path` (and
+//      `confirm_open_failed` retry loop if the chosen path fails to open); once
+//      `try_open` succeeds, persists the chosen path atomically to `pref_path`.
+GameLaunchResult ResolveAndOpenGamePath(const MacHostOptions &opts,
+                                        bool interactive,
+                                        const std::string &pref_path,
+                                        const GameLaunchCallbacks &callbacks);
+
 // Write a PNG into `dir` using a millisecond-precision timestamp and an atomic
 // O_EXCL sequence suffix (-01, -02, ...) when multiple captures occur in the
 // same millisecond. Returns true and fills `saved_path_out` on success.
