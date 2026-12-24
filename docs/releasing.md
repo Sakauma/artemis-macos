@@ -31,4 +31,4 @@ file build-macos/artemis-mac
 otool -L build-macos/artemis-mac
 ```
 
-若需要面向本机其他目录或未安装 Homebrew FFmpeg 的 Mac 制作独立运行环境，可结合 `tools/artemis-pack-macos.py --bundle-libs`（用户自行对合法拥有的游戏目录本地打包；切勿分发包含商业游戏数据的 `.app`）。分发独立运行时二进制时，请在另一台 Mac 上验证，写明依赖版本，并随包保留 [LICENSE](../LICENSE) 和 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
+若需要面向本机其他目录或未安装 Homebrew FFmpeg 的 Mac 制作独立运行环境，可结合 `tools/artemis-pack-macos.py --bundle-libs`（用户自行对合法拥有的游戏目录本地打包；切勿分发包含商业游戏数据的 `.app`）。构建跨系统分发的预编译工具包归档时（参见 `.github/workflows/release.yml`），建议先运行 `bash tools/build-minimal-ffmpeg-macos.sh --prefix build-ffmpeg-macos --deployment-target 12.0` 编译精简 LGPL FFmpeg，再通过 `bash tools/build-macos.sh --with-cli --deployment-target 12.0 --ffmpeg-prefix build-ffmpeg-macos` 与 `python3 tools/artemis-pack-macos.py --bundle-standalone <stage-dir>` 收敛签名，确保归档内全部 Mach-O 的最低系统版本锁定在 `12.0` 且不含多余第三方库。分发独立运行时二进制时，请在另一台 Mac 上验证，写明依赖版本，并随包保留 [LICENSE](../LICENSE) 和 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。

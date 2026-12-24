@@ -8,11 +8,12 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BUILD="$ROOT/build-macos"
 JOBS=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
 DEPLOYMENT_TARGET="12.0"
+EXPLICIT_FFMPEG_PREFIX=""
 WITH_CLI=0
 
 usage() {
     cat <<'USAGE'
-Usage: bash tools/build-macos.sh [--build-dir DIR] [--jobs N] [--deployment-target VER] [--with-cli]
+Usage: bash tools/build-macos.sh [--build-dir DIR] [--jobs N] [--deployment-target VER] [--ffmpeg-prefix DIR] [--with-cli]
 
 Build the Apple Silicon macOS host (artemis-mac) with Apple audio and FFmpeg video.
 The default output is <repository>/build-macos/artemis-mac.
@@ -23,6 +24,7 @@ Options:
   --build-dir DIR          Output build directory (default: <repository>/build-macos)
   --jobs N                 Parallel build jobs, 1-999 (default: CPU count)
   --deployment-target VER  macOS deployment target, e.g. 12.0 (default: 12.0)
+  --ffmpeg-prefix DIR      Explicit FFmpeg prefix (overrides Homebrew/pkg-config discovery)
   --with-cli               Also build the headless CLI tool (artc)
   -h, --help               Show this help message
 
@@ -64,6 +66,16 @@ while [ "$#" -gt 0 ]; do
             [ -n "$DEPLOYMENT_TARGET" ] || die '--deployment-target needs a macOS version (e.g. 12.0).'
             shift
             ;;
+        --ffmpeg-prefix)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die '--ffmpeg-prefix needs a directory.'
+            EXPLICIT_FFMPEG_PREFIX=$2
+            shift 2
+            ;;
+        --ffmpeg-prefix=*)
+            EXPLICIT_FFMPEG_PREFIX=${1#--ffmpeg-prefix=}
+            [ -n "$EXPLICIT_FFMPEG_PREFIX" ] || die '--ffmpeg-prefix needs a directory.'
+            shift
+            ;;
         --with-cli)
             WITH_CLI=1
             shift
@@ -94,21 +106,36 @@ xcrun --find clang++ >/dev/null 2>&1 || die 'The active Xcode Command Line Tools
 # a formula. When pkg-config is absent, CMake's find_path/find_library fallback
 # resolves FFmpeg directly.
 FFMPEG_PREFIX=""
-if command -v brew >/dev/null 2>&1; then
-    FFMPEG_PREFIX=$(brew --prefix ffmpeg 2>/dev/null || true)
-fi
-if [ -z "$FFMPEG_PREFIX" ] || [ ! -f "$FFMPEG_PREFIX/include/libavformat/avformat.h" ]; then
-    FFMPEG_PREFIX=""
-    for cand in /opt/homebrew/opt/ffmpeg /opt/homebrew /usr/local/opt/ffmpeg /usr/local; do
-        if [ -f "$cand/include/libavformat/avformat.h" ]; then
-            FFMPEG_PREFIX="$cand"
-            break
-        fi
-    done
+CMAKE_FFMPEG_ARGS=()
+if [ -n "$EXPLICIT_FFMPEG_PREFIX" ]; then
+    case "$EXPLICIT_FFMPEG_PREFIX" in /*) ;; *) EXPLICIT_FFMPEG_PREFIX="$PWD/$EXPLICIT_FFMPEG_PREFIX" ;; esac
+    [ -f "$EXPLICIT_FFMPEG_PREFIX/include/libavformat/avformat.h" ] ||
+        die "--ffmpeg-prefix does not contain include/libavformat/avformat.h: $EXPLICIT_FFMPEG_PREFIX"
+    FFMPEG_PREFIX="$EXPLICIT_FFMPEG_PREFIX"
+    CMAKE_FFMPEG_ARGS+=(-DARTC_FFMPEG_ROOT="$FFMPEG_PREFIX")
+else
+    if command -v brew >/dev/null 2>&1; then
+        FFMPEG_PREFIX=$(brew --prefix ffmpeg 2>/dev/null || true)
+    fi
+    if [ -z "$FFMPEG_PREFIX" ] || [ ! -f "$FFMPEG_PREFIX/include/libavformat/avformat.h" ]; then
+        FFMPEG_PREFIX=""
+        for cand in /opt/homebrew/opt/ffmpeg /opt/homebrew /usr/local/opt/ffmpeg /usr/local; do
+            if [ -f "$cand/include/libavformat/avformat.h" ]; then
+                FFMPEG_PREFIX="$cand"
+                break
+            fi
+        done
+    fi
 fi
 
 HAS_PKG_CONFIG=0
-if command -v pkg-config >/dev/null 2>&1; then
+if [ -n "$EXPLICIT_FFMPEG_PREFIX" ]; then
+    # Explicit prefix uses ARTC_FFMPEG_ROOT directly so ambient pkg-config cannot override it.
+    if command -v pkg-config >/dev/null 2>&1 && [ -d "$FFMPEG_PREFIX/lib/pkgconfig" ]; then
+        HAS_PKG_CONFIG=1
+        export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig"
+    fi
+elif command -v pkg-config >/dev/null 2>&1; then
     HAS_PKG_CONFIG=1
     if [ -n "$FFMPEG_PREFIX" ] && [ -d "$FFMPEG_PREFIX/lib/pkgconfig" ]; then
         export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
@@ -151,7 +178,8 @@ cmake -S "$ROOT" -B "$BUILD" \
     -DARTC_GRAPHICS_BACKEND=HEADLESS \
     -DARTC_AUDIO_BACKEND=APPLE \
     -DARTC_ENABLE_FFMPEG=ON \
-    -DARTC_REQUIRE_FFMPEG=ON
+    -DARTC_REQUIRE_FFMPEG=ON \
+    "${CMAKE_FFMPEG_ARGS[@]+"${CMAKE_FFMPEG_ARGS[@]}"}"
 cmake --build "$BUILD" --config Release --target "${TARGETS[@]}" --parallel "$JOBS"
 
 # Set both output variables above so Release stays at this documented path,

@@ -3,19 +3,21 @@
 ## 未发布 — macOS 运行时 v3 性能优化、独立便携发行包与重定位持久化
 
 ### 独立便携发行归档与 `.app` 打包防悬空保护
+- 新增 `tools/build-minimal-ffmpeg-macos.sh`（并在 `CMakeLists.txt` 支持 `ARTC_FFMPEG_ROOT`、`tools/build-macos.sh` 支持 `--ffmpeg-prefix`）：源码校验构建仅含 Artemis 视听解码器的纯 LGPLv2.1+ Apple Silicon FFmpeg 7.1.1（仅 5 个动态库、零 Homebrew 传递第三方依赖，严格锁定 `-mmacosx-version-min=12.0`），在 `.github/workflows/release.yml` 中配合 `actions/cache@v5` 缓存并校验归档内全部 Mach-O 的 `minos <= deployment_target`；同时将 `.github/workflows/{ci,release}.yml` 全部升级至 Node 24 Action（`actions/checkout@v5`、`actions/upload-artifact@v6`）。
 - `tools/artemis-pack-macos.py` 新增 `--bundle-standalone <stage-dir>` 子命令并接入 `.github/workflows/release.yml`：自动递归收集 `$STAGE/bin/artemis-mac` 与 `$STAGE/bin/artc` 的全部传递非系统 `.dylib`（FFmpeg 等）至 `$STAGE/lib/`，将 `lib/*.dylib` 的 `LC_ID_DYLIB` 与互依赖重写为 `@loader_path/<name>`、`bin/*` 依赖重写为 `@executable_path/../lib/<dep>`、清除所有 `/opt/homebrew` / `/usr/local` 及失效 `LC_RPATH`，通过 `otool -L` / `otool -l` 断言归档内全部 Mach-O 零残留，并由内而外执行 `codesign --force --sign -` 与 `codesign --verify --strict`。
 - `tools/artemis-pack-macos.py` 新增轻量模式防悬空保护（`binary_has_relative_dylib_deps`）：当输入二进制（包括从解压后的独立发行归档自动发现的 `bin/artemis-mac`）已依赖 `@executable_path/...`、`@loader_path/...` 或带相对 `LC_RPATH` 的 `@rpath/...` 非系统 dylib 时，即使未传 `--bundle-libs` 也会自动启用 `Contents/Frameworks/` 打包重定位并同步刷新 `LSMinimumSystemVersion`，杜绝生成指向不存在 `Contents/lib/` 的损坏 `.app`；在 `tools/test_artemis_packager.py` 补齐合成 macOS 与跨平台单元测试。
 
 ### 重定位游戏目录持久化（`src/host/`）
 - 在 `src/host/mac_dev_script.{h,cpp}` 与 `src/host/mac_main.mm` 中新增原子持久化记录 `~/Library/Application Support/<SanitizedAppName>/game_dir.txt`（支持 `ARTC_GAME_DIR_PREF_PATH` 环境变量覆盖，遵循 `save_storage.cpp` 的 `O_CREAT|O_EXCL` 临时文件 + `fsync` + `rename`、`0600` 原子写入规范）与共享状态机 `ResolveAndOpenGamePath`。
 - 当 `.app` 启动器因原游戏目录移动而传入 `--missing-game-dir` 时，优先读取 `game_dir.txt` 并在路径存在且 `Engine::Open` 成功时静默启动（避免每次双击重复弹窗）；若记录不存在、路径失效或打开失败，则弹出原生提示与 `NSOpenPanel`，选择有效目录并成功打开后原子更新 `game_dir.txt`；在 `tests/mac_host_logic_regressions.cpp` 补齐完整状态机回归测试。
+- 为 macOS 宿主（`src/host/*.mm`）启用 Objective-C++ ARC（`-fobjc-arc`），使用 `__weak` 消除 `CVDisplayLink` 回调循环引用并在退出前显式清理宿主输入面板。
 
 ### 渲染、字形图集、E-mote 与视频解码性能优化
 - **ARM64 NEON 图像解码（`STBI_NEON`）**：在 `src/render/compositor.cpp` 两处 `#define STB_IMAGE_IMPLEMENTATION`（GL 与无 GL stub）前为 ARM64/NEON 目标自动启用 `STBI_NEON`（支持 `STBI_NO_SIMD` 显式关闭），启用 `stb_image` NEON SIMD IDCT / YCbCr / 重采样路径。
 - **`GlyphAtlas` 逐比特精确快速描边与安全单页 LRU 淘汰**：用精确整数半弦与 1D 水平最大值链式滑窗实现的 `ComputeDiskBorder` 替代原嵌套圆盘描边循环（输出与原实现逐字节完全一致），并复用成员草稿缓冲消除未命中时的临时堆分配；图集扩展为最多 16 页懒分配池（支持 `Lookup(..., pinned_pages_mask)` / `PageBit` / `TouchPage`），`Compositor::SetText` 固定活跃图层与当前排版占用的页面，溢出时仅回收最冷未固定页并单页上传，全部固定时保留 `WasReset()` 全量重建兜底；新增合成 TrueType 字体全量 bit-exact 与 LRU 回归测试。
 - **BC7/DXT 并行块解码与零堆分配 E-mote 网格变形**：`Decode{Bc7,Dxt5,Dxt3,Dxt1}Blocks` 在大纹理（`bw * bh >= 256 && bh >= 2`）下按互不重叠块行并行解码（Apple 平台采用 libSystem GCD `dispatch_apply_f`，非 Apple 平台采用受控 `std::thread` 工作池并在 `CMakeLists.txt` / `cmake/artemis_runtimeConfig.cmake.in` 导出 `Threads::Threads`），杜绝跨线程未捕获异常并保证扫描线序确定性报错与逐比特一致输出；`EmoteMesh` / `EmoteScene::Render` 新增 `EmoteMeshScratch`、线程安全 `std::call_once` 拓扑/UV 缓存、1D 可分离三次 Bernstein 基与帧间图层容量复用（`const Evaluate` 保持无共享可变状态），补齐并发与 TSan 回归测试。
 - **`Compositor::image_cache_` 引用计数 GPU 纹理去重**：GL 模式下 `image_cache_` 改为持有引用计数 GL 纹理句柄（`shared_tex_refs_`）与 32×32 `AlphaGrid`（约 1 KB/图），上传 GPU 后立即释放未压缩 CPU RGBA 缓冲；全量审计 `glDeleteTextures` 与 `SetPixels` 写时隔离（不原地修改共享缓存纹理），`ResetScene` 保留缓存、`ReleaseGl` 统一释放，并补齐真实 CGL 与 ASan/UBSan 回归测试。
-- **GPU YUV420P 与 `*_m.ogv` 透明遮罩视频着色器快路径**：`VideoDecoder::ExportStagedYuv420p` 零拷贝导出 planar `Y/U/V`（及伴生 `mask_y` 亮度遮罩）与 BT.601/BT.709、Limited/Full 色彩元数据；`Compositor::SetYuvPixels` 使用兼容 Desktop GL 1.20 与 GLES2 1.00（`shader_compat.h`）的 `kYuvFs` 片段着色器在 GPU 端直接完成颜色矩阵转换与遮罩合成（支持非对齐行跨度与奇数尺寸），`VideoPlayer` 在非 YUV420P 或无 GL 环境下无缝回退 `ConvertStaged() + SetPixels()`；补齐真实 CGL 与解码器回归测试。
+- **GPU YUV420P 与 `*_m.ogv` 透明遮罩视频着色器快路径**：`VideoDecoder::ExportStagedYuv420p` 零拷贝导出 planar `Y/U/V`（及伴生 `mask_y` 亮度遮罩）与 BT.601/BT.709、Limited/Full 色彩元数据；`Compositor::SetYuvPixels` 使用兼容 Desktop GL 1.20 与 GLES2 1.00（`shader_compat.h`）的 `kYuvFs` 片段着色器在 GPU 端直接完成颜色矩阵转换与遮罩合成（支持非对齐行跨度与奇数尺寸），并在自定义着色器（如 `textureUser`）跨层引用视频层时按需惰性解析为完整 RGBA 纹理（常规播放保持零额外 FBO 开销）；`VideoPlayer` 在非 YUV420P 或无 GL 环境下无缝回退 `ConvertStaged() + SetPixels()`；补齐真实 CGL 与解码器回归测试。
 
 ---
 

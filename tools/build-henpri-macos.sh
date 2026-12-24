@@ -9,7 +9,7 @@ ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
 usage() {
     cat <<'USAGE'
-Usage: bash tools/build-henpri-macos.sh [--build-dir DIR] [--jobs N] [--deployment-target VER] [--with-cli]
+Usage: bash tools/build-henpri-macos.sh [--build-dir DIR] [--jobs N] [--deployment-target VER] [--ffmpeg-prefix DIR] [--with-cli]
 
 Backward-compatible wrapper around tools/build-macos.sh.
 The default output is <repository>/build-henpri/artemis-mac.

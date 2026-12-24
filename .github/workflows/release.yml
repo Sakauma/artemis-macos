@@ -27,10 +27,10 @@ jobs:
     name: Build & package artemis-macos toolkit (arm64)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install build dependencies
-        run: brew install pkgconf ffmpeg
+        run: brew install pkgconf
 
       - name: Resolve release metadata
         id: meta
@@ -70,13 +70,33 @@ jobs:
             printf 'archive=artemis-macos-%s-macos-arm64.tar.gz\n' "$TAG"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build Apple Silicon runtime and CLI
+      - name: Cache minimal LGPL FFmpeg prefix
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/artemis-ffmpeg-${{ steps.meta.outputs.deploy }}
+          key: minimal-ffmpeg-arm64-deploy-${{ steps.meta.outputs.deploy }}-${{ hashFiles('tools/build-minimal-ffmpeg-macos.sh') }}
+
+      - name: Build minimal LGPL FFmpeg (macOS >= ${{ steps.meta.outputs.deploy }})
         env:
           DEPLOY: ${{ steps.meta.outputs.deploy }}
+          FFMPEG_STAGE: ${{ runner.temp }}/artemis-ffmpeg-${{ steps.meta.outputs.deploy }}
         shell: bash
         run: |
           set -euo pipefail
-          bash tools/build-macos.sh --with-cli --deployment-target "$DEPLOY"
+          bash tools/build-minimal-ffmpeg-macos.sh \
+            --prefix "$FFMPEG_STAGE" \
+            --deployment-target "$DEPLOY"
+
+      - name: Build Apple Silicon runtime and CLI
+        env:
+          DEPLOY: ${{ steps.meta.outputs.deploy }}
+          FFMPEG_STAGE: ${{ runner.temp }}/artemis-ffmpeg-${{ steps.meta.outputs.deploy }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/build-macos.sh --with-cli \
+            --deployment-target "$DEPLOY" \
+            --ffmpeg-prefix "$FFMPEG_STAGE"
           lipo build-macos/artemis-mac -verify_arch arm64
           lipo build-macos/artc -verify_arch arm64
           otool -l build-macos/artemis-mac | grep -A 5 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX'
@@ -84,13 +104,10 @@ jobs:
       - name: Run synthetic regression checks
         env:
           DEPLOY: ${{ steps.meta.outputs.deploy }}
+          FFMPEG_STAGE: ${{ runner.temp }}/artemis-ffmpeg-${{ steps.meta.outputs.deploy }}
         shell: bash
         run: |
           set -euo pipefail
-          FFMPEG_PREFIX=$(brew --prefix ffmpeg 2>/dev/null || true)
-          if [ -n "$FFMPEG_PREFIX" ] && [ -d "$FFMPEG_PREFIX/lib/pkgconfig" ]; then
-            export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-          fi
           cmake -S . -B build-release-test \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOY" \
@@ -98,7 +115,8 @@ jobs:
             -DARTC_BUILD_MAC_HOST=OFF \
             -DARTC_AUDIO_BACKEND=APPLE \
             -DARTC_ENABLE_FFMPEG=ON \
-            -DARTC_REQUIRE_FFMPEG=ON
+            -DARTC_REQUIRE_FFMPEG=ON \
+            -DARTC_FFMPEG_ROOT="$FFMPEG_STAGE"
           cmake --build build-release-test --parallel 3
           ctest --test-dir build-release-test --output-on-failure
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_emote_validation.py -v
@@ -106,6 +124,7 @@ jobs:
       - name: Assemble clean toolkit archive (zero game assets)
         env:
           TAG: ${{ steps.meta.outputs.tag }}
+          DEPLOY: ${{ steps.meta.outputs.deploy }}
           ARCHIVE: ${{ steps.meta.outputs.archive }}
         shell: bash
         run: |
@@ -125,6 +144,24 @@ jobs:
             --bundle-standalone "$STAGE"
           "$STAGE/bin/artemis-mac" --help >/dev/null 2>&1
           "$STAGE/bin/artc" --version
+          # Assert the bundled release Mach-Os honor the requested deployment target
+          # (never silently inflated by runner Homebrew bottle minos).
+          PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$DEPLOY" <<'PY'
+          import importlib.util, pathlib, sys
+          stage = pathlib.Path(sys.argv[1])
+          deploy = sys.argv[2]
+          spec = importlib.util.spec_from_file_location("packager", "tools/artemis-pack-macos.py")
+          mod = importlib.util.module_from_spec(spec)
+          sys.modules["packager"] = mod
+          spec.loader.exec_module(mod)
+          machos = sorted(p for d in ("bin", "lib") if (stage / d).is_dir()
+                          for p in (stage / d).iterdir() if p.is_file() and mod.is_macho_file(p))
+          assert len(machos) >= 7, f"expected bin/* + 5 LGPL FFmpeg dylibs, got {[m.name for m in machos]}"
+          ver, src = mod.compute_min_macos_version(machos)
+          print(f"[verify] stage Mach-O count={len(machos)} highest_minos={ver} (target={deploy})")
+          if mod.parse_macos_version(ver) > mod.parse_macos_version(deploy):
+              raise SystemExit(f"ERROR: Mach-O minos {ver} ({src}) exceeds deployment target {deploy}")
+          PY
 
           for f in \
             artemis-pack-macos.py \
@@ -134,10 +171,14 @@ jobs:
             henpri_save_converter.py \
             build-macos.sh \
             build-henpri-macos.sh \
+            build-minimal-ffmpeg-macos.sh \
             README-save-converter.md; do
             cp "tools/$f" "$STAGE/tools/$f"
           done
-          chmod 0755 "$STAGE/tools/build-macos.sh" "$STAGE/tools/build-henpri-macos.sh"
+          chmod 0755 \
+            "$STAGE/tools/build-macos.sh" \
+            "$STAGE/tools/build-henpri-macos.sh" \
+            "$STAGE/tools/build-minimal-ffmpeg-macos.sh"
 
           for f in macos.md porting-guide.md releasing.md; do
             cp "docs/$f" "$STAGE/docs/$f"
@@ -159,7 +200,7 @@ jobs:
           cat dist/SHA256SUMS.txt
 
       - name: Upload toolkit artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: artemis-macos-${{ steps.meta.outputs.tag }}-macos-arm64
           path: |

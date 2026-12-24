@@ -1662,6 +1662,65 @@ Load command 9
                 packager.parse_macho_load_commands = orig_parse
                 packager.shutil.which = orig_which
 
+    def test_minimal_ffmpeg_builder_cli_and_stamp_cache(self) -> None:
+        script = TOOLS_DIR / "build-minimal-ffmpeg-macos.sh"
+        self.assertTrue(script.is_file())
+        hlp = subprocess.run(
+            ["bash", str(script), "--help"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("--deployment-target", hlp.stdout)
+        self.assertIn("--prefix", hlp.stdout)
+
+        for bad_ver in ("10.15", "012.0", "abc", "12..0", "12.0.0.1"):
+            bad = subprocess.run(
+                ["bash", str(script), "--deployment-target", bad_ver],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0, f"expected rejection for {bad_ver}")
+            self.assertIn("--deployment-target", bad.stderr)
+
+        # Verify build-macos.sh exposes --ffmpeg-prefix in --help and rejects missing prefixes.
+        bm_help = subprocess.run(
+            ["bash", str(TOOLS_DIR / "build-macos.sh"), "--help"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("--ffmpeg-prefix", bm_help.stdout)
+
+        if sys.platform == "darwin" and os.uname().machine == "arm64":
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                missing = subprocess.run(
+                    ["bash", str(TOOLS_DIR / "build-macos.sh"), "--ffmpeg-prefix", str(p / "nope")],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(missing.returncode, 0)
+                self.assertIn("--ffmpeg-prefix", missing.stderr)
+
+                # Valid stamp + synthetic headers/libs short-circuits cleanly without network access.
+                prefix = p / "ff-cache"
+                (prefix / "include" / "libavformat").mkdir(parents=True)
+                (prefix / "lib").mkdir(parents=True)
+                (prefix / "include" / "libavformat" / "avformat.h").write_text("/* stub */\n")
+                for lib in ("avformat", "avcodec", "avutil", "swresample", "swscale"):
+                    (prefix / "lib" / f"lib{lib}.dylib").write_bytes(b"\xcf\xfa\xed\xfe")
+                (prefix / ".artemis-ffmpeg-stamp").write_text(
+                    "ffmpeg=7.1.1;arch=arm64;deploy=12.0;profile=lgpl-artemis-v1\n"
+                )
+                cached = subprocess.run(
+                    ["bash", str(script), "--prefix", str(prefix), "--deployment-target", "12.0"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("already up to date", cached.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

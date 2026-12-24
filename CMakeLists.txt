@@ -81,9 +81,39 @@ target_link_libraries(artemis_deps INTERFACE lua51 ZLIB::ZLIB Threads::Threads)
 # compiles to a stub otherwise.
 option(ARTC_ENABLE_FFMPEG "Decode Artemis movies with FFmpeg" ON)
 option(ARTC_REQUIRE_FFMPEG "Fail configuration unless movie decoding is enabled" OFF)
+set(ARTC_FFMPEG_ROOT "" CACHE PATH "Optional explicit FFmpeg installation prefix")
 set(_artc_ffmpeg_enabled OFF)
 if(ARTC_ENABLE_FFMPEG)
-    if(FFMPEG_FOUND)
+    if(ARTC_FFMPEG_ROOT)
+        find_path(_artc_explicit_ff_inc libavformat/avformat.h
+            PATHS "${ARTC_FFMPEG_ROOT}"
+            PATH_SUFFIXES include
+            NO_DEFAULT_PATH)
+        set(_artc_explicit_ff_libs "")
+        set(_artc_explicit_ff_ok ON)
+        foreach(_lib avformat avcodec avutil swresample swscale)
+            unset(_artc_explicit_ff_${_lib} CACHE)
+            find_library(_artc_explicit_ff_${_lib} NAMES ${_lib}
+                PATHS "${ARTC_FFMPEG_ROOT}"
+                PATH_SUFFIXES lib
+                NO_DEFAULT_PATH)
+            if(_artc_explicit_ff_${_lib})
+                list(APPEND _artc_explicit_ff_libs "${_artc_explicit_ff_${_lib}}")
+            else()
+                set(_artc_explicit_ff_ok OFF)
+            endif()
+        endforeach()
+        if(NOT _artc_explicit_ff_inc OR NOT _artc_explicit_ff_ok)
+            message(FATAL_ERROR
+                "ARTC_FFMPEG_ROOT='${ARTC_FFMPEG_ROOT}' does not contain a complete "
+                "FFmpeg installation (avformat/avcodec/avutil/swresample/swscale).")
+        endif()
+        target_include_directories(artemis_deps INTERFACE
+            $<BUILD_INTERFACE:${_artc_explicit_ff_inc}>)
+        target_link_libraries(artemis_deps INTERFACE ${_artc_explicit_ff_libs})
+        target_compile_definitions(artemis_deps INTERFACE ARTC_HAS_FFMPEG=1)
+        set(_artc_ffmpeg_enabled ON)
+    elseif(FFMPEG_FOUND)
         target_include_directories(artemis_deps INTERFACE $<BUILD_INTERFACE:${FFMPEG_INCLUDE_DIRS}>)
         target_link_libraries(artemis_deps INTERFACE ${FFMPEG_LIBRARIES})
         target_compile_definitions(artemis_deps INTERFACE ARTC_HAS_FFMPEG=1)
