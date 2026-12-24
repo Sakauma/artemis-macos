@@ -18,10 +18,23 @@ std::array<float, 4> CubicBasis(float value, bool clamp_domain) {
     return std::array<float, 4>{inv * inv * inv, 3 * inv * inv * x, 3 * inv * x * x, x * x * x};
 }
 
-std::pair<float, float> BezierPatch(const std::vector<float> &p, float u, float v,
-                                  bool clamp_domain = true) {
-    const auto bx = CubicBasis(u, clamp_domain);
-    const auto by = CubicBasis(v, clamp_domain);
+// Shared 4x4 cubic Bernstein evaluation from precomputed 1D basis vectors.
+// Kept out-of-line/non-cloned so single-point SampleMeshPatch and grid-sampling
+// BuildDeformedGrid / BuildWarpedMesh always execute the exact same FP
+// instruction sequence (no divergent FMA contraction or outer-loop vectorization
+// rounding differences under GCC/Clang -O3).
+#if defined(__GNUC__) && !defined(__clang__)
+#if defined(__has_attribute) && __has_attribute(noipa)
+__attribute__((noipa))
+#else
+__attribute__((noinline, noclone))
+#endif
+#elif defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+std::pair<float, float> EvalBezierBasis(const float *p, const float *bx, const float *by) {
     float rx = 0, ry = 0;
     for (int y = 0; y < 4; ++y) {
         for (int x = 0; x < 4; ++x) {
@@ -32,6 +45,13 @@ std::pair<float, float> BezierPatch(const std::vector<float> &p, float u, float 
         }
     }
     return {rx, ry};
+}
+
+std::pair<float, float> BezierPatch(const std::vector<float> &p, float u, float v,
+                                  bool clamp_domain = true) {
+    const auto bx = CubicBasis(u, clamp_domain);
+    const auto by = CubicBasis(v, clamp_domain);
+    return EvalBezierBasis(p.data(), bx.data(), by.data());
 }
 
 struct CachedTopology {
@@ -98,22 +118,15 @@ void SampleDeformedGridVertices(const std::vector<float> &points, int side, int 
             basis_ptr[off + 2] = b[2];
             basis_ptr[off + 3] = b[3];
         }
+        const float *p = points.data();
         float *dst = out_xy;
         for (int j = 0; j < side_out; ++j) {
             const float *by = basis_ptr + static_cast<size_t>(j) * 4;
             for (int i = 0; i < side_out; ++i) {
                 const float *bx = basis_ptr + static_cast<size_t>(i) * 4;
-                float rx = 0, ry = 0;
-                for (int y = 0; y < 4; ++y) {
-                    for (int x = 0; x < 4; ++x) {
-                        const float w = bx[x] * by[y];
-                        const size_t index = static_cast<size_t>((y * 4 + x) * 2);
-                        rx += points[index] * w;
-                        ry += points[index + 1] * w;
-                    }
-                }
-                *dst++ = rx;
-                *dst++ = ry;
+                const auto r = EvalBezierBasis(p, bx, by);
+                *dst++ = r.first;
+                *dst++ = r.second;
             }
         }
         return;
