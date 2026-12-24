@@ -67,13 +67,15 @@ if(ANDROID)
     target_compile_options(lua51 PRIVATE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 endif()
 
-# ---- shared dependencies (lua, zlib, optional FFmpeg) ----
+# ---- shared dependencies (lua, zlib, threads, optional FFmpeg) ----
 find_package(ZLIB REQUIRED)
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
 add_library(artemis_deps INTERFACE)
 target_include_directories(artemis_deps INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/artemis-runtime>)
-target_link_libraries(artemis_deps INTERFACE lua51 ZLIB::ZLIB)
+target_link_libraries(artemis_deps INTERFACE lua51 ZLIB::ZLIB Threads::Threads)
 
 # Movie playback uses FFmpeg when the host provides it; the video decoder
 # compiles to a stub otherwise.

@@ -354,6 +354,26 @@ double Coordinate(const Frame& f,size_t axis) {
     };
     const double left=read(*f.left);return f.ratio>0?left+(read(*f.right)-left)*f.ratio:left;
 }
+void ResetLayerForReuse(EmoteSceneLayer& out) {
+    out.key.clear();
+    out.source.clear();
+    out.icon.clear();
+    out.label.clear();
+    out.blend.clear();
+    out.masks.clear();
+    out.abs_m11=1;out.abs_m12=0;out.abs_m21=0;out.abs_m22=1;out.abs_tx=0;out.abs_ty=0;
+    out.st_rot=0;out.st_sx=1;out.st_sy=1;out.st_shx=0;out.st_shy=0;
+    out.st_fx=false;out.st_fy=false;
+    out.abs_opa=1;
+    out.effective_z=0;
+    out.transform_order.clear();
+    out.deformers.clear();
+    out.shape=EmoteSceneLayer::Shape::None;
+    out.color=0;
+    out.x=0;out.y=0;out.angle=0;out.scale_x=1;out.scale_y=1;out.opacity=1;out.origin_x=0;out.origin_y=0;
+    out.visible=true;
+    out.mesh.clear();
+}
 struct Evaluator {
     const EmoteModel& model;
     const std::map<std::string,double>& variables;
@@ -366,14 +386,26 @@ struct Evaluator {
     // Nodes whose combine was abandoned by this evaluation's exact checks.
     std::set<const PsbValue*> runtime_fallbacks;
     int mesh_side=kEmoteMeshSide;
+    EmoteMeshScratch* mesh_scratch=nullptr;
+    std::vector<float>* patch_scratch=nullptr;
+    std::vector<EmoteSceneLayer>* recycle_layers=nullptr;
+    size_t recycle_cursor=0;
+    EmoteMeshScratch local_mesh_scratch;
+    std::vector<float> local_patch_scratch;
     Evaluator(const EmoteModel& m,const std::map<std::string,double>& v,
               const std::set<std::string>& r,
               const std::map<const PsbValue*,EmoteMeshCombinator>& c,
               const std::map<std::pair<std::string,std::string>,EmoteImage>& i,
               const std::set<const PsbValue*>& disabled,int side,
-              std::vector<EmoteSceneLayer>& out_layers)
+              std::vector<EmoteSceneLayer>& out_layers,
+              EmoteMeshScratch* mesh_buf=nullptr,
+              std::vector<float>* patch_buf=nullptr,
+              std::vector<EmoteSceneLayer>* recycle_buf=nullptr)
         :model(m),variables(v),removed(r),combinators(c),images(i),
-         combine_disabled(disabled),mesh_side(side),layers(out_layers) {}
+         combine_disabled(disabled),mesh_side(side),
+         mesh_scratch(mesh_buf?mesh_buf:&local_mesh_scratch),
+         patch_scratch(patch_buf?patch_buf:&local_patch_scratch),
+         recycle_layers(recycle_buf),layers(out_layers) {}
     size_t output_bytes=0;
     void Charge(size_t bytes) {
         if(bytes>kEmoteSceneOutputBytes-output_bytes)
@@ -552,7 +584,12 @@ struct Evaluator {
             // Keep byte-budget parity with OutputPreflight without eagerly
             // allocating 4096 slots every frame (layers reuses scratch capacity).
             if(layers.empty()) {Charge(4096*sizeof(EmoteSceneLayer));if(layers.capacity()<64)layers.reserve(64);}
-            EmoteSceneLayer out;out.key=Child(parent,i);
+            EmoteSceneLayer out;
+            if(recycle_layers && recycle_cursor<recycle_layers->size()) {
+                out=std::move((*recycle_layers)[recycle_cursor++]);
+                ResetLayerForReuse(out);
+            }
+            out.key=Child(parent,i);
             out.label=node.At("label").string;
             size_t mask_bytes=masks.size()*sizeof(std::string);
             for(const auto& mask:masks)mask_bytes+=mask.size();
@@ -642,7 +679,9 @@ struct Evaluator {
                 // scope. Null/empty bp never hides a cached combinator.
                 enum class PatchKind { None, FrameBp, CombinatorGrid };
                 PatchKind patch_kind=PatchKind::None;
-                std::vector<float> patch;
+                // Reused across nodes/frames: dead before recursive Nodes/Motion calls.
+                std::vector<float>& patch=*patch_scratch;
+                patch.clear();
                 std::vector<double> scope_points;
                 int patch_side=0;
                 const bool publishes_scope=Num(node.At("meshTransform"))==1 &&
@@ -821,7 +860,7 @@ struct Evaluator {
                     Charge(size_t(mesh_side-1)*(mesh_side-1)*24*sizeof(float)+
                            size_t(mesh_side)*mesh_side*2*sizeof(float)+
                            size_t(mesh_side-1)*(mesh_side-1)*6*sizeof(uint32_t));
-                    if(!BuildWarpedMesh(patch,patch_side,mesh_side,&out.mesh))
+                    if(!BuildWarpedMesh(patch,patch_side,mesh_side,&out.mesh,mesh_scratch))
                         throw std::runtime_error("invalid E-mote mesh patch");
                     for(float value:out.mesh)if(!std::isfinite(value))
                         throw std::runtime_error("nonfinite E-mote warped mesh");
@@ -902,9 +941,10 @@ struct Evaluator {
                 Nodes(node.At("children"),motion,placed_key,frame,depth+1,chara,motion_name);
             } else {
                 if(layers.size()>=4096)throw std::runtime_error("too many E-mote scene layers");
-                layers.push_back(out);
+                const std::string placed_key=out.key;
+                layers.push_back(std::move(out));
                 structure.push_back(&own_structure);
-                Nodes(node.At("children"),motion,out.key,frame,depth+1,chara,motion_name);
+                Nodes(node.At("children"),motion,placed_key,frame,depth+1,chara,motion_name);
             }
             masks=parent_masks;
             acc=parent_acc;
@@ -1440,13 +1480,25 @@ EmoteUnsupportedFeatures EmoteScene::UnsupportedFeatures() const {
 }
 bool EmoteScene::EvaluateInto(double frame,const std::map<std::string,double>& variables,
                               std::vector<EmoteSceneLayer>& output,std::string& error,
-                              int mesh_side) const {
+                              int mesh_side,EmoteMeshScratch* mesh_scratch,
+                              std::vector<float>* patch_scratch,
+                              std::vector<EmoteSceneLayer>* recycle_layers) const {
+    struct RecycleGuard {
+        std::vector<EmoteSceneLayer>* buf=nullptr;
+        ~RecycleGuard(){if(buf)buf->clear();}
+    } recycle_guard{recycle_layers};
     try {
         if(!model_ || !std::isfinite(frame) || frame<0 || frame>1e9)throw std::runtime_error("invalid E-mote scene time");
         mesh_side=std::clamp(mesh_side,2,32);
         const auto& base=model_->Document().root.At("metadata").At("base");
-        output.clear();
-        Evaluator evaluate{*model_,variables,removed_,combinators_,images_,combine_disabled_,mesh_side,output};
+        if(recycle_layers) {
+            recycle_layers->swap(output);
+            output.clear();
+        } else {
+            output.clear();
+        }
+        Evaluator evaluate{*model_,variables,removed_,combinators_,images_,combine_disabled_,
+                           mesh_side,output,mesh_scratch,patch_scratch,recycle_layers};
         evaluate.Motion(base.At("chara").string,base.At("motion").string,"",frame,0);
         error.clear();
         if(!evaluate.runtime_fallbacks.empty()) {
@@ -1495,7 +1547,8 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
     // submit fewer vertices (scripts use it as a per-device performance knob).
     const int mesh_side=std::clamp(
         int(std::lround(kEmoteMeshSide*std::clamp(mesh_division,0.05,1.0))),2,kEmoteMeshSide);
-    if(!EvaluateInto(frame,variables,eval_scratch_,error,mesh_side))return false;
+    if(!EvaluateInto(frame,variables,eval_scratch_,error,mesh_side,
+                     &mesh_build_scratch_,&patch_scratch_,&recycle_scratch_))return false;
     const char* hidden_icons=getenv("ARTC_EMOTE_HIDE");
     const char* pixel_probe=getenv("ARTC_EMOTE_PIXEL");
     const std::string hidden_str=hidden_icons?std::string(hidden_icons):std::string();
@@ -1664,15 +1717,27 @@ bool EmoteScene::Render(Compositor& c,const std::string& id,double frame,
                     for(size_t i=0;i+3<l.mesh.size();i+=4)
                         push(l.mesh[i],l.mesh[i+1],l.mesh[i+2],l.mesh[i+3]);
                 } else {
-                    auto grid_vertex=[&](int gx,int gy) {
-                        const double u=double(gx)/double(SIDE-1),v=double(gy)/double(SIDE-1);
-                        push(u,v,u,v);
-                    };
-                    for(int gy=0;gy<SIDE-1;++gy)
-                        for(int gx=0;gx<SIDE-1;++gx) {
-                            grid_vertex(gx,gy);grid_vertex(gx+1,gy);grid_vertex(gx,gy+1);
-                            grid_vertex(gx+1,gy);grid_vertex(gx+1,gy+1);grid_vertex(gx,gy+1);
+                    // Sample the shared SIDE*SIDE deformed grid vertices once on
+                    // the stack and emit triangles via the cached topology table.
+                    float grid_xyuv[SIDE*SIDE*4];
+                    for(int gy=0;gy<SIDE;++gy) {
+                        const double v=double(gy)/double(SIDE-1);
+                        for(int gx=0;gx<SIDE;++gx) {
+                            const double u=double(gx)/double(SIDE-1);
+                            double x=0,y=0;warped(u,v,&x,&y);
+                            float* slot=grid_xyuv+(gy*SIDE+gx)*4;
+                            slot[0]=float(x);slot[1]=float(y);
+                            slot[2]=float(u);slot[3]=float(v);
                         }
+                    }
+                    const auto& indices=CachedDeformedGridIndices(SIDE);
+                    verts.resize(indices.size()*4);
+                    float* dst=verts.data();
+                    for(uint32_t vi:indices) {
+                        const float* src_v=grid_xyuv+size_t(vi)*4;
+                        dst[0]=src_v[0];dst[1]=src_v[1];dst[2]=src_v[2];dst[3]=src_v[3];
+                        dst+=4;
+                    }
                 }
                 c.SetLayerMesh(part,verts);
             } else if(!l.mesh.empty()) {
@@ -1954,5 +2019,12 @@ void EmoteScene::Remove(Compositor& c,const std::string& id) {
     installed_layers_.clear();installed_.clear();installed_hits_.clear();installed_hit_owner_.clear();
     last_render_valid_=false;
     last_rendered_layers_.clear();
+    eval_scratch_.clear();
+    recycle_scratch_.clear();
+    patch_scratch_.clear();
+    mesh_scratch_.clear();
+    mesh_build_scratch_.xy.clear();
+    mesh_build_scratch_.indices.clear();
+    mesh_build_scratch_.basis.clear();
 }
 }

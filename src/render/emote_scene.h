@@ -118,7 +118,9 @@ public:
 private:
     bool EvaluateInto(double frame,const std::map<std::string,double>& variables,
                       std::vector<EmoteSceneLayer>& output,std::string& error,
-                      int mesh_side) const;
+                      int mesh_side,EmoteMeshScratch* mesh_scratch=nullptr,
+                      std::vector<float>* patch_scratch=nullptr,
+                      std::vector<EmoteSceneLayer>* recycle_layers=nullptr) const;
     std::shared_ptr<const EmoteModel> model_;
     // True document node identity, NOT labels or attachment instance keys.
     // Written only by Load; Evaluate calls the typed combinator API only.
@@ -136,11 +138,16 @@ private:
     // Owner-scoped stage-mask keys currently held in the compositor.
     std::set<std::string> mask_keys_;
     // Reusable per-frame scratch buffers (avoid 4096-slot & per-part churn).
+    // Only mutated by non-const Render() / Remove(); const Evaluate() uses
+    // stack-local scratch so concurrent const evaluations remain thread-safe.
     std::vector<EmoteSceneLayer> eval_scratch_;
+    std::vector<EmoteSceneLayer> recycle_scratch_;
     std::vector<EmoteSceneLayer> last_rendered_layers_;
     std::vector<int> draw_order_scratch_;
     std::vector<size_t> pending_order_scratch_;
     std::vector<float> mesh_scratch_;
+    EmoteMeshScratch mesh_build_scratch_;
+    std::vector<float> patch_scratch_;
     // Last committed render state for Level-2 redraw gating.
     bool last_render_valid_=false;
     const Compositor* last_render_compositor_=nullptr;

@@ -10,6 +10,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -432,6 +433,213 @@ void TestBernsteinExtrapolation() {
           overflow[0] == 99 && overflow[1] == 98, "finite control extrapolation overflow preserves output");
 }
 
+bool BitExactFloats(const std::vector<float> &a, const std::vector<float> &b) {
+    if (a.size() != b.size()) return false;
+    return a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+std::vector<float> DeformedPatch(int side, float phase) {
+    auto pts = Identity(side);
+    for (int j = 0; j < side; ++j) {
+        for (int i = 0; i < side; ++i) {
+            const size_t idx = static_cast<size_t>((j * side + i) * 2);
+            const float fx = static_cast<float>(i + 1) * 0.37f + phase;
+            const float fy = static_cast<float>(j + 1) * 0.53f - phase * 0.7f;
+            pts[idx] += 0.19f * std::sin(fx) - 0.07f * std::cos(fy);
+            pts[idx + 1] += 0.23f * std::cos(fx * 0.8f) + 0.11f * std::sin(fy);
+        }
+    }
+    return pts;
+}
+
+void TestScratchOverloadsBitExactAndZeroAlloc() {
+    // 1. Cached topology table bounds and exact index parity.
+    Check(artc::CachedDeformedGridIndices(0).empty(), "cached topology empty for side_out=0");
+    Check(artc::CachedDeformedGridIndices(1).empty(), "cached topology empty for side_out=1");
+    Check(artc::CachedDeformedGridIndices(artc::kEmoteMeshCachedTopologyMaxSide + 1).empty(),
+          "cached topology empty above max cached side");
+    for (int side_out : {2, 3, 4, artc::kEmoteMeshSide, 16, artc::kEmoteMeshCachedTopologyMaxSide}) {
+        const auto &cached = artc::CachedDeformedGridIndices(side_out);
+        const auto patch = DeformedPatch(4, 0.2f * static_cast<float>(side_out));
+        std::vector<float> xy;
+        std::vector<uint32_t> indices;
+        Check(artc::BuildDeformedGrid(patch, 4, side_out, &xy, &indices), "grid build for cache check");
+        Check(cached == indices, "cached topology matches BuildDeformedGrid for side_out=" + std::to_string(side_out));
+    }
+
+    // 2. Repeated varied calls reusing a single EmoteMeshScratch and reused output
+    // vectors across varying patch sides (2,3,4,5) and growing/shrinking side_out
+    // (including > kEmoteMeshCachedTopologyMaxSide) with zero stale carryover.
+    artc::EmoteMeshScratch scratch;
+    std::vector<float> reused_xy(1024, 999.0f);
+    std::vector<uint32_t> reused_indices(2048, 777777u);
+    std::vector<float> reused_xyuv(4096, -888.0f);
+
+    const std::vector<std::pair<int, int>> cases = {
+        {4, 36}, {3, 16}, {4, 8}, {2, 2}, {5, 32}, {4, 5}, {3, 40}, {4, 3}, {2, 9}, {4, 8},
+    };
+    for (size_t c = 0; c < cases.size(); ++c) {
+        const int patch_side = cases[c].first;
+        const int side_out = cases[c].second;
+        const auto patch = DeformedPatch(patch_side, 0.41f * static_cast<float>(c + 1));
+
+        std::vector<float> ref_xy;
+        std::vector<uint32_t> ref_indices;
+        std::vector<float> ref_xyuv;
+        Check(artc::BuildDeformedGrid(patch, patch_side, side_out, &ref_xy, &ref_indices),
+              "ref BuildDeformedGrid case " + std::to_string(c));
+        Check(artc::BuildWarpedMesh(patch, patch_side, side_out, &ref_xyuv),
+              "ref BuildWarpedMesh case " + std::to_string(c));
+
+        // Independent ground-truth comparison directly via SampleMeshPatch to ensure
+        // cached topology + basis precomputation remain bit-for-bit exact.
+        std::vector<float> gt_xy;
+        std::vector<uint32_t> gt_indices;
+        gt_xy.reserve(static_cast<size_t>(side_out) * static_cast<size_t>(side_out) * 2);
+        for (int j = 0; j < side_out; ++j) {
+            for (int i = 0; i < side_out; ++i) {
+                const float u = static_cast<float>(i) / (side_out - 1);
+                const float v = static_cast<float>(j) / (side_out - 1);
+                float xy[2] = {0.0f, 0.0f};
+                Check(artc::SampleMeshPatch(patch, patch_side, u, v, xy), "gt SampleMeshPatch");
+                gt_xy.push_back(xy[0]);
+                gt_xy.push_back(xy[1]);
+            }
+        }
+        gt_indices.reserve(static_cast<size_t>(side_out - 1) * static_cast<size_t>(side_out - 1) * 6);
+        for (int j = 0; j < side_out - 1; ++j) {
+            for (int i = 0; i < side_out - 1; ++i) {
+                const uint32_t a = static_cast<uint32_t>(j * side_out + i);
+                const uint32_t b = a + 1;
+                const uint32_t c_idx = a + static_cast<uint32_t>(side_out);
+                const uint32_t d = c_idx + 1;
+                for (uint32_t v : {a, b, c_idx, b, d, c_idx}) gt_indices.push_back(v);
+            }
+        }
+        std::vector<float> gt_xyuv;
+        gt_xyuv.reserve(gt_indices.size() * 4);
+        for (uint32_t v : gt_indices) {
+            const int i = static_cast<int>(v % side_out);
+            const int j = static_cast<int>(v / side_out);
+            gt_xyuv.push_back(gt_xy[static_cast<size_t>(v) * 2]);
+            gt_xyuv.push_back(gt_xy[static_cast<size_t>(v) * 2 + 1]);
+            gt_xyuv.push_back(static_cast<float>(i) / (side_out - 1));
+            gt_xyuv.push_back(static_cast<float>(j) / (side_out - 1));
+        }
+        Check(BitExactFloats(ref_xy, gt_xy) && ref_indices == gt_indices &&
+                  BitExactFloats(ref_xyuv, gt_xyuv),
+              "ground-truth SampleMeshPatch bit-exact case " + std::to_string(c));
+
+        Check(artc::BuildDeformedGrid(patch, patch_side, side_out, &reused_xy, &reused_indices, &scratch),
+              "scratch BuildDeformedGrid case " + std::to_string(c));
+        Check(BitExactFloats(reused_xy, ref_xy) && reused_indices == ref_indices,
+              "scratch BuildDeformedGrid bit-exact case " + std::to_string(c));
+
+        Check(artc::BuildWarpedMesh(patch, patch_side, side_out, &reused_xyuv, &scratch),
+              "scratch BuildWarpedMesh case " + std::to_string(c));
+        Check(BitExactFloats(reused_xyuv, ref_xyuv),
+              "scratch BuildWarpedMesh bit-exact case " + std::to_string(c));
+
+        // Verify nullptr scratch fallback is also bit-exact.
+        std::vector<float> null_xyuv;
+        Check(artc::BuildWarpedMesh(patch, patch_side, side_out, &null_xyuv, nullptr) &&
+                  BitExactFloats(null_xyuv, ref_xyuv),
+              "null-scratch BuildWarpedMesh bit-exact case " + std::to_string(c));
+    }
+
+    // 3. Zero-reallocation stability after capacity warmup across repeated frames.
+    {
+        artc::EmoteMeshScratch frame_scratch;
+        std::vector<float> xy_buf;
+        std::vector<uint32_t> idx_buf;
+        std::vector<float> xyuv_buf;
+        const auto warm = DeformedPatch(4, 0.1f);
+        Check(artc::BuildDeformedGrid(warm, 4, 16, &xy_buf, &idx_buf, &frame_scratch), "warmup grid");
+        Check(artc::BuildWarpedMesh(warm, 4, 16, &xyuv_buf, &frame_scratch), "warmup warp");
+        const float *xy_ptr = xy_buf.data();
+        const uint32_t *idx_ptr = idx_buf.data();
+        const float *xyuv_ptr = xyuv_buf.data();
+        const float *scratch_xy_ptr = frame_scratch.xy.data();
+        const size_t xy_cap = xy_buf.capacity();
+        const size_t idx_cap = idx_buf.capacity();
+        const size_t xyuv_cap = xyuv_buf.capacity();
+        const size_t scratch_xy_cap = frame_scratch.xy.capacity();
+
+        for (int frame = 0; frame < 60; ++frame) {
+            const int patch_side = (frame % 3 == 0) ? 4 : ((frame % 3 == 1) ? 3 : 2);
+            const int side_out = (frame % 4 == 0) ? 16 : ((frame % 4 == 1) ? 8 : ((frame % 4 == 2) ? 4 : 2));
+            const auto patch = DeformedPatch(patch_side, 0.17f * static_cast<float>(frame));
+            Check(artc::BuildDeformedGrid(patch, patch_side, side_out, &xy_buf, &idx_buf, &frame_scratch),
+                  "steady grid frame");
+            Check(artc::BuildWarpedMesh(patch, patch_side, side_out, &xyuv_buf, &frame_scratch),
+                  "steady warp frame");
+        }
+        Check(xy_buf.data() == xy_ptr && xy_buf.capacity() == xy_cap, "no xy_buf reallocation");
+        Check(idx_buf.data() == idx_ptr && idx_buf.capacity() == idx_cap, "no idx_buf reallocation");
+        Check(xyuv_buf.data() == xyuv_ptr && xyuv_buf.capacity() == xyuv_cap, "no xyuv_buf reallocation");
+        Check(frame_scratch.xy.data() == scratch_xy_ptr && frame_scratch.xy.capacity() == scratch_xy_cap,
+              "no scratch.xy reallocation");
+    }
+
+    // 4. Error-path transactional parity and aliasing safety.
+    {
+        const auto valid = DeformedPatch(4, 1.0f);
+        std::vector<float> sentinel = {1.25f, 2.5f, 3.75f, 4.0f};
+        std::vector<float> out_orig = sentinel, out_scratch = sentinel;
+        Check(!artc::BuildWarpedMesh({0.0f, 1.0f, 2.0f}, 4, 8, &out_orig) && out_orig == sentinel,
+              "orig BuildWarpedMesh preserves output on invalid patch");
+        Check(!artc::BuildWarpedMesh({0.0f, 1.0f, 2.0f}, 4, 8, &out_scratch, &scratch) &&
+                  out_scratch == sentinel,
+              "scratch BuildWarpedMesh preserves output on invalid patch");
+        Check(!artc::BuildWarpedMesh(valid, 4, 1, &out_scratch, &scratch) && out_scratch == sentinel,
+              "scratch BuildWarpedMesh preserves output on side_out < 2");
+        Check(!artc::BuildWarpedMesh(valid, 3, 8, &out_scratch, &scratch) && out_scratch == sentinel,
+              "scratch BuildWarpedMesh preserves output on mismatched side");
+
+        // Aliasing &scratch.xy into BuildDeformedGrid and BuildWarpedMesh must not corrupt output.
+        artc::EmoteMeshScratch alias_scratch;
+        std::vector<float> ref_xy, ref_xyuv;
+        std::vector<uint32_t> ref_indices;
+        Check(artc::BuildDeformedGrid(valid, 4, 8, &ref_xy, &ref_indices), "alias ref grid");
+        Check(artc::BuildWarpedMesh(valid, 4, 8, &ref_xyuv), "alias ref warp");
+        Check(artc::BuildDeformedGrid(valid, 4, 8, &alias_scratch.xy, &alias_scratch.indices, &alias_scratch) &&
+                  BitExactFloats(alias_scratch.xy, ref_xy) && alias_scratch.indices == ref_indices,
+              "BuildDeformedGrid aliasing scratch buffers is safe");
+        Check(artc::BuildWarpedMesh(valid, 4, 8, &alias_scratch.xy, &alias_scratch) &&
+                  BitExactFloats(alias_scratch.xy, ref_xyuv),
+              "BuildWarpedMesh aliasing out_xyuv == &scratch.xy is safe");
+    }
+
+    // 5. Concurrent thread safety of CachedDeformedGridIndices + per-thread scratch.
+    {
+        constexpr int kThreads = 4;
+        std::vector<int> thread_ok(kThreads, 0);
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t]() {
+                artc::EmoteMeshScratch local_scratch;
+                std::vector<float> out, ref;
+                bool ok = true;
+                for (int side_out = 2; side_out <= 34; ++side_out) {
+                    const auto patch = DeformedPatch(4, 0.3f * static_cast<float>(t + side_out));
+                    if (!artc::BuildWarpedMesh(patch, 4, side_out, &out, &local_scratch) ||
+                        !artc::BuildWarpedMesh(patch, 4, side_out, &ref) ||
+                        !BitExactFloats(out, ref)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                thread_ok[static_cast<size_t>(t)] = ok ? 1 : 0;
+            });
+        }
+        for (auto &th : threads) th.join();
+        for (int t = 0; t < kThreads; ++t)
+            Check(thread_ok[static_cast<size_t>(t)] == 1,
+                  "concurrent cached topology + scratch thread " + std::to_string(t));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -440,6 +648,7 @@ int main() {
     TestBezierCorners();
     TestBuildGrid();
     TestBuildWarpedMesh();
+    TestScratchOverloadsBitExactAndZeroAlloc();
     TestCombinatorMath();
     TestCombinatorResources();
     TestCombinatorValidationAndComposition();
