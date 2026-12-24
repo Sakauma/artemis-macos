@@ -248,6 +248,11 @@ if(ARTC_BUILD_MAC_HOST)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_dev_script.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_host_bridge.mm
         ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_gamepad.mm)
+    set_source_files_properties(
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_main.mm
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_host_bridge.mm
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/host/mac_gamepad.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_compile_options(artemis-mac PRIVATE -Wall -Wextra -Wno-deprecated-declarations)
     target_link_libraries(artemis-mac PRIVATE
         ${_artc_desktop_gl_target}

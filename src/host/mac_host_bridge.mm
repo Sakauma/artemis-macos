@@ -152,6 +152,28 @@ public:
 
     void MarkCommitted() { committed_ = true; }
 
+    void Teardown() {
+        @autoreleasepool {
+            if (g_text_input_backend == this) g_text_input_backend = nullptr;
+            if (field_) {
+                [field_ setDelegate:nil];
+                [field_ setTarget:nil];
+            }
+            if (window_) {
+                [window_ orderOut:nil];
+                [window_ close];
+            }
+            field_ = nil;
+            target_ = nil;
+            window_ = nil;
+            callbacks_.reset();
+            committed_ = false;
+            closed_ = true;
+        }
+    }
+
+    ~MacTextInputBackend() override { Teardown(); }
+
 private:
     NSWindow *MainWindow() const {
         return (callbacks_ && callbacks_->get_main_window)
@@ -576,6 +598,14 @@ void InstallMacHostBridge(LuaEngine &lua, MacHostBridgeCallbacks callbacks) {
     backend.Close();
     backend.SetCallbacks(cbs);
     lua.SetTextInputBackend(&backend);
+}
+
+void ShutdownMacHostBridge() {
+    @autoreleasepool {
+        if (g_text_input_backend) {
+            g_text_input_backend->Teardown();
+        }
+    }
 }
 
 } // namespace host

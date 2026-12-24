@@ -34,6 +34,7 @@ struct MacHostBridgeCallbacks {
 };
 
 void InstallMacHostBridge(LuaEngine &lua, MacHostBridgeCallbacks callbacks);
+void ShutdownMacHostBridge();
 
 } // namespace host
 } // namespace artc

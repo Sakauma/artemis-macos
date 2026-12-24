@@ -704,7 +704,11 @@ static bool PromptOpenFailedAlert(const std::string &failed_path) {
 @class ArctView;
 
 struct CVDisplayLinkState {
-    ArctView *view = nil; // touched only on main thread while active == true
+#if __has_feature(objc_arc)
+    __weak ArctView *view = nil; // weak under ARC: zero retain cycle, auto-zeroed on dealloc
+#else
+    ArctView *view = nil;        // touched only on main thread while active == true
+#endif
     std::atomic<bool> active{false};
     std::atomic<bool> tick_pending{false};
 };
@@ -753,8 +757,9 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         state->tick_pending.store(false, std::memory_order_release);
-        if (!state->active.load(std::memory_order_acquire) || !state->view) return;
-        [state->view handleCVDisplayLinkTimestamp:ts];
+        ArctView *strong_view = state->view;
+        if (!state->active.load(std::memory_order_acquire) || !strong_view) return;
+        [strong_view handleCVDisplayLinkTimestamp:ts];
     });
     return kCVReturnSuccess;
 }
@@ -1428,6 +1433,7 @@ int main(int argc, char **argv) {
         [NSApp run];
         [view stopFrameLoop];
         g_gamepad.Stop();
+        ShutdownMacHostBridge();
         [[view openGLContext] makeCurrentContext];
         engine->FinishAcceptance();
         const int exit_code = engine->exit_code;
