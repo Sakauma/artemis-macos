@@ -1,68 +1,49 @@
-# Artemis Engine Bidirectional Windows ↔ macOS Save Converter
+# Artemis Save Converter (Windows ↔ macOS)
 
-`tools/artemis_save_converter.py` converts complete Artemis Engine (`BOW*` v1003)
-`savedata/` directories losslessly between the Windows Artemis Engine and the
-native macOS runtime (`artemis-mac`).
+`tools/artemis_save_converter.py` converts Artemis Engine (`BOW*` v1003) `savedata/` directories between Windows and `artemis-mac` using only the Python 3 standard library.
 
-> **Backward compatibility**: `tools/henpri_save_converter.py` remains available
-> as a thin wrapper that delegates all CLI commands, flags, and Python API
-> symbols directly to `tools/artemis_save_converter.py`.
+`tools/henpri_save_converter.py` is kept as a compatibility wrapper around the same CLI and module interface.
 
-Pure Python 3 standard library — no external packages required.
-
-## Quick Usage
+## Usage
 
 ```bash
-# 1. Windows -> macOS
+# Windows -> macOS
 python3 tools/artemis_save_converter.py win2mac /path/to/win/savedata /path/to/mac/savedata
 
-# 2. macOS -> Windows
+# macOS -> Windows
 python3 tools/artemis_save_converter.py mac2win /path/to/mac/savedata /path/to/win/savedata
 
-# Optional: include Windows-runtime identity keys from an existing Windows system.dat
-python3 tools/artemis_save_converter.py mac2win \
-    /path/to/mac/savedata /path/to/win/savedata \
-    --win-template-system /path/to/existing/win/system.dat
-
-# Optional: games using custom save filenames
-python3 tools/artemis_save_converter.py mac2win \
-    /path/to/mac/saves /path/to/win/saves \
-    --system-file sys_cfg.dat --global-file glob.dat --slot-pattern "slot_*.dat"
-
-# 3. Inspect a directory or single save file
+# Inspect a save directory or a single .dat/.png file
 python3 tools/artemis_save_converter.py inspect /path/to/savedata
 
-# 4. Verify integrity (add --win to require strict Windows BOWS FIFO compliance)
+# Verify structure (pass --win to enforce Windows BOWS FIFO layout and RGB thumbnails)
 python3 tools/artemis_save_converter.py verify --win /path/to/win/savedata
 ```
 
-### Common Options
+### Options
 
-- `--force`: allow writing into a non-empty destination (or in-place).
-- `--system-file <name>`: system settings bank filename (default: `system.dat`).
-- `--global-file <name>`: global variables / read-line bank filename (default: `saveg.dat`).
-- `--slot-pattern <glob>`: filename pattern for slot save files (default: `save*.dat`).
-- `--mac-system-format <compat|native>` (`win2mac`): macOS system bank encoding (default: `compat` merged `VariableBank` + preserved `BOWG` globals).
-- `--win-template-system <path>` (`mac2win`): optional Windows `BOWX` `system.dat` providing Windows-specific identity keys without overriding user settings.
-- `--win` (`verify`): require strict Windows Artemis `BOWS` FIFO directory compliance and RGB PNG thumbnails.
-- `--json`: emit machine-readable JSON output.
+- `--force`: allow writing into a non-empty directory or converting in place.
+- `--system-file <name>`: system bank filename (default: `system.dat`).
+- `--global-file <name>`: global / read-line bank filename (default: `saveg.dat`).
+- `--slot-pattern <glob>`: slot save glob (default: `save*.dat`).
+- `--mac-system-format <compat|native>`: `win2mac` system bank format (default: `compat`).
+- `--win-template-system <path>`: copy Windows runtime identity keys from an existing Windows `system.dat` during `mac2win` without overriding user settings.
+- `--win`: check strict Windows `BOWS` FIFO layout and RGB PNG thumbnails in `verify`.
+- `--json`: print JSON output.
 
-Safety rules:
-- Source directories are strictly **read-only**.
-- Refuses to overwrite in-place or write into a non-empty destination unless `--force` is passed.
-- Writes output files atomically (temp file + `fsync` + `os.replace`).
+Source directories are read-only; output files are written via a temporary file + `fsync` + `os.replace`.
 
-## What Gets Converted
+## Format Differences Handled
 
-| Data | Windows (Artemis Engine) | macOS (`artemis-mac`) | Bidirectional Handling |
-|---|---|---|---|
-| System settings (`s.*`) | `system.dat` (`BOWX` v1003, root field 1) | `system.dat` (raw `VariableBank`) | `win2mac` strips Windows-only DX11/runtime keys (`s.windowsfeaturelevel`, `s.datapath`, `s.savepath`, etc.); `mac2win` rebuilds clean `BOWX` with portable `s.*` only (dropping leaked slot variables like `btn`/`log`/`scr`). |
-| Globals (`g.script`, `g.system`, `g.config`) & read-line flags | `saveg.dat` (`BOWG` v1003, field 1 `read_lines`, field 2 `g.*`) | Merged inside `system.dat` (leaving `saveg.dat` stale) | `win2mac` merges `g.*` into `system.dat` and preserves `saveg.dat` for `read_lines`; `mac2win` promotes the live `g.*` from macOS `system.dat` into `BOWG` `saveg.dat`, preserving `read_lines`, CG/BGM/scene unlocks, and per-line `aread` flags. |
-| Save slots (`save*.dat`, e.g. `save0001..0100.dat`, auto/quick/suspend, or custom `--slot-pattern`) | `BOWS` v1003 with full FIFO sub-object directory | `BOWS` v1003 + field 200 (`ARCV` v2 sidecar), standalone `ARCV` v2, or legacy `ARCV` v1 | `win2mac` validates and keeps native `BOWS` fields intact; `mac2win` strips macOS field 200, filters out leaked `g.*`/`s.*`/`t.*` keys from slot banks, preserves BGM/SE/text/layers/VM carets, and rebuilds exact Windows Artemis FIFO sub-object directories (passing unmodified native Windows `BOWS` slots through bit-identically). |
-| Pluto 2.x payloads | 64-bit LE binary Pluto (`size_t` = 8B) | 64-bit binary (or early legacy `pluto.lua` text) | Pure-data parser (zero `eval`/`exec`) validates all Pluto graphs and auto-upgrades 32-bit or legacy text Pluto to 64-bit binary. |
-| Thumbnails (`*.png`) | 8-bit RGB PNG (`color_type=2`) | 8-bit RGBA PNG (`color_type=6`) | Validates PNG chunks/CRC32; `mac2win` converts RGBA (`color_type=6`) to RGB (`color_type=2`) while passing RGB PNGs through byte-for-byte. |
+| File / Payload | Windows Engine | `artemis-mac` | Conversion Behavior |
+| --- | --- | --- | --- |
+| `system.dat` (`s.*`) | `BOWX` v1003 (field 1) | `VariableBank` | `win2mac` drops Windows-only runtime/path keys (`s.windowsfeaturelevel`, `s.datapath`, `s.savepath`, etc.); `mac2win` writes a clean `BOWX` containing portable `s.*` keys. |
+| `saveg.dat` (`g.*` & read lines) | `BOWG` v1003 (field 1 `read_lines`, field 2 `g.*`) | `g.*` stored inside `system.dat` | `win2mac` merges `g.*` into `system.dat` and keeps `saveg.dat` for `read_lines`; `mac2win` writes updated `g.*` back into `BOWG` `saveg.dat` alongside `read_lines`. |
+| `save*.dat` slots | `BOWS` v1003 with FIFO sub-object table | `BOWS` v1003 + field 200 (`ARCV` v2 checkpoint), or standalone `ARCV` | `win2mac` keeps valid `BOWS` slots intact; `mac2win` removes field 200, drops non-slot keys, and rebuilds the Windows `BOWS` FIFO directory. |
+| Pluto 2.x tables | 64-bit little-endian binary Pluto | 64-bit binary (or legacy text) | Parses Pluto data graphs directly (no code execution) and upgrades 32-bit or legacy text payloads to 64-bit binary. |
+| `*.png` thumbnails | 8-bit RGB (`color_type=2`) | 8-bit RGBA (`color_type=6`) or RGB | Validates PNG chunks/CRC32; `mac2win` converts RGBA thumbnails to RGB and leaves existing RGB files untouched. |
 
-## Self-Test
+## Tests
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 tools/test_save_converter.py

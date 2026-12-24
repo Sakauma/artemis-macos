@@ -1,19 +1,19 @@
-# Artemis Engine for macOS 文档索引
+# 文档索引
 
-## 用户与移植
+## 使用与移植
 
-- [macOS 安装与使用说明](macos.md)：编译、打包 `.app`、直接运行、操作快捷键与常见问题排查。
-- [通用 Artemis 作品移植指南](porting-guide.md)：用兼容性预检、一键 `.app` 打包与双向存档同步将任意 Windows Artemis 作品移植到 macOS。
-- [《HENPRI》实测与功耗基准](henpri-status.md)：旗舰验证作品的 100% 对齐实测与 Apple M4 功耗数据。
-- [双向存档转换器说明](../tools/README-save-converter.md)：Windows ↔ macOS `BOWS`/`BOWG`/`BOWX` 存档转换与校验工具。
-- [剩余工作与兼容性边界](remaining-work.md)：已完成里程碑与跨作品已知边界。
+- [macOS 使用说明](macos.md)：编译、打包 `.app`、命令行参数、快捷键、手柄与常见问题。
+- [其他作品移植指南](porting-guide.md)：用 `artemis_doctor.py` 检查兼容性、打包参数与排查思路。
+- [《HENPRI》实测与功耗记录](henpri-status.md)：功能验证记录与 M4 MacBook 功耗测量数据。
+- [存档转换器说明](../tools/README-save-converter.md)：Windows 与 macOS 存档互转及校验命令。
+- [已知局限与后续工作](remaining-work.md)：已完成节点与跨作品未实现项。
 
 ## 开发与维护
 
-- [源码导览](engine-reference.md)：从 Mac 窗口入口跟到脚本、渲染、音频与存档。
-- [编译和运行测试](../CONTRIBUTING.md) · [引擎维护手册](engine-maintenance.md)
-- [存档读写语义](vm-save-semantics.md) · [E-mote 驱动契约](emote-driver-contract.md)
-- [在其他宿主里嵌入运行时](embedding.md) · [嵌入示例](../examples/embed/)
-- [发布与打包](releasing.md) · [更新记录](../CHANGELOG.md)
+- [源码导览](engine-reference.md)：从 Mac 窗口入口到脚本、渲染、音频与存档的代码结构。
+- [参与维护与运行测试](../CONTRIBUTING.md) · [引擎维护笔记](engine-maintenance.md)
+- [存档读写语义](vm-save-semantics.md) · [E-mote 播放说明](emote-driver-contract.md)
+- [嵌入运行时](embedding.md) · [嵌入示例](../examples/embed/)
+- [发布流程](releasing.md) · [更新记录](../CHANGELOG.md)
 
-历次存档对比、文件格式调查和早期设计见[开发笔记](notes/README.md)。
+早期排错记录、格式调查与阶段笔记保存在 [docs/notes/](notes/README.md)。

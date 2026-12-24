@@ -1,16 +1,15 @@
-# 发布
+# 发布流程
 
-## 准备版本
+## 发版前检查
 
-更新 [CHANGELOG.md](../CHANGELOG.md)，提交要发布的代码，跑完[回归测试](../CONTRIBUTING.md)（包含 C++ CTest、CGL 合成测试与 Python 工具测试）。在 Mac 上用该提交重新构建，试一次打包 `.app`、存档、退出和读档。
+1. 确认顶层 `CMakeLists.txt` 的 `project(... VERSION ...)` 与 [CHANGELOG.md](../CHANGELOG.md) 已更新。
+2. 按[参与维护说明](../CONTRIBUTING.md)跑完 C++ 回归测试、macOS 离屏 CGL 测试与 Python 工具测试。
+3. 在 Mac 上重新构建一次播放器，实测打包 `.app`、播放视频、保存进度并重启读档。
+4. 检查打包目录，确保没有混入本地测试用的游戏文件或存档。
 
-版本号在顶层 `CMakeLists.txt` 的 `project(... VERSION ...)` 中。发布说明写明提交号、Mac 配置和 FFmpeg 版本。
+## 打包源码归档
 
-> **分发原则**：任何源码包、二进制包或 `.app` 发行物中都**严禁**包含商业游戏资源、封包、脚本、图标或个人存档。
-
-## 打源码包
-
-在仓库根目录运行：
+`git archive` 只会收入已提交的版本库文件：
 
 ```sh
 REV="$(git rev-parse --short HEAD)"
@@ -20,15 +19,31 @@ unzip -l "$PACKAGE"
 shasum -a 256 "$PACKAGE"
 ```
 
-`git archive` 只打包已提交的文件。检查清单里有构建与移植脚本、`LICENSE` 和 `THIRD_PARTY_NOTICES.md`，再把包解到新目录，按 [macOS 使用说明](macos.md) 编译并跑一遍测试。
+把压缩包解压到空白目录，按 [macOS 使用说明](macos.md) 编译并跑一遍测试确认无遗漏文件。
 
-## 提供编译好的程序
+## 构建独立预编译工具包
 
-默认播放器产物在 `build-macos/artemis-mac`（由 `bash tools/build-macos.sh` 生成；旧脚本 `tools/build-henpri-macos.sh` 保留向后兼容，输出到 `build-henpri/artemis-mac`）。先检查架构和动态库：
+日常本机编译直接运行 `bash tools/build-macos.sh` 即可（产物在 `build-macos/artemis-mac`）。可以用 `file` 和 `otool -L` 检查架构与动态库链接情况：
 
 ```sh
 file build-macos/artemis-mac
 otool -L build-macos/artemis-mac
 ```
 
-若需要面向本机其他目录或未安装 Homebrew FFmpeg 的 Mac 制作独立运行环境，可结合 `tools/artemis-pack-macos.py --bundle-libs`（用户自行对合法拥有的游戏目录本地打包；切勿分发包含商业游戏数据的 `.app`）。构建跨系统分发的预编译工具包归档时（参见 `.github/workflows/release.yml`），建议先运行 `bash tools/build-minimal-ffmpeg-macos.sh --prefix build-ffmpeg-macos --deployment-target 12.0` 编译精简 LGPL FFmpeg，再通过 `bash tools/build-macos.sh --with-cli --deployment-target 12.0 --ffmpeg-prefix build-ffmpeg-macos` 与 `python3 tools/artemis-pack-macos.py --bundle-standalone <stage-dir>` 收敛签名，确保归档内全部 Mach-O 的最低系统版本锁定在 `12.0` 且不含多余第三方库。分发独立运行时二进制时，请在另一台 Mac 上验证，写明依赖版本，并随包保留 [LICENSE](../LICENSE) 和 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
+如果要制作发给其他 Mac 使用的预编译工具包（对应 `.github/workflows/release.yml`），建议不要直接打包本机 Homebrew 的 FFmpeg（传递依赖多，且动态库 `minos` 会跟随编译机系统版本抬高），而是先从源码构建锁定 `macOS 12.0` 的精简 LGPL FFmpeg，再做动态库收敛与重签名：
+
+```sh
+# 1. 编译仅含 Artemis 所需解码器的 LGPL FFmpeg 7.1.1（5 个 dylib，macOS >= 12.0）
+bash tools/build-minimal-ffmpeg-macos.sh --prefix build-ffmpeg-macos --deployment-target 12.0
+
+# 2. 绑定该 FFmpeg 前缀编译 artemis-mac 与 artc
+bash tools/build-macos.sh --with-cli --deployment-target 12.0 --ffmpeg-prefix build-ffmpeg-macos
+
+# 3. 组装归档目录并重定位 lib/*.dylib、清除本机路径、完成 ad-hoc 签名校验
+STAGE="dist/artemis-macos"
+mkdir -p "$STAGE/bin"
+cp build-macos/artemis-mac build-macos/artc "$STAGE/bin/"
+python3 tools/artemis-pack-macos.py --bundle-standalone "$STAGE"
+```
+
+发布二进制归档时，随包附上 [LICENSE](../LICENSE) 和 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)，并在另一台未装 Homebrew 的 Mac 上验证启动。
