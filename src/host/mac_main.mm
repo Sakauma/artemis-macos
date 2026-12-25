@@ -1,6 +1,6 @@
 // mac_main.mm — native macOS host for the Artemis Engine compat runtime.
 //
-// Opens a Cocoa window with a legacy (OpenGL 2.1) context, boots the pack
+// Opens a Cocoa window with an OpenGL 4.1 Core context, boots the pack
 // chain (packs -> system.ini -> Lua -> system/first.iet -> native .asb runner),
 // schedules interactive rendering via CADisplayLink (macOS 14+, CVDisplayLink /
 // NSTimer fallback) paced to 60fps with static-frame redraw gating, and feeds
@@ -50,12 +50,19 @@ namespace {
 
 namespace fs = std::filesystem;
 
-std::string g_app_name = "Artemis";
-NSWindow *g_main_window = nil;
-BOOL g_dialog_open = NO;
-MacHostOptions g_opts;
-long long g_frame_index = 0;
-MacGamepadManager g_gamepad;
+struct Engine;
+
+struct MacHostState {
+    std::string app_name = "Artemis";
+    NSWindow *main_window = nil;
+    BOOL dialog_open = NO;
+    MacHostOptions opts;
+    long long frame_index = 0;
+    MacGamepadManager gamepad;
+    Engine *engine = nullptr;
+};
+
+MacHostState g_host;
 
 NSString *Utf8ToNSString(const std::string &text) {
     NSString *s = [NSString stringWithUTF8String:text.c_str()];
@@ -65,7 +72,7 @@ NSString *Utf8ToNSString(const std::string &text) {
 }
 
 NSString *AppNameString() {
-    return [NSString stringWithUTF8String:g_app_name.c_str()] ?: @"Artemis";
+    return [NSString stringWithUTF8String:g_host.app_name.c_str()] ?: @"Artemis";
 }
 
 bool EnvFlagOne(const char *name) {
@@ -109,19 +116,19 @@ struct Engine {
     std::deque<RawInput> events;
 
     void FinishAcceptance() {
-        if (!g_opts.exit_at_frame || acceptance_reported) return;
+        if (!g_host.opts.exit_at_frame || acceptance_reported) return;
         acceptance_reported = true;
         size_t unfinished = 0;
-        for (const auto &request : g_opts.snapshot_requests) {
+        for (const auto &request : g_host.opts.snapshot_requests) {
             if (completed_snapshots.count(request.path)) continue;
             ++unfinished;
             Log(kLogError, "mac host: unfinished snapshot " + request.path + " @" +
                                std::to_string(request.frame));
         }
-        if (completed_frame < g_opts.exit_at_frame || unfinished) exit_code = 1;
+        if (completed_frame < g_host.opts.exit_at_frame || unfinished) exit_code = 1;
         Log(exit_code ? kLogError : kLogInfo,
             "mac host: acceptance completed_frame=" + std::to_string(completed_frame) +
-                " target_frame=" + std::to_string(g_opts.exit_at_frame) +
+                " target_frame=" + std::to_string(g_host.opts.exit_at_frame) +
                 " unfinished_snapshots=" + std::to_string(unfinished) +
                 " exit_code=" + std::to_string(exit_code));
     }
@@ -143,8 +150,8 @@ struct Engine {
     bool Boot() {
         if (!ctx || !ctx->Start()) return false;
         MacHostBridgeCallbacks bridge_cbs;
-        bridge_cbs.get_main_window = []() -> NSWindow * { return g_main_window; };
-        bridge_cbs.get_app_name = []() -> std::string { return g_app_name; };
+        bridge_cbs.get_main_window = []() -> NSWindow * { return g_host.main_window; };
+        bridge_cbs.get_app_name = []() -> std::string { return g_host.app_name; };
         bridge_cbs.get_metrics = [this]() -> StageViewMetrics {
             return StageViewMetrics{
                 static_cast<float>(stage_w),
@@ -154,9 +161,9 @@ struct Engine {
             };
         };
         bridge_cbs.is_fixed_window = []() -> bool {
-            return g_opts.exit_at_frame > 0 || g_opts.no_present;
+            return g_host.opts.exit_at_frame > 0 || g_host.opts.no_present;
         };
-        bridge_cbs.set_dialog_open = [](bool open) { g_dialog_open = open ? YES : NO; };
+        bridge_cbs.set_dialog_open = [](bool open) { g_host.dialog_open = open ? YES : NO; };
         InstallMacHostBridge(ctx->lua(), std::move(bridge_cbs));
 
         if (!ctx->BootFramework()) return false;
@@ -295,14 +302,7 @@ struct Engine {
                           " " + std::to_string(vp[2]) + "x" + std::to_string(vp[3]));
     }
 
-    void Present() {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glDisable(GL_SCISSOR_TEST);
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_CULL_FACE);
-        glViewport(0, 0, (GLsizei)fb_w, (GLsizei)fb_h);
-        glClearColor(0.f, 0.f, 0.f, 1.f);
-        glClear(GL_COLOR_BUFFER_BIT);
+    bool Present() {
         const float s = (fb_w >= 64 && fb_h >= 64 && stage_w > 0 && stage_h > 0)
                             ? std::min(fb_w / stage_w, fb_h / stage_h)
                             : 1.0f;
@@ -313,10 +313,23 @@ struct Engine {
         if (auto_supersample &&
             std::abs(std::clamp(s, 1.0f, 2.5f) - ctx->compositor().DisplayScale()) > 0.05f)
             ctx->compositor().SetDisplayScale(std::clamp(s, 1.0f, 2.5f));
-        const int vw = (int)(stage_w * s), vh = (int)(stage_h * s);
-        const int vx = ((int)fb_w - vw) / 2, vy = ((int)fb_h - vh) / 2;
-        glViewport(vx, vy, vw, vh);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        const bool fb0_ready =
+            (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        if (fb0_ready) {
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_CULL_FACE);
+            glViewport(0, 0, (GLsizei)fb_w, (GLsizei)fb_h);
+            glClearColor(0.f, 0.f, 0.f, 1.f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            const int vw = (int)(stage_w * s), vh = (int)(stage_h * s);
+            const int vx = ((int)fb_w - vw) / 2, vy = ((int)fb_h - vh) / 2;
+            glViewport(vx, vy, vw, vh);
+        }
         ctx->compositor().Draw();
+        return fb0_ready;
     }
 
     void Tick(float backing_w, float backing_h, float points_w, float points_h) {
@@ -350,12 +363,12 @@ struct Engine {
         }
         DrainInput();
         if (ctx && ctx->Started()) {
-            ++g_frame_index;
-            if (g_opts.fixed_clock) {
+            ++g_host.frame_index;
+            if (g_host.opts.fixed_clock) {
                 ctx->lua().SetFixedClock(true);
-                ctx->lua().SetFixedTime((double)(g_frame_index - 1) * (1000.0 / 60.0));
+                ctx->lua().SetFixedTime((double)(g_host.frame_index - 1) * (1000.0 / 60.0));
             }
-            DispatchScriptedActionsForFrame(g_frame_index, g_opts, *ctx,
+            DispatchScriptedActionsForFrame(g_host.frame_index, g_host.opts, *ctx,
                                             pending_snapshots, pending_window_snapshots);
         }
         if (ctx && ctx->Started()) {
@@ -375,9 +388,10 @@ struct Engine {
             static int host_diag = 0;
             if (log_render_state && ++host_diag % 300 == 1) LogRenderState();
             if (drawn_rev != ctx->compositor().Revision() || animating) {
-                Present();
-                presented = true;
-                drawn_rev = ctx->compositor().Revision();
+                if (Present()) {
+                    presented = true;
+                    drawn_rev = ctx->compositor().Revision();
+                }
             }
             if (!pending_snapshots.empty()) {
                 SnapshotImage image;
@@ -432,14 +446,12 @@ struct Engine {
                 pending_window_snapshots.clear();
             }
             ctx->lua().EndFrame();
-            completed_frame = g_frame_index;
-            if (g_opts.exit_at_frame && g_frame_index >= g_opts.exit_at_frame)
+            completed_frame = g_host.frame_index;
+            if (g_host.opts.exit_at_frame && g_host.frame_index >= g_host.opts.exit_at_frame)
                 exit_requested = true;
         }
     }
 };
-
-Engine *g_engine = nullptr;
 
 int KeyCodeForEvent(NSEvent *event) {
     switch (event.keyCode) {
@@ -502,7 +514,7 @@ int KeyCodeForEvent(NSEvent *event) {
 std::string WindowPrefPath() {
     const char *home = std::getenv("HOME");
     return std::string(home ? home : ".") + "/Library/Application Support/" +
-           SanitizeAppFolderName(g_app_name) + "/window.txt";
+           SanitizeAppFolderName(g_host.app_name) + "/window.txt";
 }
 
 bool ReadWindowPref(int *w, int *h) {
@@ -560,18 +572,18 @@ void RevealOrOpenDirectoryInFinder(const std::string &dir_path, bool create_if_m
 }
 
 bool SaveFrameSnapshot() {
-    if (!g_engine || !g_engine->ctx) return false;
-    if (g_main_window && [[g_main_window contentView] isKindOfClass:[NSOpenGLView class]]) {
-        [[(NSOpenGLView *)[g_main_window contentView] openGLContext] makeCurrentContext];
+    if (!g_host.engine || !g_host.engine->ctx) return false;
+    if (g_host.main_window && [[g_host.main_window contentView] isKindOfClass:[NSOpenGLView class]]) {
+        [[(NSOpenGLView *)[g_host.main_window contentView] openGLContext] makeCurrentContext];
     }
     SnapshotImage image;
     std::vector<uint8_t> png;
-    if (!g_engine->ctx->compositor().Snapshot(image) ||
+    if (!g_host.engine->ctx->compositor().Snapshot(image) ||
         !image.EncodePng(image.width, image.height, png)) {
         return false;
     }
 
-    const std::string primary_dir = ResolveScreenshotDir(g_app_name);
+    const std::string primary_dir = ResolveScreenshotDir(g_host.app_name);
     std::string used_dir = primary_dir;
     std::string path;
     if (!SaveTimestampedScreenshot(primary_dir, "artemis", png, path)) {
@@ -581,10 +593,10 @@ bool SaveFrameSnapshot() {
         }
     }
     Log(kLogInfo, "mac host: snapshot saved -> " + path);
-    g_engine->ctx->compositor().DumpLayers("snapshot-key");
+    g_host.engine->ctx->compositor().DumpLayers("snapshot-key");
 
     // Also save the presented framebuffer to aid blit diagnosis.
-    const int ww = (int)g_engine->fb_w, wh = (int)g_engine->fb_h;
+    const int ww = (int)g_host.engine->fb_w, wh = (int)g_host.engine->fb_h;
     if (ww > 0 && wh > 0) {
         std::vector<uint8_t> rgba((size_t)ww * (size_t)wh * 4u, 0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -944,16 +956,20 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
 }
 
 - (void)tickFrame {
-    if (!g_engine || !frame_loop_active_.load()) return;
-    if (g_dialog_open) return;
+    if (!g_host.engine || !frame_loop_active_.load()) return;
+    if (g_host.dialog_open) return;
     [[self openGLContext] makeCurrentContext];
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        [[self openGLContext] update];
+    }
     const NSRect bounds = [self bounds];
     const NSRect backing = [self convertRectToBacking:bounds];
     static const bool frame_trace = std::getenv("ARTC_FRAME_TRACE") != nullptr;
     const auto tick_start = frame_trace ? std::chrono::steady_clock::now()
                                         : std::chrono::steady_clock::time_point{};
-    g_engine->Tick((float)backing.size.width, (float)backing.size.height,
-                   (float)bounds.size.width, (float)bounds.size.height);
+    g_host.engine->Tick((float)backing.size.width, (float)backing.size.height,
+                        (float)bounds.size.width, (float)bounds.size.height);
     if (frame_trace) {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - tick_start)
@@ -961,13 +977,13 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
         if (ms >= 40) Log(kLogInfo, "slow-tick: " + std::to_string((long long)ms) + " ms");
     }
     // Redraw gate (revision_): flush only when Present() actually rendered.
-    if (g_engine->Presented() && !g_opts.no_present) {
+    if (g_host.engine->Presented() && !g_host.opts.no_present) {
         [[self openGLContext] flushBuffer];
     }
-    if (g_engine->exit_requested) {
-        g_engine->FinishAcceptance();
+    if (g_host.engine->exit_requested) {
+        g_host.engine->FinishAcceptance();
         [self stopFrameLoop];
-        if (g_opts.exit_at_frame || g_engine->exit_code) {
+        if (g_host.opts.exit_at_frame || g_host.engine->exit_code) {
             [NSApp stop:nil];
             [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
                                                 location:NSZeroPoint
@@ -986,9 +1002,9 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
 }
 
 - (void)sendPointer:(NSEvent *)event down:(BOOL)down move:(BOOL)move {
-    if (!g_engine) return;
+    if (!g_host.engine) return;
     const NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
-    g_engine->Pointer((float)p.x, (float)p.y, move, down);
+    g_host.engine->Pointer((float)p.x, (float)p.y, move, down);
 }
 
 - (void)mouseDown:(NSEvent *)event { [self sendPointer:event down:YES move:NO]; }
@@ -996,13 +1012,13 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
 - (void)mouseDragged:(NSEvent *)event { [self sendPointer:event down:YES move:YES]; }
 - (void)mouseMoved:(NSEvent *)event { [self sendPointer:event down:NO move:YES]; }
 
-- (void)rightMouseDown:(NSEvent *)event { (void)event; if (g_engine) g_engine->Key(2, true); }
-- (void)rightMouseUp:(NSEvent *)event { (void)event; if (g_engine) g_engine->Key(2, false); }
-- (void)otherMouseDown:(NSEvent *)event { (void)event; if (g_engine) g_engine->Key(4, true); }
-- (void)otherMouseUp:(NSEvent *)event { (void)event; if (g_engine) g_engine->Key(4, false); }
+- (void)rightMouseDown:(NSEvent *)event { (void)event; if (g_host.engine) g_host.engine->Key(2, true); }
+- (void)rightMouseUp:(NSEvent *)event { (void)event; if (g_host.engine) g_host.engine->Key(2, false); }
+- (void)otherMouseDown:(NSEvent *)event { (void)event; if (g_host.engine) g_host.engine->Key(4, true); }
+- (void)otherMouseUp:(NSEvent *)event { (void)event; if (g_host.engine) g_host.engine->Key(4, false); }
 
 - (void)scrollWheel:(NSEvent *)event {
-    if (!g_engine) return;
+    if (!g_host.engine) return;
     if (event.momentumPhase != NSEventPhaseNone) return;
     const bool precise = event.hasPreciseScrollingDeltas;
     const CGFloat dy = precise ? event.scrollingDeltaY / 10.0 : event.scrollingDeltaY;
@@ -1012,8 +1028,8 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
     if (dir != wheel_dir_) { wheel_accum_ = dy; wheel_dir_ = dir; }
     while (std::abs(wheel_accum_) >= 1.0) {
         const int key = wheel_dir_ > 0 ? kKeyWheelUp : kKeyWheelDown;
-        g_engine->Key(key, true);
-        g_engine->Key(key, false);
+        g_host.engine->Key(key, true);
+        g_host.engine->Key(key, false);
         wheel_accum_ -= wheel_dir_;
     }
 }
@@ -1032,17 +1048,17 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
         return;
     }
     const int key = KeyCodeForEvent(event);
-    if (key > 0 && g_engine) g_engine->Key(key, true);
+    if (key > 0 && g_host.engine) g_host.engine->Key(key, true);
 }
 
 - (void)keyUp:(NSEvent *)event {
     if (event.modifierFlags & NSEventModifierFlagCommand) return;
     const int key = KeyCodeForEvent(event);
-    if (key > 0 && g_engine) g_engine->Key(key, false);
+    if (key > 0 && g_host.engine) g_host.engine->Key(key, false);
 }
 
 - (void)flagsChanged:(NSEvent *)event {
-    if (!g_engine) return;
+    if (!g_host.engine) return;
     constexpr NSEventModifierFlags kTrackedMask =
         NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption;
     const NSEventModifierFlags raw = [event modifierFlags];
@@ -1056,16 +1072,16 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
     for (const auto &m : kMods) {
         const bool was = (mod_flags_ & m.mask) != 0;
         const bool now = (effective & m.mask) != 0;
-        if (was != now) g_engine->Key(m.vk, now);
+        if (was != now) g_host.engine->Key(m.vk, now);
     }
     mod_flags_ = effective;
 }
 
 - (void)releaseModifiers {
-    if (!g_engine || !mod_flags_) return;
-    if (mod_flags_ & NSEventModifierFlagShift) g_engine->Key(kKeyShift, false);
-    if (mod_flags_ & NSEventModifierFlagControl) g_engine->Key(kKeyControl, false);
-    if (mod_flags_ & NSEventModifierFlagOption) g_engine->Key(kKeyAlt, false);
+    if (!g_host.engine || !mod_flags_) return;
+    if (mod_flags_ & NSEventModifierFlagShift) g_host.engine->Key(kKeyShift, false);
+    if (mod_flags_ & NSEventModifierFlagControl) g_host.engine->Key(kKeyControl, false);
+    if (mod_flags_ & NSEventModifierFlagOption) g_host.engine->Key(kKeyAlt, false);
     mod_flags_ = 0;
 }
 
@@ -1078,8 +1094,8 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
 
 @implementation ArctAppDelegate
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
-    if (g_engine && g_opts.exit_at_frame) {
-        g_engine->FinishAcceptance();
+    if (g_host.engine && g_host.opts.exit_at_frame) {
+        g_host.engine->FinishAcceptance();
         [app stop:nil];
         [app postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
                                           location:NSZeroPoint
@@ -1098,10 +1114,10 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
-    if (g_main_window && [[g_main_window contentView] isKindOfClass:[ArctView class]]) {
-        [(ArctView *)[g_main_window contentView] stopFrameLoop];
+    if (g_host.main_window && [[g_host.main_window contentView] isKindOfClass:[ArctView class]]) {
+        [(ArctView *)[g_host.main_window contentView] stopFrameLoop];
     }
-    g_gamepad.Stop();
+    g_host.gamepad.Stop();
 }
 
 - (void)menuSnapshot:(id)sender {
@@ -1111,14 +1127,14 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
 
 - (void)menuOpenSaveFolder:(id)sender {
     (void)sender;
-    if (!g_engine || !g_engine->ctx) return;
-    const std::string dir = g_engine->ctx->saveDir();
+    if (!g_host.engine || !g_host.engine->ctx) return;
+    const std::string dir = g_host.engine->ctx->saveDir();
     if (!dir.empty()) RevealOrOpenDirectoryInFinder(dir, true);
 }
 
 - (void)menuOpenScreenshotFolder:(id)sender {
     (void)sender;
-    RevealOrOpenDirectoryInFinder(ResolveScreenshotDir(g_app_name), true);
+    RevealOrOpenDirectoryInFinder(ResolveScreenshotDir(g_host.app_name), true);
 }
 
 - (void)windowDidEndLiveResize:(NSNotification *)notification {
@@ -1132,8 +1148,8 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
 
 - (void)windowDidChangeScreen:(NSNotification *)notification {
     (void)notification;
-    if (g_main_window && [[g_main_window contentView] isKindOfClass:[ArctView class]]) {
-        ArctView *view = (ArctView *)[g_main_window contentView];
+    if (g_host.main_window && [[g_host.main_window contentView] isKindOfClass:[ArctView class]]) {
+        ArctView *view = (ArctView *)[g_host.main_window contentView];
         [view resetFramePacer];
         [view updateDisplayLinkScreen];
     }
@@ -1141,48 +1157,48 @@ static CVReturn ArctCVDisplayLinkCallback(CVDisplayLinkRef displayLink,
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
-    if (g_engine && g_engine->ctx && g_engine->ctx->has_lua() &&
-        g_engine->ctx->lua().NotifyWindowButton(0))
+    if (g_host.engine && g_host.engine->ctx && g_host.engine->ctx->has_lua() &&
+        g_host.engine->ctx->lua().NotifyWindowButton(0))
         return NO;
     return YES;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
     NSWindow *w = [notification object];
-    if (w && w == g_main_window) {
+    if (w && w == g_host.main_window) {
         if ([[w contentView] isKindOfClass:[ArctView class]]) {
             [(ArctView *)[w contentView] stopFrameLoop];
         }
-        g_gamepad.ReleaseAll();
-        g_main_window = nil;
+        g_host.gamepad.ReleaseAll();
+        g_host.main_window = nil;
     }
 }
 
 - (void)windowDidMiniaturize:(NSNotification *)notification {
     (void)notification;
-    if (g_engine && g_engine->ctx && g_engine->ctx->has_lua())
-        g_engine->ctx->lua().NotifyWindowButton(2);
+    if (g_host.engine && g_host.engine->ctx && g_host.engine->ctx->has_lua())
+        g_host.engine->ctx->lua().NotifyWindowButton(2);
 }
 
 - (void)windowDidDeminiaturize:(NSNotification *)notification {
     (void)notification;
-    if (g_engine && g_engine->ctx && g_engine->ctx->has_lua())
-        g_engine->ctx->lua().NotifyWindowButton(1);
+    if (g_host.engine && g_host.engine->ctx && g_host.engine->ctx->has_lua())
+        g_host.engine->ctx->lua().NotifyWindowButton(1);
 }
 
 - (void)windowDidResignKey:(NSNotification *)notification {
     (void)notification;
-    if (g_main_window && [[g_main_window contentView] isKindOfClass:[ArctView class]])
-        [(ArctView *)[g_main_window contentView] releaseModifiers];
-    g_gamepad.ReleaseAll();
-    if (g_engine && g_engine->ctx && g_engine->ctx->has_lua())
-        g_engine->ctx->lua().SetAvoid(true);
+    if (g_host.main_window && [[g_host.main_window contentView] isKindOfClass:[ArctView class]])
+        [(ArctView *)[g_host.main_window contentView] releaseModifiers];
+    g_host.gamepad.ReleaseAll();
+    if (g_host.engine && g_host.engine->ctx && g_host.engine->ctx->has_lua())
+        g_host.engine->ctx->lua().SetAvoid(true);
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
     (void)notification;
-    if (g_engine && g_engine->ctx && g_engine->ctx->has_lua())
-        g_engine->ctx->lua().SetAvoid(false);
+    if (g_host.engine && g_host.engine->ctx && g_host.engine->ctx->has_lua())
+        g_host.engine->ctx->lua().SetAvoid(false);
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
@@ -1264,7 +1280,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         std::string parse_err;
         const ParseArgsStatus parse_status =
-            ParseMacHostArgs(argc, argv, g_opts, parse_err);
+            ParseMacHostArgs(argc, argv, g_host.opts, parse_err);
         if (parse_status == ParseArgsStatus::kHelp) {
             PrintMacHostUsage(stderr);
             return 0;
@@ -1275,14 +1291,14 @@ int main(int argc, char **argv) {
         }
 
         const bool interactive =
-            IsInteractiveGuiSession(g_opts, QueryInteractiveSessionEnv());
-        const std::string initial_app_name = ResolveInitialAppName(g_opts);
+            IsInteractiveGuiSession(g_host.opts, QueryInteractiveSessionEnv());
+        const std::string initial_app_name = ResolveInitialAppName(g_host.opts);
         const std::string game_dir_pref_path = ResolveGameDirPrefPath(initial_app_name);
 
         auto engine = std::make_unique<Engine>();
         GameLaunchCallbacks launch_cbs;
         launch_cbs.try_open = [&](const std::string &path) -> bool {
-            std::string resolved_save_dir = g_opts.save_dir;
+            std::string resolved_save_dir = g_host.opts.save_dir;
             if (resolved_save_dir.empty()) {
                 std::error_code ec;
                 std::error_code kind;
@@ -1292,7 +1308,7 @@ int main(int argc, char **argv) {
                 const auto candidate = game_dir / "savedata";
                 if (fs::is_directory(candidate, ec)) resolved_save_dir = candidate.string();
             }
-            return engine->Open(path, g_opts.os, resolved_save_dir);
+            return engine->Open(path, g_host.opts.os, resolved_save_dir);
         };
         launch_cbs.confirm_missing_dir = [](const std::string &missing_path) -> bool {
             return PromptMissingGameDirectoryAlert(missing_path);
@@ -1306,7 +1322,7 @@ int main(int argc, char **argv) {
         };
 
         const GameLaunchResult launch_result = ResolveAndOpenGamePath(
-            g_opts, interactive, game_dir_pref_path, launch_cbs);
+            g_host.opts, interactive, game_dir_pref_path, launch_cbs);
         if (launch_result.status == GameLaunchStatus::kUsageError) {
             PrintMacHostUsage(stderr);
             return 2;
@@ -1325,19 +1341,19 @@ int main(int argc, char **argv) {
             }
             return 1;
         }
-        g_opts.game_path = launch_result.opened_path;
-        g_engine = engine.get();
+        g_host.opts.game_path = launch_result.opened_path;
+        g_host.engine = engine.get();
 
         // Window/menu titles and preference folders follow:
         // --app-name > ARTC_APP_NAME > system.ini TITLE > dir/pack name.
-        if (!g_opts.app_name_arg.empty()) {
-            g_app_name = g_opts.app_name_arg;
+        if (!g_host.opts.app_name_arg.empty()) {
+            g_host.app_name = g_host.opts.app_name_arg;
         } else if (const char *app = std::getenv("ARTC_APP_NAME"); app && *app) {
-            g_app_name = app;
+            g_host.app_name = app;
         } else if (!engine->ctx->title().empty()) {
-            g_app_name = engine->ctx->title();
+            g_host.app_name = engine->ctx->title();
         } else {
-            const fs::path gp(g_opts.game_path);
+            const fs::path gp(g_host.opts.game_path);
             std::string base = gp.filename().string();
             if (base.empty()) base = gp.parent_path().filename().string();
             if (base.size() > 4) {
@@ -1345,7 +1361,7 @@ int main(int argc, char **argv) {
                 for (char &c : ext) c = (char)std::tolower((unsigned char)c);
                 if (ext == ".pfs") base.resize(base.size() - 4);
             }
-            if (!base.empty() && base != "." && base != "/") g_app_name = base;
+            if (!base.empty() && base != "." && base != "/") g_host.app_name = base;
         }
 
         [NSApplication sharedApplication];
@@ -1357,9 +1373,9 @@ int main(int argc, char **argv) {
         NSSize content = FitStageToScreen(engine->stage_w, engine->stage_h);
         {
             int want_w = 0, want_h = 0;
-            const bool asked = g_opts.window_size.first > 0;
-            if (asked ? (want_w = g_opts.window_size.first,
-                         want_h = g_opts.window_size.second, true)
+            const bool asked = g_host.opts.window_size.first > 0;
+            if (asked ? (want_w = g_host.opts.window_size.first,
+                         want_h = g_host.opts.window_size.second, true)
                       : ReadWindowPref(&want_w, &want_h)) {
                 const double aspect = (double)engine->stage_w / engine->stage_h;
                 NSScreen *screen = [NSScreen mainScreen];
@@ -1376,8 +1392,8 @@ int main(int argc, char **argv) {
 
         const auto ini_flag = [&](const char *key, int fallback) {
             const auto &ini = engine->ctx->ini();
-            const char *primary = (g_opts.os == "windows") ? "WINDOWS" : "ANDROID";
-            const char *secondary = (g_opts.os == "windows") ? "ANDROID" : "WINDOWS";
+            const char *primary = (g_host.opts.os == "windows") ? "WINDOWS" : "ANDROID";
+            const char *secondary = (g_host.opts.os == "windows") ? "ANDROID" : "WINDOWS";
             const std::string v = !ini.Get(primary, key).empty()
                                       ? ini.Get(primary, key)
                                       : ini.Get(secondary, key);
@@ -1395,7 +1411,7 @@ int main(int argc, char **argv) {
                                                            defer:NO];
         [window setReleasedWhenClosed:NO];
         [window setTitle:AppNameString()];
-        g_main_window = window;
+        g_host.main_window = window;
         [window setDelegate:delegate];
         if (fixed_aspect)
             [window setContentAspectRatio:NSMakeSize(engine->stage_w, engine->stage_h)];
@@ -1407,10 +1423,16 @@ int main(int argc, char **argv) {
             NSOpenGLPFAAccelerated,
             NSOpenGLPFAColorSize, 24,
             NSOpenGLPFAAlphaSize, 8,
-            NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersionLegacy,
+            NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersion4_1Core,
             0};
         NSOpenGLPixelFormat *pixel_format =
             [[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
+        if (!pixel_format) {
+            Log(kLogError, "mac host: failed to create OpenGL 4.1 Core pixel format");
+            g_host.engine = nullptr;
+            g_host.main_window = nil;
+            return 1;
+        }
         ArctView *view = [[ArctView alloc] initWithFrame:frame pixelFormat:pixel_format];
         [window setContentView:view];
         [window makeFirstResponder:view];
@@ -1419,26 +1441,27 @@ int main(int argc, char **argv) {
         [NSApp activateIgnoringOtherApps:YES];
         [window setAcceptsMouseMovedEvents:YES];
 
-        if (!g_opts.HasAutomationMode()) {
-            g_gamepad.Start(
+        if (!g_host.opts.HasAutomationMode()) {
+            g_host.gamepad.Start(
                 [](int vk, bool down) {
-                    if (g_engine) g_engine->Key(vk, down);
+                    if (g_host.engine) g_host.engine->Key(vk, down);
                 },
                 []() -> bool {
-                    return g_main_window != nil && [g_main_window isKeyWindow] && !g_dialog_open;
+                    return g_host.main_window != nil && [g_host.main_window isKeyWindow] &&
+                           !g_host.dialog_open;
                 });
         }
 
-        [view startFrameLoopWithAutomation:(g_opts.HasAutomationMode() ? YES : NO)];
+        [view startFrameLoopWithAutomation:(g_host.opts.HasAutomationMode() ? YES : NO)];
         [NSApp run];
         [view stopFrameLoop];
-        g_gamepad.Stop();
+        g_host.gamepad.Stop();
         ShutdownMacHostBridge();
         [[view openGLContext] makeCurrentContext];
         engine->FinishAcceptance();
         const int exit_code = engine->exit_code;
-        g_engine = nullptr;
-        g_main_window = nil;
+        g_host.engine = nullptr;
+        g_host.main_window = nil;
         engine.reset();
         return exit_code;
     }

@@ -192,6 +192,11 @@ file(GLOB_RECURSE ARTC_CORE_SOURCES CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/input/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/util/*.cpp)
+# Ensure Phase 0 GL capability and Core VAO/VBO stream units are explicitly wired.
+list(APPEND ARTC_CORE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/gl_caps.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/quad_vertex_stream.cpp")
+list(REMOVE_DUPLICATES ARTC_CORE_SOURCES)
 # Compile exactly one Audio::Impl. Other backends remain available to hosts.
 if(_artc_audio STREQUAL "APPLE")
     enable_language(OBJCXX)
@@ -270,7 +275,7 @@ if(ARTC_BUILD_TESTS)
     add_subdirectory(tests)
 endif()
 
-# ---- native macOS GL host (Cocoa window + legacy OpenGL context) ----
+# ---- native macOS GL host (Cocoa window + OpenGL 4.1 Core context) ----
 if(ARTC_BUILD_MAC_HOST)
     enable_language(OBJCXX)
     add_executable(artemis-mac
@@ -314,6 +319,7 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/
         FILES_MATCHING
         PATTERN "*.h"
         PATTERN "stb_*.h" EXCLUDE
+        PATTERN "hlsl_ast.h" EXCLUDE
         PATTERN "host" EXCLUDE)
 # The vendored Lua headers ship too: embedders that drive scripts directly
 # need lua.h next to the engine headers.
