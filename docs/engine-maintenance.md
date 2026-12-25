@@ -34,15 +34,22 @@ bool TagXxx(const std::string& tag, TagAttrs& attrs);
 
 ## 4. GL 与文字资源
 
-`ARTC_HAS_GLES` 选择真实图形实现。合成器同时有无 GL 的 stub 实现，修改公开接口时两处一起更新。
+`ARTC_HAS_GLES` 选择真实图形实现。合成器同时有无 GL 的 stub 实现，修改公开接口时两处一起更新。`GlCaps`（`src/render/gl_caps.{h,cpp}`）在 `Compositor::InitGl()` 中查询当前上下文能力：macOS 桌面端为 OpenGL 4.1 Core（GLSL 410 core），Android GLES3 为 GLSL 300 es，GLES2 回退 GLSL 100。`QuadVertexStream`（`src/render/quad_vertex_stream.{h,cpp}`）在 Core Profile 下统一提供 VAO + 动态流式 VBO，同时保留 GLES2 路径，供 `Compositor` 与 `LayerShaders` 复用。
 
-`STB_TRUETYPE_IMPLEMENTATION` 只在 `glyph_atlas.cpp` 定义；`STB_IMAGE_IMPLEMENTATION` 只在 `compositor.cpp` 定义（ARM64 下默认打开 `STBI_NEON`）。`stb_*.h` 放在 `third_party/stb/`，连同 `src/host/` 私有头都不在 `cmake --install` 时导出。
+`STB_TRUETYPE_IMPLEMENTATION` 只在 `glyph_atlas.cpp` 定义；`STB_IMAGE_IMPLEMENTATION` 只在 `compositor.cpp` 定义（ARM64 下默认打开 `STBI_NEON`）。`stb_*.h` 放在 `third_party/stb/`，连同 `src/host/` 和编译器内部头 `src/render/hlsl_ast.h` 都不在 `cmake --install` 时导出。
 
-`GlyphAtlas` 按 glyph、字号、描边和颜色缓存，最多懒分配 16 页。`Compositor::SetText` 会传入当前活跃文字层占用的页面掩码；页满时优先回收最久未用的非活跃页并单页重传，只有全部页面都被占用时才触发 `Invalidate()` 全量重建。换字体与 `ReleaseGl` 都会清空图集。文字层共享图集纹理，判断是否有内容时需同时检查纹理与 glyph 列表。
+`GlyphAtlas` 按 glyph、字号、描边和颜色缓存，最多懒分配 16 页（`GL_RGBA`）。`Compositor::SetText` 会传入当前活跃文字层占用的页面掩码；页满时优先回收最久未用的非活跃页并单页重传，只有全部页面都被占用时才触发 `Invalidate()` 全量重建。换字体与 `ReleaseGl` 都会清空图集。文字层共享图集纹理，判断是否有内容时需同时检查纹理与 glyph 列表。
 
 GL 模式下 `Compositor::image_cache_` 缓存引用计数的 GPU 纹理句柄（`shared_tex_refs_`）和 32×32 `AlphaGrid`，上传后释放 CPU 端像素缓冲。凡是替换或删除图层纹理的路径都必须走 `ReleaseLayerTexture`；`SetPixels` 原地更新纹理前要先检查 `!IsSharedTexture(l.texture)`，避免改动缓存里的共享纹理。`ResetScene` 保留 `image_cache_`，`ReleaseGl` 统一释放。
 
-视频优先走 GPU YUV420P 路径：`VideoDecoder::ExportStagedYuv420p` 直接暴露解码帧的 `Y/U/V` 平面（及伴生 `*_m.ogv` 的亮度遮罩平面），由 `Compositor::SetYuvPixels` 上传至 `kYuvFs` 片段着色器完成色彩转换与遮罩合成。当其他图层的自定义着色器（如 `textureUser`）跨层采样某个 YUV 视频层时，合成器才按需将其渲染到辅助 FBO 生成 RGBA 纹理；常规播放不分配额外 FBO。非 YUV420P 格式或无 GL 环境自动回退到 `ConvertStaged() + SetPixels()`。
+视频优先走 GPU YUV420P 路径：`VideoDecoder::ExportStagedYuv420p` 直接暴露解码帧的 `Y/U/V` 平面（及伴生 `*_m.ogv` 的亮度遮罩平面），由 `Compositor::SetYuvPixels` 上传至 `kYuvFs` 片段着色器完成色彩转换与遮罩合成。Core Profile / GLES3 下单通道平面使用 `GL_R8`/`GL_RED`（着色器按 `.r` 采样），GLES2 自动回退 `GL_LUMINANCE`。当其他图层的自定义着色器（如 `textureUser`）跨层采样某个 YUV 视频层时，合成器才按需将其渲染到辅助 FBO 生成 RGBA 纹理；常规播放不分配额外 FBO。非 YUV420P 格式或无 GL 环境自动回退到 `ConvertStaged() + SetPixels()`。
+
+自定义图层着色器管线不使用 `std::regex`：
+
+- `src/render/shader_compat.h` 用词法与块级作用域扫描按 `GlCaps` 将内置与游戏 GLSL 100 升级到 GLSL 410 core / GLSL 300 es（已有 `#version 410` / `#version 300 es` 的着色器直接透传）。
+- `src/render/hlsl_preprocess.{h,cpp}` 负责 CP932 注释安全剥离、`#define`/`#if`/`#include` 预处理；`hlsl_{lexer,parser,codegen,glsl}.cpp` 将 D3D9 SM2/3 与 DX11 SM4/5 顶点/片段着色器编译为后端无关的 `EffectProgramIR`（`src/render/shader_ir.h`）。
+- `LayerShaders` 在 `caps.has_ubo` 时用 `std140` UBO（`glBindBufferBase`）传参，GLES2 回退展平 uniform；按 `SamplerDesc` 缓存 `glGenSamplers` 采样器对象并在绘制后解绑；用 `artc_sv_pos_scale` 将 `SV_Position` 校准为左上角逻辑舞台坐标；按 `uses_back` 懒分配 `back`/`capture` FBO，不读 `textureBack` 的效果跳过帧回读；多 pass `technique11` 复用 `raw` ↔ `fore` 乒乓缓冲，MRT 最多支持 4 个目标。
+- `Compositor::LoadShader` 先检查 `ARTC_SHADER_OVERRIDE_DIR`（如 `--transpile-dxbc` 写入的 `Contents/Resources/shaders/`），再经 `PackManager` 探测原路径、`dx11/` 变体和 `.hlsl`/`.glsl` 回退，并将 `PackManager` 接进 `#include` 解析。
 
 ## 5. 资源包与流式读取
 
@@ -73,6 +80,7 @@ Lua 宿主调用使用 `PCallTraceback`，错误附带 Lua 栈。引擎日志经
 | 封包流式 I/O 与视频解码 | `pf8_regressions`、`video_decoder_regressions` |
 | 块纹理解码与 E-mote 网格 | `block_decode_regressions`、`emote_mesh_regressions` |
 | 字形和图层合成 | `glyph_atlas_regressions`、`compositor_index_regressions`、`compositor_regressions` |
+| 着色器编译与后端适配 | `hlsl_glsl_regressions`、`shader_backend_desktop`、`shader_backend_gles` |
 | `[callnative]` 与宿主逻辑 | `host_bridge_regressions`、`mac_host_logic_regressions` |
 | 音频流与对象寿命 | `audio_stream_regressions`、`audio_ownership_regressions`、`apple_audio_regressions` |
 | JNI 与窗口状态 | `android_jni_util_regressions`、`android_renderer_lifecycle_regressions` |
@@ -144,7 +152,7 @@ OpenSL 与 Apple CoreAudio（[audio_apple.mm](../src/platform/apple/audio_apple.
 
 Android 绘制帧用 `eglSwapInterval(1)` 限速；没有交换缓冲或 swap 未限速时保留空闲等待，避免静止场景忙循环。
 
-macOS 宿主位于 `src/host/`（`*.mm` 开启 `-fobjc-arc` 编译）：`mac_main.mm` 负责窗口、菜单与主循环，`mac_dev_script.cpp` 处理命令行参数、自动化脚本回放与截图落盘，`mac_host_bridge.mm` 负责弹窗、输入法、HTTP 与 `iarsys64.dll` 窗口桥接，`mac_gamepad.mm` 接入 `GameController` 手柄。退出前由 `ShutdownMacHostBridge()` 在自动释放池内清理隐藏的输入法辅助窗口。
+macOS 宿主位于 `src/host/`（`*.mm` 开启 `-fobjc-arc` 编译）：`mac_main.mm` 创建 OpenGL 4.1 Core 上下文（`NSOpenGLProfileVersion4_1Core`），用 `MacHostState` 集中管理窗口、主循环与引擎状态；`mac_dev_script.cpp` 处理命令行参数、自动化脚本回放与截图落盘，`mac_host_bridge.mm` 负责弹窗、输入法、HTTP 与 `iarsys64.dll` 窗口桥接，`mac_gamepad.mm` 接入 `GameController` 手柄。退出前由 `ShutdownMacHostBridge()` 在自动释放池内清理隐藏的输入法辅助窗口。
 
 交互运行时优先使用 `CADisplayLink`（macOS 14 以下回退 `CVDisplayLink` / `NSTimer`），通过 `VSyncFramePacer` 在 60Hz 与 120Hz 屏幕上都稳定按 60fps 推进，并保留静止帧跳过 `flushBuffer`。开启 `--frames`、`ARTC_FIXED_CLOCK=1` 等自动化参数时固定走 `NSTimer`。
 
@@ -167,4 +175,4 @@ Android 保留 `libartemis.so`、NativeActivity 入口、JNI 方法以及 C/C++ 
 Darwin 独立构建默认锁定 `CMAKE_OSX_DEPLOYMENT_TARGET=12.0`，可通过 `ARTC_FFMPEG_ROOT`（或 `build-macos.sh --ffmpeg-prefix`）指定由 `tools/build-minimal-ffmpeg-macos.sh` 编译的精简 LGPL FFmpeg 前缀。`tools/artemis-pack-macos.py` 支持两类动态库收敛：
 
 - `--bundle-standalone <stage-dir>`：供发行流水线使用，把 `bin/*` 依赖的非系统 `.dylib` 收集到 `lib/`，重写为 `@loader_path` / `@executable_path/../lib/` 相对路径，清除本机 rpath 并重签名。
-- `.app` 打包：自动根据二进制和 `Contents/Frameworks/*.dylib` 的 Mach-O 头计算 `LSMinimumSystemVersion`；若输入二进制本身已绑定相对路径动态库（如独立发行包中的 `bin/artemis-mac`），未传 `--bundle-libs` 时也会自动将动态库打入 `Contents/Frameworks/`。
+- `.app` 打包：自动根据二进制和 `Contents/Frameworks/*.dylib` 的 Mach-O 头计算 `LSMinimumSystemVersion`；若输入二进制本身已绑定相对路径动态库（如独立发行包中的 `bin/artemis-mac`），未传 `--bundle-libs` 时也会自动将动态库打入 `Contents/Frameworks/`。传入 `--transpile-dxbc` 时（依赖本机 `vkd3d-shader`），只读扫描封包链与散文件中的预编译 DXBC（跳过已有源码回退者），离线转译至 `Contents/Resources/shaders/`，并由启动脚本自动导出 `ARTC_SHADER_OVERRIDE_DIR`，不改动原 `.pfs`。

@@ -50,9 +50,12 @@ python3 tools/artemis-pack-macos.py "$HOME/Games/HENPRI"
 
 # 独立打包（把 FFmpeg 等非系统动态库收进 Contents/Frameworks/ 并重签名，同时拷入 ~/Applications）
 python3 tools/artemis-pack-macos.py "$HOME/Games/HENPRI" --bundle-libs --install-applications
+
+# 若作品包含无源码回退的预编译 DXBC (.cso) 着色器，可附加离线转译（需本机安装 vkd3d-shader）
+python3 tools/artemis-pack-macos.py "$HOME/Games/MyGame" --transpile-dxbc --bundle-libs
 ```
 
-打包脚本会从主 `.exe` 提取图标生成 `AppIcon.icns`，根据二进制与动态库的 Mach-O 头自动填写 `Info.plist` 的 `LSMinimumSystemVersion`，并完成本地 ad-hoc 签名。
+打包脚本会从主 `.exe` 提取图标生成 `AppIcon.icns`，根据二进制与动态库的 Mach-O 头自动填写 `Info.plist` 的 `LSMinimumSystemVersion`，并完成本地 ad-hoc 签名。启用 `--transpile-dxbc` 时，转译后的 GLSL 会写入 `.app` 内的 `Contents/Resources/shaders/`（不修改原 `.pfs` 封包），启动脚本会自动通过 `ARTC_SHADER_OVERRIDE_DIR` 挂载该目录（可用 `--vkd3d-shader <路径>` 或 `ARTC_VKD3D_SHADER` 指定转译器路径）。
 
 如果日后移动了游戏文件夹，双击 `.app` 时会弹窗提示重新选择目录，并将新位置记在 `~/Library/Application Support/<AppName>/game_dir.txt`，后续启动无需重复选择。直接在 Finder 中双击无参的 `artemis-mac` 也会打开文件选择面板。
 
@@ -76,6 +79,7 @@ mkdir -p "$SAVE_DIR"
 - `ARTC_AUTO_SUPERSAMPLE=0`：关闭 Retina 自动超采样（默认开启，最高超采样至 `2.5x`）。
 - `ARTC_TEXT_SHADOW=0`：关闭默认文字阴影。
 - `ARTC_SCREENSHOT_DIR=<目录>`：修改 `⌘⇧S` 截图保存位置（默认在 `~/Library/Application Support/<AppName>/Screenshots/`）。
+- `ARTC_SHADER_OVERRIDE_DIR=<目录>`：指定自定义或离线转译的 GLSL 着色器覆盖目录（优先于封包内着色器加载；使用 `--transpile-dxbc` 打包的 `.app` 会自动指向 `Contents/Resources/shaders/`）。
 - `ARTC_F12_SNAPSHOT=1`：把 `F12` 改为截屏键（默认透传给游戏脚本，例如《HENPRI》用作老板键最小化）。
 
 ## 4. 存档互转

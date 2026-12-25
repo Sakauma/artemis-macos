@@ -34,6 +34,9 @@ python3 tools/artemis-pack-macos.py "/path/to/GameDir"
 
 # 如需内嵌动态库以便拷到未装 Homebrew 的 Mac，加上 --bundle-libs
 python3 tools/artemis-pack-macos.py "/path/to/GameDir" --bundle-libs --install-applications
+
+# 若游戏包含无源码的预编译 DXBC (.cso) 着色器，可附加 --transpile-dxbc（需本机安装 vkd3d-shader）
+python3 tools/artemis-pack-macos.py "/path/to/GameDir" --transpile-dxbc --bundle-libs
 ```
 
 也可以不打包，直接从命令行启动并把存档放到独立目录：
@@ -60,7 +63,7 @@ python3 tools/artemis_save_converter.py mac2win "/path/to/mac/savedata" "/path/t
 
 - **资源包**：`pf6`（明文）与 `pf8`（SHA-1 XOR）封包，`.000–.999` 非连续补丁链，散文件覆盖与纯散文件目录。
 - **脚本与配置**：`.asb` / `.iet` / Lua 5.1.5 及 130 余个常用标签；支持 UTF-8 与 Shift-JIS（CP932）配置与脚本。
-- **画面与文字**：Retina 自动超采样、规则渐变转场、D3D9 HLSL 转 GLSL、多字体混排、内联 `[font]`/`exfont`、注音 `ruby`、描边与阴影，以及基础 E-mote（`.psb`/`.mmo`）立绘播放。
+- **画面与文字**：OpenGL 4.1 Core 渲染、Retina 自动超采样、规则渐变转场、D3D9 SM2/3 与 DX11 SM4/5 HLSL 转 GLSL（支持 `cbuffer`、`Texture2D`、`SamplerState`、多 pass `technique11`、最多 4 目标 MRT，以及 `--transpile-dxbc` 离线转译预编译 DXBC）、多字体混排、内联 `[font]`/`exfont`、注音 `ruby`、描边与阴影，以及基础 E-mote（`.psb`/`.mmo`）立绘播放。
 - **音频与视频**：CoreAudio AudioUnit 输出（Ogg Vorbis 及 `_a`/`_b` 前奏循环）；FFmpeg 流式解码 WMV3/WMAv2/WMAPro/Theora/MP4 与 `*_m.ogv` 透明通道视频，GPU 端完成 YUV420P 与遮罩合成。
 - **Mac 宿主与存档**：60Hz / ProMotion 120Hz 下的 60fps 帧同步、Finder 选包弹窗、游戏目录移动后重定位记忆、`GameController` 手柄支持、`iarsys64.dll` 窗口尺寸调用桥接，以及 `BOWS`/`BOWG`/`BOWX` 存档读写。
 
@@ -68,7 +71,7 @@ python3 tools/artemis_save_converter.py mac2win "/path/to/mac/savedata" "/path/t
 
 - 仅《HENPRI》做过完整流程实测；不同时期的 Artemis 作品可能用到未实现的标签或 Lua 接口，建议先跑 `tools/artemis_doctor.py` 查看缺口。
 - `[callnative]` 仅内置了 `iarsys64.dll` 的窗口接口；依赖 Steamworks、自定义加密壳或其他第三方 `.dll` 的作品无法直接运行。
-- 仅支持 D3D9 风格的 HLSL，尚未支持纯 DX11（`cbuffer` / `Texture2D.Sample`）着色器与 `rft3` 光栅外字；E-mote 的少数高级特性（见 [`src/render/emote_features.h`](src/render/emote_features.h)）会记录日志并跳过。
+- 着色器编译器暂不支持几何/计算/曲面细分着色器（`GS`/`CS`/`HS`/`DS`）及 UAV / `StructuredBuffer` / 非 2D 纹理；尚未支持 `rft3` 光栅外字；E-mote 的少数高级特性（见 [`src/render/emote_features.h`](src/render/emote_features.h)）会记录日志并跳过。
 
 在 M4 MacBook 上以 `1.80x` Retina 超采样运行《HENPRI》时，日常对话阅读整机 SoC 功耗约 `0.38–0.41 W`（较系统待机增加 `30–67 mW`），播放 `1600×900` WMV3 OP 影片时约 `0.79–0.84 W`。完整测试数据见[实测记录](docs/henpri-status.md)。
 
@@ -76,7 +79,7 @@ python3 tools/artemis_save_converter.py mac2win "/path/to/mac/savedata" "/path/t
 
 **Artemis Engine for macOS** is a native Apple Silicon runtime (`artemis-mac`), embeddable C++17 core library (`artemis::core` and Android JNI `libartemis.so`), and porting toolkit for Artemis Engine visual novels. The repository contains engine code and scripts only — supply your own Windows game files.
 
-《HENPRI》 (unmodified Windows v1.0.2 directory) is fully verified on Apple Silicon. Other Artemis titles can be checked ahead of time with `tools/artemis_doctor.py`; games relying on custom archive encryption, non-`iarsys` native DLLs, DX11-only shaders, or unimplemented script tags may require additional engine work.
+《HENPRI》 (unmodified Windows v1.0.2 directory) is fully verified on Apple Silicon using the OpenGL 4.1 Core backend with built-in D3D9 SM2/3 & DX11 SM4/5 HLSL-to-GLSL compilation (plus optional `--transpile-dxbc` offline DXBC transpilation via `vkd3d-shader`). Other Artemis titles can be checked ahead of time with `tools/artemis_doctor.py`; games relying on custom archive encryption, non-`iarsys` native DLLs, geometry/compute/tessellation shaders, or unimplemented script tags may require additional engine work.
 
 ```sh
 # Build native arm64 runtime

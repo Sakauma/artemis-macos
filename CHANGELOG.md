@@ -1,5 +1,14 @@
 # 更新记录
 
+## 未发布 — v4 OpenGL 4.1 Core 与 DX11 SM4/5 着色器管线
+
+- macOS 图形后端升级至 OpenGL 4.1 Core（`NSOpenGLProfileVersion4_1Core` / `kCGLOGLPVersion_GL4_Core`）：新增 `GlCaps` 运行时能力查询与 `QuadVertexStream`（VAO + 动态 VBO，保留 Android GLES2 回退）；Core / GLES3 下 YUV420P 平面改用 `GL_R8`/`GL_RED`；`shader_compat.h` 重写为无 `std::regex` 的词法与作用域感知适配器（GLSL 100 → 410 core / 300 es）。
+- 新增后端无关的着色器中间表示（`src/render/shader_ir.h`）、CP932 注释安全预处理器（`hlsl_preprocess.{h,cpp}`，支持 `#define` / `#if` / `#include`）及无 `std::regex` 的词法/AST/类型推断 HLSL 编译器（`hlsl_{lexer,parser,codegen,glsl}.cpp`），支持 D3D9 SM2/3 与 DX11 SM4/5 顶点/片段着色器（`Texture2D`、`SamplerState`、`.Sample*`/`.Load`/`.GetDimensions`、`cbuffer`/`packoffset` `std140`、`SV_Position`、`SV_Target0..3`、`technique11` 多 pass、类型感知 `mul`、`clip`/`ddx`/`ddy`/位运算，并对 `GS`/`CS`/`HS`/`DS`/UAV 返回结构化报错）。
+- `LayerShaders` 接入 `EffectProgramIR`：支持 UBO（GL 4.1 Core / GLES 3.0）与 GLES2 展平 uniform 双通道、按 `SamplerDesc` 缓存的 `glGenSamplers` 对象池、`SV_Position` 高分屏逻辑坐标校准、多 pass 乒乓渲染、自定义 VS、最多 4 目标 MRT、辅助纹理懒加载，以及按 `uses_back` 懒分配 `textureBack` FBO（不读背景的效果跳过帧回读）。
+- `Compositor::LoadShader` 支持 `ARTC_SHADER_OVERRIDE_DIR` 覆盖目录、`dx11/` 与 `.hlsl`/`.glsl` 智能探测、`PackManager` `#include` 解析及去重诊断提示；`src/host/mac_main.mm` 将宿主顶层全局状态收敛为 `MacHostState`；`cmake --install` 排除编译器内部头 `hlsl_ast.h`。
+- `tools/artemis-pack-macos.py` 新增 `--transpile-dxbc`（依赖 `vkd3d-shader`，只读扫描 VFS 并将无源码回退的预编译 DXBC 离线转译至 `Contents/Resources/shaders/`，启动脚本自动导出 `ARTC_SHADER_OVERRIDE_DIR`，不改动原 `.pfs`）；`tools/artemis_doctor.py` 将支持的 DX11 SM4/5 源码升级为兼容并标记 `dx11-sm4/5`，区分 `DXBC`（提示 `--transpile-dxbc`）与旧版 D3D9 字节码，并保持 `GS`/`CS`/`HS`/`DS` 与 UAV 资源的不兼容告警。
+- 补充 `hlsl_glsl_regressions`、`shader_backend_{desktop,gles}`、OpenGL 4.1 Core CGL 真机像素验证（`compositor_regressions`）及 `test_artemis_packager.py` / `test_artemis_doctor.py` 合成回归测试。
+
 ## 未发布 — v3 渲染优化与独立发行构建
 
 - 新增 `tools/build-minimal-ffmpeg-macos.sh` 与 `--ffmpeg-prefix` / `ARTC_FFMPEG_ROOT`：从源码构建仅含 Artemis 所需解码器的 LGPL FFmpeg 7.1.1（5 个动态库，锁定 `macOS 12.0`），接入 `release.yml` 缓存构建；CI 与 Release 工作流升级至 Node 24 版 Actions。
