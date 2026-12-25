@@ -83,15 +83,25 @@ static std::array<unsigned char,4> At(int x, int y) {
 }
 int main() {
 #if defined(ARTC_TEST_CGL)
-    // macOS-native offscreen context (no ANGLE, no window).
+    // macOS-native offscreen OpenGL 4.1 Core context (no ANGLE, no window).
     CGLPixelFormatObj pix = nullptr; GLint npix = 0;
     CGLPixelFormatAttribute attrs[] = {
+        kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_GL4_Core,
         kCGLPFAAccelerated, kCGLPFAColorSize, (CGLPixelFormatAttribute)24,
         kCGLPFAAlphaSize, (CGLPixelFormatAttribute)8, (CGLPixelFormatAttribute)0};
     Check(!CGLChoosePixelFormat(attrs, &pix, &npix) && pix, "choose CGL pixel format");
     CGLContextObj ctx = nullptr;
     Check(!CGLCreateContext(pix, nullptr, &ctx) && ctx, "create CGL context");
+    CGLReleasePixelFormat(pix);
     Check(CGLSetCurrentContext(ctx) == kCGLNoError, "make CGL context current");
+    {
+        const auto caps = artc::QueryGlCaps();
+        Check(caps.is_core_profile && caps.glsl_version == 410 &&
+              caps.has_ubo && caps.has_sampler_objects && caps.has_mrt &&
+              caps.has_texture_lod_fs && caps.has_texel_fetch &&
+              caps.max_color_attachments >= 4 && caps.max_texture_units >= 16,
+              "CGL context reports OpenGL 4.1 Core GlCaps");
+    }
     {
         GLuint tex = 0;
         glGenTextures(1, &tex);
@@ -2962,6 +2972,711 @@ int main() {
               glGetError() == GL_NO_ERROR,
               "all-pinned overflow triggers WasReset() full rebuild cleanly with GL_NO_ERROR");
         ga.Shutdown();
+    }
+
+    // ---- Phase 2: DX11 SM4/5 Runtime ABI & 8 GPU Pixel Verification Tests ----
+    {
+        const auto caps = artc::QueryGlCaps();
+#if defined(ARTC_TEST_CGL)
+        Check(caps.is_core_profile && caps.has_ubo && caps.has_sampler_objects &&
+              caps.has_texel_fetch && caps.has_mrt,
+              "Phase 2 DX11 GPU tests require OpenGL 4.1 Core capabilities");
+#endif
+        // Build a synthetic PF8 pack containing 100% synthetic DX11 HLSL shaders,
+        // an included header, a synthetic DXBC blob, and a synthetic auxiliary TGA.
+        auto make_solid_tga = [](int tw, int th, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+            std::vector<unsigned char> tga(18, 0);
+            tga[2] = 2;
+            tga[12] = static_cast<unsigned char>(tw & 255);
+            tga[13] = static_cast<unsigned char>((tw >> 8) & 255);
+            tga[14] = static_cast<unsigned char>(th & 255);
+            tga[15] = static_cast<unsigned char>((th >> 8) & 255);
+            tga[16] = 32;
+            tga[17] = 0x28; // top-left origin, 8-bit alpha
+            for (int i = 0; i < tw * th; ++i) {
+                tga.insert(tga.end(), {b, g, r, a});
+            }
+            return tga;
+        };
+
+        const std::string inc_common = R"(
+#define ARTC_SYNTH_BIAS_SCALE 1.0
+float3 apply_bias(float3 c, float b) {
+    return saturate(c + b * ARTC_SYNTH_BIAS_SCALE);
+}
+)";
+        // Test 1: DX11 cbuffer dynamic params + Texture2D.Sample + #include
+        const std::string sh_cbuffer = R"(
+#include "common.hlsl"
+cbuffer Params : register(b0) {
+    float4 tint;
+    float bias;
+};
+Texture2D textureFore : register(t0);
+SamplerState sFore : register(s0) {
+    Filter = MIN_MAG_MIP_POINT;
+    AddressU = CLAMP;
+    AddressV = CLAMP;
+};
+struct PS_IN {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+float4 ps(PS_IN input) : SV_Target {
+    float4 c = textureFore.Sample(sFore, input.uv);
+    return float4(apply_bias(c.rgb * tint.rgb, bias), c.a * tint.a);
+}
+)";
+        // Test 2A: POINT + WRAP sampler state
+        const std::string sh_point_wrap = R"(
+Texture2D srcTex : register(t1);
+SamplerState sPointWrap : register(s0) {
+    Filter = MIN_MAG_MIP_POINT;
+    AddressU = WRAP;
+    AddressV = WRAP;
+};
+struct PS_IN { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 ps(PS_IN input) : SV_Target {
+    return srcTex.Sample(sPointWrap, input.uv * 2.0);
+}
+)";
+        // Test 2B: LINEAR + CLAMP sampler state (sampling the exact same texture)
+        const std::string sh_linear_clamp = R"(
+Texture2D srcTex : register(t1);
+SamplerState sLinearClamp : register(s0) {
+    Filter = MIN_MAG_MIP_LINEAR;
+    AddressU = CLAMP;
+    AddressV = CLAMP;
+};
+struct PS_IN { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 ps(PS_IN input) : SV_Target {
+    return srcTex.Sample(sLinearClamp, input.uv * 2.0);
+}
+)";
+        // Test 3: Texture2D.Load(int3(x,y,0)) + GetDimensions(w,h)
+        const std::string sh_load_dims = R"(
+Texture2D srcTex : register(t1);
+struct PS_IN { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 ps(PS_IN input) : SV_Target {
+    uint w, h;
+    srcTex.GetDimensions(w, h);
+    int tx = clamp(int(floor(input.uv.x * float(w))), 0, int(w) - 1);
+    int ty = clamp(int(floor(input.uv.y * float(h))), 0, int(h) - 1);
+    float4 texel = srcTex.Load(int3(tx, ty, 0));
+    float ok = (w == 4u && h == 4u) ? 1.0 : 0.0;
+    return float4(texel.rgb * ok, 1.0);
+}
+)";
+        // Test 4: SV_Position top-left stage coordinate alignment (1.0x & 1.8x)
+        const std::string sh_sv_pos = R"(
+struct PS_IN { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 ps(PS_IN input) : SV_Target {
+    int cx = int(floor(input.pos.x / 4.0));
+    int cy = int(floor(input.pos.y / 4.0));
+    float checker = (((cx + cy) & 1) == 0) ? 1.0 : 0.0;
+    float topHalf = (input.pos.y < 16.0) ? 1.0 : 0.0;
+    float leftHalf = (input.pos.x < 16.0) ? 1.0 : 0.0;
+    return float4(checker, topHalf, leftHalf, 1.0);
+}
+)";
+        // Test 5: mul(v, M) (left half) and mul(M, v) (right half) with asymmetric matrix
+        const std::string sh_mul_mat = R"(
+cbuffer MatParams : register(b0) {
+    float4x4 colorMat;
+};
+Texture2D textureFore : register(t0);
+SamplerState sFore : register(s0) {
+    Filter = MIN_MAG_MIP_POINT;
+    AddressU = CLAMP;
+    AddressV = CLAMP;
+};
+struct PS_IN { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 ps(PS_IN input) : SV_Target {
+    float4 c = textureFore.Sample(sFore, input.uv);
+    float4 v = float4(c.rgb, 1.0);
+    float4 outv = (input.uv.x < 0.5) ? mul(v, colorMat) : mul(colorMat, v);
+    return float4(saturate(outv.rgb), 1.0);
+}
+)";
+        // Test 6: clip() discard + ddx/ddy screen-space gradient
+        const std::string sh_clip_deriv = R"(
+struct PS_IN { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 ps(PS_IN input) : SV_Target {
+    clip(input.uv.x - 0.5);
+    float gx = abs(ddx(input.uv.x * 16.0));
+    float gy = abs(ddy(input.uv.y * 8.0));
+    return float4(gx, 0.0, gy, 1.0);
+}
+)";
+        // Test 7: 2-pass technique11 horizontal + vertical ping-pong blur
+        const std::string sh_blur_2pass = R"(
+Texture2D textureFore : register(t0);
+SamplerState sLin : register(s0) {
+    Filter = MIN_MAG_MIP_POINT;
+    AddressU = CLAMP;
+    AddressV = CLAMP;
+};
+struct PS_IN { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 ps_horiz(PS_IN input) : SV_Target {
+    float dx = 2.0 / 32.0;
+    float4 c0 = textureFore.Sample(sLin, input.uv + float2(-dx, 0.0));
+    float4 c1 = textureFore.Sample(sLin, input.uv);
+    float4 c2 = textureFore.Sample(sLin, input.uv + float2(dx, 0.0));
+    return float4((c0.rgb + c1.rgb + c2.rgb) / 3.0, 1.0);
+}
+float4 ps_vert(PS_IN input) : SV_Target {
+    float dy = 2.0 / 32.0;
+    float4 c0 = textureFore.Sample(sLin, input.uv + float2(0.0, -dy));
+    float4 c1 = textureFore.Sample(sLin, input.uv);
+    float4 c2 = textureFore.Sample(sLin, input.uv + float2(0.0, dy));
+    return float4((c0.rgb + c1.rgb + c2.rgb) / 3.0, 1.0);
+}
+technique11 Blur2D {
+    pass P0 {
+        SetPixelShader(CompileShader(ps_5_0, ps_horiz()));
+    }
+    pass P1 {
+        SetPixelShader(CompileShader(ps_5_0, ps_vert()));
+    }
+}
+)";
+        // Test 8: uses_back == false vs uses_back == true
+        const std::string sh_no_back = R"(
+Texture2D textureFore : register(t0);
+SamplerState s0 : register(s0);
+struct PS_IN { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 ps(PS_IN input) : SV_Target {
+    float4 c = textureFore.Sample(s0, input.uv);
+    return float4(c.r * 0.5, c.g, c.b, c.a);
+}
+)";
+        const std::string sh_uses_back = R"(
+Texture2D textureFore : register(t0);
+Texture2D textureBack : register(t1);
+SamplerState s0 : register(s0);
+struct PS_IN { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 ps(PS_IN input) : SV_Target {
+    float4 f = textureFore.Sample(s0, input.uv);
+    float4 b = textureBack.Sample(s0, input.uv);
+    return float4(lerp(f.rgb, b.rgb, 0.5), 1.0);
+}
+)";
+        // Bonus: aux static texture + dx11/ smart probe + DXBC override probe
+        const std::string sh_aux_tex = R"(
+Texture2D auxLut : register(t1);
+SamplerState s0 : register(s0) {
+    Filter = MIN_MAG_MIP_POINT;
+    AddressU = CLAMP;
+    AddressV = CLAMP;
+};
+struct PS_IN { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 ps(PS_IN input) : SV_Target {
+    return auxLut.Sample(s0, input.uv);
+}
+)";
+        const std::vector<unsigned char> fake_dxbc = {'D', 'X', 'B', 'C', 0, 0, 0, 0, 1, 0, 0, 0};
+
+        std::vector<std::pair<std::string, std::vector<unsigned char>>> dx11_files;
+        auto add_text = [&](const std::string &k, const std::string &v) {
+            dx11_files.push_back({k, {v.begin(), v.end()}});
+        };
+        add_text("shader/common.hlsl", inc_common);
+        add_text("shader/cbuffer_test.hlsl", sh_cbuffer);
+        add_text("shader/point_wrap.hlsl", sh_point_wrap);
+        add_text("shader/linear_clamp.hlsl", sh_linear_clamp);
+        add_text("shader/load_dims.hlsl", sh_load_dims);
+        add_text("shader/sv_pos.hlsl", sh_sv_pos);
+        add_text("shader/mul_mat.hlsl", sh_mul_mat);
+        add_text("shader/clip_deriv.hlsl", sh_clip_deriv);
+        add_text("shader/blur_2pass.hlsl", sh_blur_2pass);
+        add_text("shader/no_back.hlsl", sh_no_back);
+        add_text("shader/uses_back.hlsl", sh_uses_back);
+        add_text("shader/dx11/probed_aux.hlsl", sh_aux_tex);
+        dx11_files.push_back({"shader/only_dxbc.cso", fake_dxbc});
+        dx11_files.push_back({"lut/cyan.tga", make_solid_tga(2, 2, 0, 220, 180, 255)});
+
+        std::vector<unsigned char> dx11_pack{'p', 'f', '8'};
+        auto put_u32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; ++i) dx11_pack.push_back(static_cast<unsigned char>((v >> (8 * i)) & 255));
+        };
+        uint32_t idx_sz = 4;
+        for (const auto &f : dx11_files) idx_sz += 16u + static_cast<uint32_t>(f.first.size());
+        put_u32(idx_sz);
+        put_u32(static_cast<uint32_t>(dx11_files.size()));
+        uint32_t data_off = 7u + idx_sz;
+        for (const auto &f : dx11_files) {
+            put_u32(static_cast<uint32_t>(f.first.size()));
+            dx11_pack.insert(dx11_pack.end(), f.first.begin(), f.first.end());
+            put_u32(0);
+            put_u32(data_off);
+            put_u32(static_cast<uint32_t>(f.second.size()));
+            data_off += static_cast<uint32_t>(f.second.size());
+        }
+        for (const auto &f : dx11_files) {
+            dx11_pack.insert(dx11_pack.end(), f.second.begin(), f.second.end());
+        }
+        const auto dx11_pack_path = std::filesystem::temp_directory_path() /
+            ("artemis-dx11-tests-" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".pfs");
+        {
+            std::ofstream out(dx11_pack_path, std::ios::binary);
+            out.write(reinterpret_cast<const char *>(dx11_pack.data()),
+                      static_cast<std::streamsize>(dx11_pack.size()));
+        }
+        artc::PackManager dx11_packs;
+        Check(dx11_packs.OpenChain(dx11_pack_path.string(), {0}), "open synthetic DX11 shader pack");
+
+        // 1) DX11 cbuffer dynamic params + Texture2D.Sample + #include
+        {
+            artc::Compositor d1;
+            d1.Init(32, 32);
+            d1.SetPackManager(&dx11_packs);
+            Check(d1.LoadShader("cb_sample", "shader/cbuffer_test.hlsl"),
+                  "DX11 test 1: compile cbuffer + Texture2D.Sample + #include");
+            const uint8_t quad2x2[] = {
+                200, 100,  50, 255,   50, 200, 100, 255,
+                100,  50, 200, 255,  120, 120, 120, 255,
+            };
+            Check(d1.SetPixels("1", quad2x2, 2, 2), "DX11 test 1: upload 2x2 synthetic texture");
+            d1.SetProps("1", {{"w", "32"}, {"h", "32"}, {"shader", "cb_sample"},
+                              {"Params.tint", "0.5, 1.0, 0.5, 1.0"}, {"bias", "0.1"}});
+            glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+            glViewport(0, 0, 32, 32);
+            d1.Draw();
+            auto tl = At(4, 4);
+            auto tr = At(24, 4);
+            Check(abs(tl[0] - 126) <= 3 && abs(tl[1] - 126) <= 3 && abs(tl[2] - 51) <= 3 &&
+                  abs(tr[0] - 51) <= 3 && abs(tr[1] - 226) <= 3 && abs(tr[2] - 76) <= 3,
+                  "DX11 test 1: cbuffer Params.tint + bias + Texture2D.Sample per-pixel match");
+
+            // Dynamic parameter update without reloading shader:
+            d1.SetProps("1", {{"Params.tint", "1.0, 0.25, 0.0, 1.0"}, {"bias", "0.0"}});
+            d1.Draw();
+            tl = At(4, 4);
+            Check(abs(tl[0] - 200) <= 3 && abs(tl[1] - 25) <= 3 && tl[2] <= 2,
+                  "DX11 test 1: dynamic cbuffer UBO update changes rendered pixels immediately");
+
+            // Layer parameter isolation (no UBO state leakage):
+            d1.SetProps("1", {{"visible", "0"}});
+            Check(d1.SetPixels("2", quad2x2, 2, 2), "DX11 test 1: second layer");
+            d1.SetProps("2", {{"w", "32"}, {"h", "32"}, {"shader", "cb_sample"}});
+            d1.Draw();
+            tl = At(4, 4);
+            Check(tl[0] == 0 && tl[1] == 0 && tl[2] == 0 && glGetError() == GL_NO_ERROR,
+                  "DX11 test 1: zero-initialized cbuffer does not leak previous layer state");
+            d1.Shutdown();
+        }
+
+        // 2) Same texture with POINT+WRAP vs LINEAR+CLAMP SamplerState objects
+        if (caps.has_sampler_objects) {
+            artc::Compositor d2;
+            d2.Init(32, 32);
+            d2.SetPackManager(&dx11_packs);
+            Check(d2.LoadShader("pw", "shader/point_wrap.hlsl") &&
+                  d2.LoadShader("lc", "shader/linear_clamp.hlsl"),
+                  "DX11 test 2: compile POINT+WRAP and LINEAR+CLAMP shaders");
+            const uint8_t rb2x1[] = {255, 0, 0, 255, 0, 0, 255, 255};
+            Check(d2.SetPixels("src", rb2x1, 2, 1), "DX11 test 2: upload 2x1 red/blue texture");
+            const auto *src_layer = d2.FindLayerById("src");
+            Check(src_layer && src_layer->texture != 0, "DX11 test 2: src texture handle");
+            const GLuint src_tex = src_layer->texture;
+            // Explicitly pin the underlying texture's own params to LINEAR + CLAMP_TO_EDGE.
+            glBindTexture(GL_TEXTURE_2D, src_tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            d2.SetProps("src", {{"visible", "0"}});
+
+            const uint8_t dummy[4] = {255, 255, 255, 255};
+            Check(d2.SetPixels("canvas", dummy, 1, 1), "DX11 test 2: canvas layer");
+            glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+            glViewport(0, 0, 32, 32);
+
+            // Draw with POINT + WRAP: at x=20 (uv.x=0.64 -> u=1.28 -> wraps to 0.28 -> red),
+            // at x=28 (uv.x=0.89 -> u=1.78 -> wraps to 0.78 -> blue).
+            d2.SetProps("canvas", {{"w", "32"}, {"h", "32"}, {"shader", "pw"}, {"srcTex", "src"}});
+            d2.Draw();
+            const auto pw_wrap_red = At(20, 16);
+            const auto pw_wrap_blue = At(28, 16);
+            const auto pw_mid = At(8, 16);
+            Check(pw_wrap_red[0] > 240 && pw_wrap_red[2] < 15 &&
+                  pw_wrap_blue[0] < 15 && pw_wrap_blue[2] > 240 &&
+                  ((pw_mid[0] > 240 && pw_mid[2] < 15) || (pw_mid[0] < 15 && pw_mid[2] > 240)),
+                  "DX11 test 2: POINT+WRAP wraps UV>1 and produces crisp nearest texels");
+
+            // Draw exact same texture with LINEAR + CLAMP: at x=8 (uv.x=0.265 -> u=0.53 -> blended
+            // purple between red & blue), at x=20 (u=1.28 -> clamps to 1.0 -> pure blue!).
+            d2.SetProps("canvas", {{"shader", "lc"}, {"srcTex", "src"}});
+            d2.Draw();
+            const auto lc_clamped = At(20, 16);
+            const auto lc_mid = At(8, 16);
+            Check(lc_clamped[0] < 15 && lc_clamped[2] > 240 &&
+                  lc_mid[0] > 80 && lc_mid[0] < 175 && lc_mid[2] > 80 && lc_mid[2] < 175,
+                  "DX11 test 2: LINEAR+CLAMP clamps UV>1 and blends linearly at midpoint");
+            Check(abs(int(pw_wrap_red[0]) - int(lc_clamped[0])) > 200,
+                  "DX11 test 2: same texture renders distinct pixels under POINT+WRAP vs LINEAR+CLAMP");
+
+            // Verify underlying texture object's own GL parameters were NOT mutated!
+            GLint min_f = 0, wrap_s = 0;
+            glBindTexture(GL_TEXTURE_2D, src_tex);
+            glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &min_f);
+            glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, &wrap_s);
+            Check(min_f == GL_LINEAR && wrap_s == GL_CLAMP_TO_EDGE && glGetError() == GL_NO_ERROR,
+                  "DX11 test 2: SamplerState pool via glBindSampler never mutates texture parameters");
+            d2.Shutdown();
+        }
+
+        // 3) Texture2D.Load(int3(x,y,0)) + GetDimensions(w,h) exact texel fetch
+        if (caps.has_texel_fetch) {
+            artc::Compositor d3;
+            d3.Init(32, 32);
+            d3.SetPackManager(&dx11_packs);
+            Check(d3.LoadShader("load_dims", "shader/load_dims.hlsl"),
+                  "DX11 test 3: compile Load + GetDimensions shader");
+            std::vector<uint8_t> grid4x4(4 * 4 * 4);
+            for (int ty = 0; ty < 4; ++ty) {
+                for (int tx = 0; tx < 4; ++tx) {
+                    const size_t idx = static_cast<size_t>((ty * 4 + tx) * 4);
+                    grid4x4[idx + 0] = static_cast<uint8_t>(tx * 60 + 20);
+                    grid4x4[idx + 1] = static_cast<uint8_t>(ty * 60 + 20);
+                    grid4x4[idx + 2] = static_cast<uint8_t>((tx + ty) * 30 + 10);
+                    grid4x4[idx + 3] = 255;
+                }
+            }
+            Check(d3.SetPixels("grid", grid4x4.data(), 4, 4), "DX11 test 3: upload 4x4 texel grid");
+            d3.SetProps("grid", {{"visible", "0"}});
+            const uint8_t dummy[4] = {255, 255, 255, 255};
+            Check(d3.SetPixels("canvas", dummy, 1, 1), "DX11 test 3: canvas");
+            d3.SetProps("canvas", {{"w", "32"}, {"h", "32"}, {"shader", "load_dims"}, {"srcTex", "grid"}});
+            glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+            glViewport(0, 0, 32, 32);
+            d3.Draw();
+            const auto p00 = At(4, 4);
+            const auto p30 = At(28, 4);
+            const auto p03 = At(4, 28);
+            const auto p33 = At(28, 28);
+            Check(abs(p00[0] - 20) <= 1 && abs(p00[1] - 20) <= 1 && abs(p00[2] - 10) <= 1 &&
+                  abs(p30[0] - 200) <= 1 && abs(p30[1] - 20) <= 1 && abs(p30[2] - 100) <= 1 &&
+                  abs(p03[0] - 20) <= 1 && abs(p03[1] - 200) <= 1 && abs(p03[2] - 100) <= 1 &&
+                  abs(p33[0] - 200) <= 1 && abs(p33[1] - 200) <= 1 && abs(p33[2] - 190) <= 1 &&
+                  glGetError() == GL_NO_ERROR,
+                  "DX11 test 3: Texture2D.Load + GetDimensions fetches exact 4x4 texels");
+            d3.Shutdown();
+        }
+
+        // 4) SV_Position top-left checkerboard alignment at 1.0x and 1.8x supersampling
+        {
+            auto verify_sv_pos = [&](float scale, bool with_coverage) {
+                artc::Compositor d4;
+                d4.SetDisplayScale(scale);
+                d4.Init(32, 32);
+                d4.SetPackManager(&dx11_packs);
+                Check(d4.LoadShader("sv_pos", "shader/sv_pos.hlsl"),
+                      "DX11 test 4: compile SV_Position checkerboard shader");
+                const uint8_t dummy[4] = {255, 255, 255, 255};
+                Check(d4.SetPixels("1", dummy, 1, 1), "DX11 test 4: quad layer");
+                std::map<std::string, std::string> props = {
+                    {"w", "32"}, {"h", "32"}, {"shader", "sv_pos"}};
+                if (with_coverage) {
+                    props["intermediate_render"] = "1";
+                    props["clip"] = "0,0,32,32";
+                }
+                d4.SetProps("1", props);
+                glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+                glViewport(0, 0, 32, 32);
+                d4.Draw();
+
+                artc::SnapshotImage snap;
+                Check(d4.Snapshot(snap), "DX11 test 4: snapshot rendered scene");
+                if (scale > 1.5f) {
+                    Check(snap.width >= 56 && snap.height >= 56,
+                          "DX11 test 4: 1.8x supersampling allocates supersampled scene FBO");
+                }
+                auto check_logical = [&](int lx, int ly, int er, int eg, int eb, const char *label) {
+                    const auto px = At(lx, ly);
+                    Check(abs(int(px[0]) - er) <= 8 && abs(int(px[1]) - eg) <= 8 &&
+                          abs(int(px[2]) - eb) <= 8, label);
+                    const int sx = std::clamp(int((lx + 0.5f) * snap.width / 32.0f), 0, snap.width - 1);
+                    const int sy = std::clamp(int((ly + 0.5f) * snap.height / 32.0f), 0, snap.height - 1);
+                    const size_t off = static_cast<size_t>((sy * snap.width + sx) * 4);
+                    Check(abs(int(snap.rgba[off + 0]) - er) <= 8 &&
+                          abs(int(snap.rgba[off + 1]) - eg) <= 8 &&
+                          abs(int(snap.rgba[off + 2]) - eb) <= 8, label);
+                };
+                check_logical(2, 2, 255, 255, 255, "DX11 test 4: SV_Position cell (0,0) top-left");
+                check_logical(6, 2, 0, 255, 255, "DX11 test 4: SV_Position cell (1,0) top-left");
+                check_logical(2, 6, 0, 255, 255, "DX11 test 4: SV_Position cell (0,1) top-left");
+                check_logical(6, 6, 255, 255, 255, "DX11 test 4: SV_Position cell (1,1) top-left");
+                check_logical(26, 2, 255, 255, 0, "DX11 test 4: SV_Position top-right quadrant");
+                check_logical(2, 26, 255, 0, 255, "DX11 test 4: SV_Position bottom-left quadrant");
+                check_logical(26, 26, 255, 0, 0, "DX11 test 4: SV_Position bottom-right quadrant");
+                Check(glGetError() == GL_NO_ERROR, "DX11 test 4: GL_NO_ERROR");
+                d4.Shutdown();
+            };
+            verify_sv_pos(1.0f, false);
+            verify_sv_pos(1.8f, false);
+            verify_sv_pos(1.8f, true); // also verifies top_down FBO path at 1.8x
+        }
+
+        // 5) mul(v, M) and mul(M, v) asymmetric 4x4 color transform matrix check
+        {
+            artc::Compositor d5;
+            d5.Init(32, 32);
+            d5.SetPackManager(&dx11_packs);
+            Check(d5.LoadShader("mul_mat", "shader/mul_mat.hlsl"),
+                  "DX11 test 5: compile mul(v,M)/mul(M,v) shader");
+            const uint8_t src_col[4] = {200, 100, 40, 255};
+            Check(d5.SetPixels("1", src_col, 1, 1), "DX11 test 5: upload color layer");
+            // Row-major M:
+            //   row 0 = (0, 1, 0, 0)
+            //   row 1 = (0, 0, 1, 0)
+            //   row 2 = (0.5, 0, 0, 0)
+            //   row 3 = (0.1, 0.2, 0, 1)
+            // mul(v, M) -> (0.5*B+0.1, R+0.2, G) = (46, 251, 100)
+            // mul(M, v) -> (G, B, 0.5*R)         = (100, 40, 100)
+            d5.SetProps("1", {{"w", "32"}, {"h", "32"}, {"shader", "mul_mat"},
+                              {"MatParams.colorMat",
+                               "0,1,0,0, 0,0,1,0, 0.5,0,0,0, 0.1,0.2,0,1"}});
+            glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+            glViewport(0, 0, 32, 32);
+            d5.Draw();
+            const auto left_vm = At(8, 16);
+            const auto right_mv = At(24, 16);
+            Check(abs(int(left_vm[0]) - 46) <= 3 && abs(int(left_vm[1]) - 251) <= 3 &&
+                  abs(int(left_vm[2]) - 100) <= 3,
+                  "DX11 test 5: mul(v, M) matches row-vector matrix product");
+            Check(abs(int(right_mv[0]) - 100) <= 3 && abs(int(right_mv[1]) - 40) <= 3 &&
+                  abs(int(right_mv[2]) - 100) <= 3 && glGetError() == GL_NO_ERROR,
+                  "DX11 test 5: mul(M, v) matches column-vector matrix product");
+            d5.Shutdown();
+        }
+
+        // 6) clip() pixel discard and ddx/ddy gradient output check
+        {
+            artc::Compositor d6;
+            d6.Init(32, 32);
+            d6.SetPackManager(&dx11_packs);
+            Check(d6.LoadShader("clip_deriv", "shader/clip_deriv.hlsl"),
+                  "DX11 test 6: compile clip + ddx/ddy shader");
+            Check(d6.SetPixels("1", green, 1, 1), "DX11 test 6: green background");
+            d6.SetProps("1", {{"w", "32"}, {"h", "32"}});
+            const uint8_t white_px[4] = {255, 255, 255, 255};
+            Check(d6.SetPixels("2", white_px, 1, 1), "DX11 test 6: foreground");
+            d6.SetProps("2", {{"w", "32"}, {"h", "32"}, {"shader", "clip_deriv"}});
+            glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+            glViewport(0, 0, 32, 32);
+            d6.Draw();
+            const auto clipped = At(8, 16);
+            const auto grad = At(24, 16);
+            Check(clipped[0] < 5 && clipped[1] > 250 && clipped[2] < 5,
+                  "DX11 test 6: clip() discards left half revealing green background");
+            Check(abs(int(grad[0]) - 128) <= 4 && grad[1] < 5 &&
+                  abs(int(grad[2]) - 64) <= 4 && glGetError() == GL_NO_ERROR,
+                  "DX11 test 6: ddx/ddy screen-space derivatives render expected gradient");
+            d6.Shutdown();
+        }
+
+        // 7) 2-pass technique11 horizontal + vertical ping-pong blur check
+        {
+            artc::Compositor d7;
+            d7.Init(32, 32);
+            d7.SetPackManager(&dx11_packs);
+            Check(d7.LoadShader("blur2", "shader/blur_2pass.hlsl"),
+                  "DX11 test 7: compile 2-pass technique11 blur shader");
+            std::vector<uint8_t> dot_img(32 * 32 * 4, 0);
+            for (int yy = 0; yy < 32; ++yy) {
+                for (int xx = 0; xx < 32; ++xx) {
+                    const size_t off = static_cast<size_t>((yy * 32 + xx) * 4);
+                    // 6x6 white square [13..18]x[13..18] so +/-2px taps at (16,16) hit 3/3,
+                    // (11,16) & (16,11) hit 1/3 (~85), and diagonal (11,11) hits 1/9 (~28).
+                    const bool in_sq = (xx >= 13 && xx < 19 && yy >= 13 && yy < 19);
+                    dot_img[off + 0] = in_sq ? 255 : 0;
+                    dot_img[off + 1] = in_sq ? 255 : 0;
+                    dot_img[off + 2] = in_sq ? 255 : 0;
+                    dot_img[off + 3] = 255;
+                }
+            }
+            Check(d7.SetPixels("1", dot_img.data(), 32, 32), "DX11 test 7: upload 32x32 center square");
+            d7.SetProps("1", {{"w", "32"}, {"h", "32"}, {"shader", "blur2"}});
+            glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+            glViewport(0, 0, 32, 32);
+            d7.Draw();
+            const auto center = At(16, 16);
+            const auto horiz = At(11, 16);
+            const auto vert = At(16, 11);
+            const auto diag = At(11, 11);
+            const auto far_bg = At(2, 2);
+            Check(center[0] > 230 &&
+                  horiz[0] >= 65 && horiz[0] <= 110 &&
+                  vert[0] >= 65 && vert[0] <= 110 &&
+                  diag[0] >= 18 && diag[0] <= 42 &&
+                  far_bg[0] <= 3 && glGetError() == GL_NO_ERROR,
+                  "DX11 test 7: 2-pass technique11 ping-pong blurs both horizontally and vertically (including diagonal)");
+            d7.Shutdown();
+        }
+
+        // 8) Explicit regression assertion: uses_back == false effects skip back FBO allocation & copy
+        {
+            artc::Compositor d8;
+            d8.Init(32, 32);
+            d8.SetPackManager(&dx11_packs);
+            Check(d8.LoadShader("no_back", "shader/no_back.hlsl") &&
+                  d8.LoadShader("uses_back", "shader/uses_back.hlsl"),
+                  "DX11 test 8: load uses_back=false and uses_back=true shaders");
+            Check(d8.SetPixels("1", blue, 1, 1) && d8.SetPixels("2", red, 1, 1),
+                  "DX11 test 8: background + foreground layers");
+            d8.SetProps("1", {{"w", "32"}, {"h", "32"}});
+            d8.SetProps("2", {{"w", "32"}, {"h", "32"}});
+            glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+            glViewport(0, 0, 32, 32);
+
+            d8.ResetShaderStats();
+            // Built-in filters: negative, grayscale, colormultiply -> ZERO back allocation/copy.
+            d8.SetProps("2", {{"negative", "1"}});
+            d8.Draw();
+            d8.SetProps("2", {{"negative", "0"}, {"grayscale", "1"}});
+            d8.Draw();
+            d8.SetProps("2", {{"grayscale", "0"}, {"colormultiply", "0x808080"}});
+            d8.Draw();
+            Check(d8.Shaders().Stats().begin_calls == 3 &&
+                  d8.Shaders().Stats().back_allocations == 0 &&
+                  d8.Shaders().Stats().back_captures == 0 &&
+                  !d8.Shaders().HasBackSurfaceAllocated(0),
+                  "DX11 test 8: built-in negative/grayscale/colormultiply never allocate or copy back FBO");
+
+            // Custom DX11 shader with uses_back == false -> still ZERO back allocation/copy.
+            d8.SetProps("2", {{"colormultiply", "0xffffff"}, {"shader", "no_back"}});
+            const auto *l2 = d8.FindLayerById("2");
+            Check(l2 && !d8.Shaders().EffectUsesBack(l2->effect),
+                  "DX11 test 8: no_back shader reports uses_back == false");
+            d8.Draw();
+            const auto p_noback = Pixel();
+            Check(abs(int(p_noback[0]) - 128) <= 3 && p_noback[1] == 0 && p_noback[2] == 0 &&
+                  d8.Shaders().Stats().begin_calls == 4 &&
+                  d8.Shaders().Stats().back_allocations == 0 &&
+                  d8.Shaders().Stats().back_captures == 0 &&
+                  !d8.Shaders().HasBackSurfaceAllocated(0),
+                  "DX11 test 8: custom uses_back==false shader renders without allocating/copying back FBO");
+
+            // Custom DX11 shader with uses_back == true -> lazily allocates & captures real blue back!
+            d8.SetProps("2", {{"shader", "uses_back"}});
+            l2 = d8.FindLayerById("2");
+            Check(l2 && d8.Shaders().EffectUsesBack(l2->effect),
+                  "DX11 test 8: uses_back shader reports uses_back == true");
+            d8.Draw();
+            const auto p_back = Pixel();
+            Check(abs(int(p_back[0]) - 128) <= 3 && p_back[1] == 0 && abs(int(p_back[2]) - 128) <= 3 &&
+                  d8.Shaders().HasBackSurfaceAllocated(0) &&
+                  d8.Shaders().Stats().back_allocations == 1 &&
+                  d8.Shaders().Stats().back_captures == 1 &&
+                  glGetError() == GL_NO_ERROR,
+                  "DX11 test 8: uses_back==true shader lazily allocates back FBO once and blends real background");
+
+            // Bonus: LoadShader smart dx11/ probing + lazy auxiliary static texture + DXBC override dir.
+            Check(d8.LoadShader("probed_aux", "shader/probed_aux.glsl"),
+                  "DX11 bonus: LoadShader probes shader/dx11/probed_aux.hlsl from shader/probed_aux.glsl");
+            d8.SetProps("2", {{"shader", "probed_aux"}, {"auxLut", "lut/cyan.tga"}});
+            d8.Draw();
+            const auto p_aux = Pixel();
+            Check(p_aux[0] < 5 && abs(int(p_aux[1]) - 220) <= 3 && abs(int(p_aux[2]) - 180) <= 3,
+                  "DX11 bonus: custom Texture2D lazy-loads static auxiliary texture from PackManager");
+
+            // DXBC without override fails cleanly (no crash), then succeeds via SetShaderOverrideDir.
+            Check(!d8.LoadShader("dxbc_only", "shader/only_dxbc.cso"),
+                  "DX11 bonus: precompiled DXBC without override returns false with diagnostic");
+            const auto ov_dir = std::filesystem::temp_directory_path() /
+                ("artemis-shader-ov-" +
+                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            std::filesystem::create_directories(ov_dir / "shader");
+            {
+                std::ofstream ov(ov_dir / "shader" / "only_dxbc.glsl");
+                ov << "precision mediump float; void main(){ gl_FragColor = vec4(0.0, 1.0, 0.5, 1.0); }\n";
+            }
+            d8.SetShaderOverrideDir(ov_dir.string());
+            Check(d8.LoadShader("dxbc_only", "shader/only_dxbc.cso"),
+                  "DX11 bonus: SetShaderOverrideDir resolves offline-transpiled GLSL for DXBC entry");
+            d8.SetProps("2", {{"shader", "dxbc_only"}});
+            d8.Draw();
+            const auto p_ov = Pixel();
+            Check(p_ov[0] < 5 && p_ov[1] > 250 && abs(int(p_ov[2]) - 128) <= 3 &&
+                  glGetError() == GL_NO_ERROR,
+                  "DX11 bonus: override GLSL renders cleanly for DXBC shader");
+            std::error_code rm_ec;
+            std::filesystem::remove_all(ov_dir, rm_ec);
+
+            // Bonus: custom VS (vs_5_0 UV flip) + 2-target MRT (SV_Target0/SV_Target1) pass.
+            if (caps.has_mrt && caps.max_color_attachments >= 2) {
+                artc::LayerShaders mrt_shaders;
+                const std::string custom_vs_mrt = R"(
+Texture2D textureFore : register(t0);
+SamplerState s0 : register(s0) {
+    Filter = MIN_MAG_MIP_POINT;
+    AddressU = CLAMP;
+    AddressV = CLAMP;
+};
+struct VS_IN { float2 pos : POSITION; float2 uv : TEXCOORD0; };
+struct VS_OUT { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+struct PS_OUT { float4 c0 : SV_Target0; float4 c1 : SV_Target1; };
+VS_OUT vs_flip(VS_IN input) {
+    VS_OUT o;
+    o.pos = float4(input.pos, 0.0, 1.0);
+    o.uv = float2(1.0 - input.uv.x, input.uv.y);
+    return o;
+}
+PS_OUT ps_mrt(VS_OUT input) {
+    PS_OUT o;
+    o.c0 = textureFore.Sample(s0, input.uv);
+    o.c1 = float4(0.0, 1.0, 0.0, 1.0);
+    return o;
+}
+float4 ps_copy(VS_OUT input) : SV_Target {
+    return textureFore.Sample(s0, input.uv);
+}
+technique11 CustomVsMrt {
+    pass P0 {
+        SetVertexShader(CompileShader(vs_5_0, vs_flip()));
+        SetPixelShader(CompileShader(ps_5_0, ps_mrt()));
+    }
+    pass P1 {
+        SetPixelShader(CompileShader(ps_5_0, ps_copy()));
+    }
+}
+)";
+                Check(mrt_shaders.Load("vs_mrt", custom_vs_mrt),
+                      "DX11 bonus: compile custom VS + 2-target MRT technique11");
+                artc::LayerEffect eff;
+                eff.Set({{"shader", "vs_mrt"}});
+                glBindFramebuffer(GL_FRAMEBUFFER, ARTC_DEFAULT_FBO);
+                glViewport(0, 0, 32, 32);
+                glClearColor(0, 0, 0, 1);
+                glClear(GL_COLOR_BUFFER_BIT);
+                const uint32_t mid_fbo = mrt_shaders.Begin(0, 32, 32, ARTC_DEFAULT_FBO, false, eff);
+                Check(mid_fbo != 0, "DX11 bonus: begin custom VS + MRT group");
+                // Draw red on left half, blue on right half of the group input FBO.
+                glEnable(GL_SCISSOR_TEST);
+                glScissor(0, 0, 16, 32);
+                glClearColor(1, 0, 0, 1);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glScissor(16, 0, 16, 32);
+                glClearColor(0, 0, 1, 1);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glDisable(GL_SCISSOR_TEST);
+                Check(mrt_shaders.End(0, eff, ARTC_DEFAULT_FBO, false, 1.0f, {}, {}, 32, 32, 32, 32),
+                      "DX11 bonus: end custom VS + MRT group");
+                // Custom VS flipped UV.x, so left half must now be BLUE and right half RED!
+                const auto p_left = At(8, 16);
+                const auto p_right = At(24, 16);
+                Check(p_left[0] < 5 && p_left[2] > 250 &&
+                      p_right[0] > 250 && p_right[2] < 5 && glGetError() == GL_NO_ERROR,
+                      "DX11 bonus: custom VS flipped UV and 2-target MRT drew cleanly");
+                mrt_shaders.ReleaseGl();
+            }
+            d8.Shutdown();
+        }
+
+        std::error_code rm_pack_ec;
+        std::filesystem::remove(dx11_pack_path, rm_pack_ec);
     }
 
     c.Shutdown();

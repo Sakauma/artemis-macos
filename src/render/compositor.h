@@ -9,8 +9,10 @@
 // Stage coordinates: WIDTH×HEIGHT from system.ini (e.g. 1280×720), mapped to
 // the render surface by an orthographic transform in the shader.
 #pragma once
+#include "render/gl_caps.h"
 #include "render/glyph_atlas.h"
 #include "render/layer_shader.h"
+#include "render/quad_vertex_stream.h"
 #include "render/video_decoder.h"
 #include "save/native_save.h"
 #include "util/snapshot_image.h"
@@ -499,6 +501,11 @@ public:
 
     int StageWidth() const { return stage_w_; }
     int StageHeight() const { return stage_h_; }
+    const GlCaps &caps() const { return caps_; }
+    const LayerShaders &Shaders() const { return shaders_; }
+    void ResetShaderStats() { shaders_.ResetStats(); }
+    void SetShaderOverrideDir(const std::string &dir) { shader_override_dir_ = dir; }
+    const std::string &ShaderOverrideDir() const { return shader_override_dir_; }
 
     // KrKr2-Next: read-only view of the layer table (tests / diagnostics).
     const std::vector<Layer> &Layers() const { return layers_; }
@@ -719,7 +726,14 @@ private:
     uint32_t ResolveYuvLayerRgba(Layer &l);
 
     int stage_w_ = 1280, stage_h_ = 720;
+    GlCaps caps_{};
+    mutable QuadVertexStream quad_stream_;
     LayerShaders shaders_;
+    std::string shader_override_dir_;
+    std::set<std::string> shader_diag_logged_;
+    std::unordered_map<std::string, uint32_t> aux_textures_;
+    uint32_t LoadAuxTexture(const std::string &file);
+    void ReleaseAuxTexturesGl();
     std::string save_directory_;
     struct MaskTexture {uint32_t texture=0;int width=0,height=0;};
     std::map<std::string,MaskTexture> masks_;

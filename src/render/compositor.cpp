@@ -25,9 +25,12 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <cstdio>
 #include <limits>
@@ -134,15 +137,291 @@ bool ValidEmoteRegistration(const Layer& l) {
 }
 }
 
-bool Compositor::LoadShader(const std::string& id,const std::string& file) {
-    std::vector<uint8_t> bytes;
-    if(!packs_ || !packs_->Read(file,bytes)) {
-        Log(kLogError,"lyshader: cannot read "+file);return false;
+namespace {
+
+std::string AsciiLowerPath(std::string s) {
+    for (char &c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
-    const bool ok=shaders_.Load(id,std::string(bytes.begin(),bytes.end()));
-    Log(ok?kLogInfo:kLogError,"lyshader: "+id+(ok?" loaded ":" failed ")+file);
-    if(ok)++revision_;
-    return ok;
+    return s;
+}
+
+// Normalize a VFS / shader relative path using `/` separators and reject any
+// absolute path or `..` traversal component.
+std::string NormalizeSafeRelPath(const std::string &raw) {
+    std::string s = raw;
+    for (char &c : s) {
+        if (c == '\\') c = '/';
+    }
+    while (!s.empty() && s.front() == '/') s.erase(s.begin());
+    if (s.empty()) return {};
+    // Reject Windows drive prefixes (e.g. C:/...)
+    if (s.size() >= 2 && std::isalpha(static_cast<unsigned char>(s[0])) && s[1] == ':') {
+        return {};
+    }
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        const size_t slash = s.find('/', pos);
+        const std::string seg =
+            s.substr(pos, slash == std::string::npos ? std::string::npos : slash - pos);
+        if (seg == "..") {
+            if (parts.empty()) return {};
+            parts.pop_back();
+        } else if (!seg.empty() && seg != ".") {
+            parts.push_back(seg);
+        }
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+    }
+    if (parts.empty()) return {};
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i) out += '/';
+        out += parts[i];
+    }
+    return out;
+}
+
+void SplitRelPath(const std::string &norm, std::string &dir, std::string &base,
+                  std::string &stem, std::string &ext_lower) {
+    const size_t slash = norm.rfind('/');
+    if (slash == std::string::npos) {
+        dir.clear();
+        base = norm;
+    } else {
+        dir = norm.substr(0, slash + 1);
+        base = norm.substr(slash + 1);
+    }
+    const size_t dot = base.rfind('.');
+    if (dot == std::string::npos || dot == 0) {
+        stem = base;
+        ext_lower.clear();
+    } else {
+        stem = base.substr(0, dot);
+        ext_lower = AsciiLowerPath(base.substr(dot));
+    }
+}
+
+bool IsDxbcBytecode(const std::vector<uint8_t> &bytes) {
+    return bytes.size() >= 4 &&
+           bytes[0] == 'D' && bytes[1] == 'X' && bytes[2] == 'B' && bytes[3] == 'C';
+}
+
+bool IsD3d9Bytecode(const std::vector<uint8_t> &bytes) {
+    // Compiled D3D9 SM2/3 shader binary token header: minor, major, 0xFF, 0xFF.
+    return bytes.size() >= 4 && bytes[2] == 0xFF && bytes[3] == 0xFF;
+}
+
+bool ReadOverrideShaderFile(const std::filesystem::path &root,
+                            const std::string &rel,
+                            std::vector<uint8_t> &out) {
+    const std::string safe = NormalizeSafeRelPath(rel);
+    if (root.empty() || safe.empty()) return false;
+    const std::filesystem::path full = root / std::filesystem::path(safe);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(full, ec)) return false;
+    std::ifstream in(full, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const auto sz = in.tellg();
+    if (sz <= 0 || static_cast<uint64_t>(sz) > 4u * 1024u * 1024u) return false;
+    out.resize(static_cast<size_t>(sz));
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char *>(out.data()), sz)) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool Compositor::LoadShader(const std::string &id, const std::string &file) {
+    auto log_once = [&](const std::string &msg) {
+        const std::string key = id + "\n" + file + "\n" + msg;
+        if (shader_diag_logged_.insert(key).second) {
+            Log(kLogWarn, msg);
+        }
+    };
+
+    const std::string norm = NormalizeSafeRelPath(file);
+    std::string dir, base, stem, ext_lower;
+    if (!norm.empty()) {
+        SplitRelPath(norm, dir, base, stem, ext_lower);
+    }
+
+    std::string override_dir_str = shader_override_dir_;
+    if (override_dir_str.empty()) {
+        if (const char *env = std::getenv("ARTC_SHADER_OVERRIDE_DIR"); env && *env) {
+            override_dir_str = env;
+        }
+    }
+    const std::filesystem::path override_root(override_dir_str);
+
+    auto make_include_resolver = [&](const std::string &base_dir) -> LayerShaders::IncludeResolver {
+        return [this, override_root, base_dir](const std::string &inc_raw,
+                                               std::string &out_src) -> bool {
+            std::vector<std::string> tries;
+            if (!base_dir.empty()) {
+                const std::string joined = NormalizeSafeRelPath(base_dir + inc_raw);
+                if (!joined.empty()) tries.push_back(joined);
+            }
+            const std::string direct = NormalizeSafeRelPath(inc_raw);
+            if (!direct.empty() &&
+                (tries.empty() || tries.front() != direct)) {
+                tries.push_back(direct);
+            }
+            std::vector<uint8_t> bytes;
+            for (const auto &cand : tries) {
+                if (!override_root.empty() && ReadOverrideShaderFile(override_root, cand, bytes)) {
+                    out_src.assign(bytes.begin(), bytes.end());
+                    return true;
+                }
+                if (packs_ && packs_->Read(cand, bytes)) {
+                    out_src.assign(bytes.begin(), bytes.end());
+                    return true;
+                }
+            }
+            return false;
+        };
+    };
+
+    std::string first_error;
+    std::string first_error_path;
+    bool saw_dxbc = false;
+    std::string dxbc_path;
+    bool saw_d3d9_bc = false;
+    std::string d3d9_bc_path;
+
+    auto try_compile = [&](const std::string &cand_label, const std::string &cand_dir,
+                           const std::vector<uint8_t> &bytes, bool is_override) -> bool {
+        if (IsDxbcBytecode(bytes)) {
+            if (!saw_dxbc) {
+                saw_dxbc = true;
+                dxbc_path = cand_label;
+            }
+            return false;
+        }
+        if (IsD3d9Bytecode(bytes)) {
+            if (!saw_d3d9_bc) {
+                saw_d3d9_bc = true;
+                d3d9_bc_path = cand_label;
+            }
+            return false;
+        }
+        std::string err;
+        const std::string src(bytes.begin(), bytes.end());
+        if (shaders_.Load(id, src, make_include_resolver(cand_dir), &err, cand_dir)) {
+            Log(kLogInfo, "lyshader: " + id + (is_override ? " loaded override " : " loaded ") +
+                              cand_label);
+            ++revision_;
+            return true;
+        }
+        if (first_error.empty()) {
+            first_error = err.empty() ? "compile failed" : err;
+            first_error_path = cand_label;
+        }
+        return false;
+    };
+
+    // 1) Offline-transpiled sidecar override directory (ARTC_SHADER_OVERRIDE_DIR).
+    if (!override_root.empty() && !norm.empty()) {
+        const std::string norm_lower = AsciiLowerPath(norm);
+        const std::string dir_lower = AsciiLowerPath(dir);
+        const std::string stem_lower = AsciiLowerPath(stem);
+        std::vector<std::string> ov_candidates;
+        auto push_ov = [&](const std::string &p) {
+            if (!p.empty() &&
+                std::find(ov_candidates.begin(), ov_candidates.end(), p) == ov_candidates.end()) {
+                ov_candidates.push_back(p);
+            }
+        };
+        push_ov(norm_lower + ".glsl");
+        push_ov(dir_lower + stem_lower + ".glsl");
+        push_ov(norm_lower);
+        push_ov(dir_lower + stem_lower + ".hlsl");
+        push_ov(norm + ".glsl");
+        push_ov(dir + stem + ".glsl");
+        push_ov(norm);
+        push_ov(dir + stem + ".hlsl");
+
+        std::vector<uint8_t> bytes;
+        for (const auto &rel : ov_candidates) {
+            if (!ReadOverrideShaderFile(override_root, rel, bytes)) continue;
+            std::string cdir, cbase, cstem, cext;
+            SplitRelPath(rel, cdir, cbase, cstem, cext);
+            if (try_compile(rel, cdir, bytes, true)) return true;
+        }
+    }
+
+    // 2) PackManager smart probing: original path, dx11/ variant, .hlsl/.glsl fallbacks.
+    if (packs_) {
+        std::vector<std::string> candidates;
+        auto push_cand = [&](const std::string &p) {
+            if (!p.empty() &&
+                std::find(candidates.begin(), candidates.end(), p) == candidates.end()) {
+                candidates.push_back(p);
+            }
+        };
+
+        push_cand(file);
+        if (!norm.empty()) {
+            push_cand(norm);
+            const std::string dir_lower = AsciiLowerPath(dir);
+            const bool already_dx11 =
+                (dir_lower == "dx11/" ||
+                 (dir_lower.size() >= 6 && dir_lower.compare(dir_lower.size() - 6, 6, "/dx11/") == 0));
+
+            if (!already_dx11) {
+                push_cand(dir + "dx11/" + base);
+                push_cand(dir + "dx11/" + stem + ".hlsl");
+                push_cand(dir + "dx11/" + stem + ".glsl");
+                if (!dir.empty()) {
+                    push_cand("dx11/" + norm);
+                }
+            }
+
+            push_cand(dir + stem + ".hlsl");
+            push_cand(dir + stem + ".glsl");
+            push_cand(dir + stem + ".fx");
+
+            if (already_dx11) {
+                std::string parent_dir;
+                if (dir.size() > 5) {
+                    // Strip trailing "dx11/" (5 chars).
+                    parent_dir = dir.substr(0, dir.size() - 5);
+                }
+                push_cand(parent_dir + stem + ".hlsl");
+                push_cand(parent_dir + stem + ".glsl");
+            }
+        }
+
+        std::vector<uint8_t> bytes;
+        for (const auto &cand : candidates) {
+            bytes.clear();
+            if (!packs_->Read(cand, bytes)) continue;
+            const std::string cnorm = NormalizeSafeRelPath(cand);
+            std::string cdir, cbase, cstem, cext;
+            if (!cnorm.empty()) SplitRelPath(cnorm, cdir, cbase, cstem, cext);
+            if (try_compile(cand, cdir, bytes, false)) return true;
+        }
+    }
+
+    if (!first_error.empty()) {
+        log_once("lyshader: failed to compile '" + id + "' from '" + first_error_path +
+                 "' (requested '" + file + "'): " + first_error);
+    } else if (saw_dxbc) {
+        log_once("lyshader: '" + id + "' ('" + dxbc_path +
+                 "') is precompiled DXBC bytecode with no HLSL/GLSL fallback; run "
+                 "tools/artemis-pack-macos.py --transpile-dxbc or set ARTC_SHADER_OVERRIDE_DIR");
+    } else if (saw_d3d9_bc) {
+        log_once("lyshader: '" + id + "' ('" + d3d9_bc_path +
+                 "') is compiled D3D9 shader bytecode with no HLSL/GLSL source fallback");
+    } else {
+        log_once("lyshader: cannot read '" + id + "' ('" + file +
+                 "'): not found in override dir or pack chain (probed original, dx11/, .hlsl/.glsl)");
+    }
+    return false;
 }
 
 bool Compositor::SetLayerEmoteOrder(const std::string& id,const std::string& owner,int order,double effective_z) {
@@ -1754,7 +2033,7 @@ void main() {
 })";
 
 // GPU YUV420P (+ optional *_m.ogv raw Y-luma alpha mask) fragment shader.
-// Compatible with both GLES2 and Desktop GL 2.1 via ShaderSourceForBackend().
+// Compatible with Desktop GL 4.1 Core, GLES3, and GLES2 via ShaderSourceForBackend().
 const char *kYuvFs = R"(precision mediump float;
 varying vec2 v_uv;
 varying float v_opacity;
@@ -1779,21 +2058,42 @@ void main() {
 
 // Artemis layer ids sort by their leading integer ("600.4.0" → 600,
 // "1.80.mw" → 1, "-273" → -273); non-numeric ids keep insertion order.
-uint32_t CompileShader(uint32_t type, const char *src) {
-    const std::string code = ShaderSourceForBackend(src);
+uint32_t CompileShader(uint32_t type, const char *src, const GlCaps &caps) {
+    const ShaderStage stage =
+        (type == GL_VERTEX_SHADER) ? ShaderStage::Vertex : ShaderStage::Fragment;
+    const std::string code = ShaderSourceForBackend(src, caps, stage);
     const char *text = code.c_str();
     uint32_t s = glCreateShader(type);
     glShaderSource(s, 1, &text, nullptr);
     glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = {};
+        glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+        Log(kLogError, std::string("compositor: shader compile failed: ") + log);
+    }
     return s;
 }
 } // namespace
 
 bool Compositor::InitGl() {
     if (gl_ready_) return true;
+    caps_ = GlCaps::Detect();
+    {
+        const char *ver = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+        Log(kLogInfo, std::string("compositor: GL=") + (ver ? ver : "unknown") +
+                          " core=" + (caps_.is_core_profile ? "1" : "0") +
+                          " es3=" + (caps_.is_es3 ? "1" : "0") +
+                          " glsl=" + std::to_string(caps_.glsl_version) +
+                          " mrt=" + std::to_string(caps_.max_color_attachments) +
+                          " units=" + std::to_string(caps_.max_texture_units));
+    }
+    quad_stream_.Init(caps_);
+
     prog_.program = glCreateProgram();
-    uint32_t vs = CompileShader(GL_VERTEX_SHADER, kVs);
-    uint32_t fs = CompileShader(GL_FRAGMENT_SHADER, kFs);
+    uint32_t vs = CompileShader(GL_VERTEX_SHADER, kVs, caps_);
+    uint32_t fs = CompileShader(GL_FRAGMENT_SHADER, kFs, caps_);
     glAttachShader(prog_.program, vs);
     glAttachShader(prog_.program, fs);
     glBindAttribLocation(prog_.program,0,"a_pos");
@@ -1802,6 +2102,15 @@ bool Compositor::InitGl() {
     glLinkProgram(prog_.program);
     glDeleteShader(vs);
     glDeleteShader(fs);
+    {
+        GLint linked = 0;
+        glGetProgramiv(prog_.program, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            char log[1024] = {};
+            glGetProgramInfoLog(prog_.program, sizeof(log), nullptr, log);
+            Log(kLogError, std::string("compositor: base shader link failed: ") + log);
+        }
+    }
     prog_.a_pos = glGetAttribLocation(prog_.program, "a_pos");
     prog_.a_uv = glGetAttribLocation(prog_.program, "a_uv");
     prog_.a_opacity = glGetAttribLocation(prog_.program, "a_opacity");
@@ -1811,8 +2120,8 @@ bool Compositor::InitGl() {
     prog_.u_alpha = glGetUniformLocation(prog_.program, "u_alpha");
 
     tprog_.program = glCreateProgram();
-    uint32_t tvs = CompileShader(GL_VERTEX_SHADER, kVs);
-    uint32_t tfs = CompileShader(GL_FRAGMENT_SHADER, kTransFs);
+    uint32_t tvs = CompileShader(GL_VERTEX_SHADER, kVs, caps_);
+    uint32_t tfs = CompileShader(GL_FRAGMENT_SHADER, kTransFs, caps_);
     glAttachShader(tprog_.program, tvs);
     glAttachShader(tprog_.program, tfs);
     glBindAttribLocation(tprog_.program, 0, "a_pos");
@@ -1821,6 +2130,15 @@ bool Compositor::InitGl() {
     glLinkProgram(tprog_.program);
     glDeleteShader(tvs);
     glDeleteShader(tfs);
+    {
+        GLint linked = 0;
+        glGetProgramiv(tprog_.program, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            char log[1024] = {};
+            glGetProgramInfoLog(tprog_.program, sizeof(log), nullptr, log);
+            Log(kLogError, std::string("compositor: transition shader link failed: ") + log);
+        }
+    }
     tprog_.a_pos = glGetAttribLocation(tprog_.program, "a_pos");
     tprog_.a_uv = glGetAttribLocation(tprog_.program, "a_uv");
     tprog_.u_screen = glGetUniformLocation(tprog_.program, "u_screen");
@@ -1832,8 +2150,8 @@ bool Compositor::InitGl() {
     tprog_.u_use_rule = glGetUniformLocation(tprog_.program, "u_use_rule");
 
     yuv_prog_.program = glCreateProgram();
-    uint32_t yvs = CompileShader(GL_VERTEX_SHADER, kVs);
-    uint32_t yfs = CompileShader(GL_FRAGMENT_SHADER, kYuvFs);
+    uint32_t yvs = CompileShader(GL_VERTEX_SHADER, kVs, caps_);
+    uint32_t yfs = CompileShader(GL_FRAGMENT_SHADER, kYuvFs, caps_);
     glAttachShader(yuv_prog_.program, yvs);
     glAttachShader(yuv_prog_.program, yfs);
     glBindAttribLocation(yuv_prog_.program, 0, "a_pos");
@@ -1867,6 +2185,10 @@ bool Compositor::InitGl() {
         yuv_prog_.u_has_mask = glGetUniformLocation(yuv_prog_.program, "u_has_mask");
     }
 
+    shaders_.SetGlCaps(caps_);
+    shaders_.SetAuxTextureResolver([this](const std::string &path) {
+        return LoadAuxTexture(path);
+    });
     EnsureDecodeMode();
     gl_ready_ = true;
     return true;
@@ -2026,15 +2348,7 @@ void Compositor::DrawTransitionOverlay() {
         0, H, 0, 0,   W, H, 1, 0,
     };
     if (tprog_.a_pos >= 0 && tprog_.a_uv >= 0) {
-        glVertexAttribPointer(tprog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
-        glEnableVertexAttribArray(tprog_.a_pos);
-        glVertexAttribPointer(tprog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
-        glEnableVertexAttribArray(tprog_.a_uv);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        // Disable client-side vertex attrib arrays before `verts` leaves scope
-        // so subsequent draws can never dereference a dangling stack pointer.
-        glDisableVertexAttribArray(tprog_.a_pos);
-        glDisableVertexAttribArray(tprog_.a_uv);
+        quad_stream_.DrawQuad(verts, tprog_.a_pos, tprog_.a_uv);
     }
     glDisable(GL_BLEND);
     glUseProgram(prog_.program);
@@ -2818,6 +3132,41 @@ void Compositor::LoadMask(const std::string& file) {
     mask={CreateTexture(pixels,w,h),w,h};stbi_image_free(pixels);
 }
 
+uint32_t Compositor::LoadAuxTexture(const std::string &file) {
+    if (file.empty() || !gl_ready_ || !packs_) return 0;
+    if (const auto it = aux_textures_.find(file); it != aux_textures_.end()) {
+        return it->second;
+    }
+    uint32_t &slot = aux_textures_[file];
+    slot = 0;
+    std::vector<uint8_t> bytes;
+    for (const char *ext : {"", ".png", ".jpg", ".jpeg", ".tga"}) {
+        if (packs_->Read(file + ext, bytes)) break;
+    }
+    int w = 0, h = 0, channels = 0;
+    if (bytes.empty() || bytes.size() > 64u * 1024u * 1024u ||
+        !stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels) ||
+        w < 1 || h < 1 || w > 8192 || h > 8192 || static_cast<uint64_t>(w) * h > 16777216u) {
+        return 0;
+    }
+    uint8_t *pixels =
+        stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels, 4);
+    if (!pixels) {
+        Log(kLogWarn, "shader aux texture decode failed: " + file);
+        return 0;
+    }
+    slot = CreateTexture(pixels, w, h);
+    stbi_image_free(pixels);
+    return slot;
+}
+
+void Compositor::ReleaseAuxTexturesGl() {
+    for (const auto &kv : aux_textures_) {
+        if (kv.second) glDeleteTextures(1, &kv.second);
+    }
+    aux_textures_.clear();
+}
+
 void Compositor::ClearFontCache() {
     for (auto &kv : font_cache_) {
         delete static_cast<stbtt_fontinfo *>(kv.second.info);
@@ -2911,10 +3260,16 @@ bool Compositor::UploadLuminancePlane(uint32_t &tex, int &cur_w, int &cur_h,
                                       const uint8_t *data, int w, int h, int stride) {
     if (!data || w <= 0 || h <= 0 || stride < w) return false;
     const uint8_t *upload_ptr = data;
+    const GLint internal_fmt = caps_.UsesRedSingleChannel() ? GL_R8 : GL_LUMINANCE;
+    const GLenum upload_fmt = caps_.UsesRedSingleChannel() ? GL_RED : GL_LUMINANCE;
 #if defined(ARTC_USE_DESKTOP_GL)
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, stride == w ? 0 : stride);
+    const bool has_unpack_row_length = true;
 #else
-    if (stride != w) {
+    const bool has_unpack_row_length = caps_.is_es3;
+#endif
+    if (has_unpack_row_length) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, stride == w ? 0 : stride);
+    } else if (stride != w) {
         const size_t needed = static_cast<size_t>(w) * static_cast<size_t>(h);
         if (yuv_upload_scratch_.size() < needed) yuv_upload_scratch_.resize(needed);
         for (int row = 0; row < h; ++row) {
@@ -2924,7 +3279,6 @@ bool Compositor::UploadLuminancePlane(uint32_t &tex, int &cur_w, int &cur_h,
         }
         upload_ptr = yuv_upload_scratch_.data();
     }
-#endif
     if (!tex) {
         glGenTextures(1, &tex);
         if (!tex) return false;
@@ -2933,20 +3287,20 @@ bool Compositor::UploadLuminancePlane(uint32_t &tex, int &cur_w, int &cur_h,
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, w, h, 0,
-                     GL_LUMINANCE, GL_UNSIGNED_BYTE, upload_ptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, internal_fmt, w, h, 0,
+                     upload_fmt, GL_UNSIGNED_BYTE, upload_ptr);
         cur_w = w;
         cur_h = h;
     } else if (cur_w != w || cur_h != h) {
         glBindTexture(GL_TEXTURE_2D, tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, w, h, 0,
-                     GL_LUMINANCE, GL_UNSIGNED_BYTE, upload_ptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, internal_fmt, w, h, 0,
+                     upload_fmt, GL_UNSIGNED_BYTE, upload_ptr);
         cur_w = w;
         cur_h = h;
     } else {
         glBindTexture(GL_TEXTURE_2D, tex);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h,
-                        GL_LUMINANCE, GL_UNSIGNED_BYTE, upload_ptr);
+                        upload_fmt, GL_UNSIGNED_BYTE, upload_ptr);
     }
     return true;
 }
@@ -2984,9 +3338,14 @@ bool Compositor::SetYuvPixels(const std::string& id, const VideoDecoder::Yuv420p
     glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_align);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 #if defined(ARTC_USE_DESKTOP_GL)
-    GLint prev_row_len = 0;
-    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_len);
+    const bool has_unpack_row_length = true;
+#else
+    const bool has_unpack_row_length = caps_.is_es3;
 #endif
+    GLint prev_row_len = 0;
+    if (has_unpack_row_length) {
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_len);
+    }
     glActiveTexture(GL_TEXTURE0);
 
     bool ok = UploadLuminancePlane(l.yuv_tex_y, l.yuv_y_w, l.yuv_y_h,
@@ -3005,9 +3364,9 @@ bool Compositor::SetYuvPixels(const std::string& id, const VideoDecoder::Yuv420p
         l.yuv_mask_w = l.yuv_mask_h = 0;
     }
 
-#if defined(ARTC_USE_DESKTOP_GL)
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_len);
-#endif
+    if (has_unpack_row_length) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_len);
+    }
     glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
 
     if (!ok) {
@@ -3042,21 +3401,13 @@ bool Compositor::RenderYuvLayerToFbo(const Layer &l, uint32_t target_fbo) const 
     glDisable(GL_BLEND);
     BindYuvDrawState(l, 1.0f, true);
     glUniform2f(yuv_prog_.u_screen, static_cast<float>(l.tex_w), static_cast<float>(l.tex_h));
-    glDisableVertexAttribArray(yuv_prog_.a_opacity);
-    glVertexAttrib1f(yuv_prog_.a_opacity, 1.0f);
     const float fw = static_cast<float>(l.tex_w);
     const float fh = static_cast<float>(l.tex_h);
     const float verts[16] = {
         0, 0, 0, 0,   fw, 0, 1, 0,
         0, fh, 0, 1,  fw, fh, 1, 1,
     };
-    glVertexAttribPointer(yuv_prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
-    glEnableVertexAttribArray(yuv_prog_.a_pos);
-    glVertexAttribPointer(yuv_prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
-    glEnableVertexAttribArray(yuv_prog_.a_uv);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glDisableVertexAttribArray(yuv_prog_.a_pos);
-    glDisableVertexAttribArray(yuv_prog_.a_uv);
+    quad_stream_.DrawQuad(verts, yuv_prog_.a_pos, yuv_prog_.a_uv, yuv_prog_.a_opacity);
     return true;
 }
 
@@ -3522,7 +3873,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
         // mark with the preceding text. Ruby remains one indivisible unit.
         while(prohibit && end<units.size() && cps[units[end].first]!='\n' &&
               (IsProhibitFoot(cps[units[end-1].last-1], rules) ||
-               IsWordpart(cps[units[end-1].last-1], rules) && IsWordpart(cps[units[end].first], rules) ||
+               (IsWordpart(cps[units[end-1].last-1], rules) && IsWordpart(cps[units[end].first], rules)) ||
                (IsProhibitHead(cps[units[end].first], rules) && !(hung && HangPunctuation(cps[units[end].first]))))) {
             width+=units[end].width;++end;
         }
@@ -3778,6 +4129,7 @@ void Compositor::ResetScene() {
     for (auto &mask : masks_)
         if (mask.second.texture) glDeleteTextures(1, &mask.second.texture);
     masks_.clear();
+    ReleaseAuxTexturesGl();
     for (auto &l : layers_) {
         ReleaseLayerTexture(l);
     }
@@ -3802,8 +4154,10 @@ void Compositor::ReleaseGl() {
     DiscardPendingDecodes();
     decode_mode_ready_ = false;
     shaders_.ReleaseGl();
+    shader_diag_logged_.clear();
     for(auto& mask:masks_)if(mask.second.texture)glDeleteTextures(1,&mask.second.texture);
     masks_.clear();
+    ReleaseAuxTexturesGl();
     DropGlyphGl();
     ++revision_;
     for (auto &l : layers_) {
@@ -3826,6 +4180,8 @@ void Compositor::ReleaseGl() {
     if (prog_.program) { glDeleteProgram(prog_.program); prog_.program = 0; }
     if (tprog_.program) { glDeleteProgram(tprog_.program); tprog_.program = 0; }
     if (yuv_prog_.program) { glDeleteProgram(yuv_prog_.program); yuv_prog_ = {}; }
+    quad_stream_.ReleaseGl();
+    caps_ = GlCaps{};
     trans_active_ = false;
     trans_have_frame_ = false;
     draw_textures_rev_ = ~0ull;
@@ -3870,6 +4226,7 @@ bool Compositor::Snapshot(SnapshotImage& output) const {
     GLint framebuffer=0,alignment=0;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING,&framebuffer);glGetIntegerv(GL_PACK_ALIGNMENT,&alignment);
     glBindFramebuffer(GL_FRAMEBUFFER,scene_fbo_);glPixelStorei(GL_PACK_ALIGNMENT,1);
+    while(glGetError()!=GL_NO_ERROR) {}
     glReadPixels(0,0,snap_w,snap_h,GL_RGBA,GL_UNSIGNED_BYTE,image.rgba.data());
     const auto error=glGetError();glPixelStorei(GL_PACK_ALIGNMENT,alignment);glBindFramebuffer(GL_FRAMEBUFFER,framebuffer);
     if(error!=GL_NO_ERROR)return false;
@@ -4054,8 +4411,6 @@ bool Compositor::RenderSceneFbo() {
     BuildDrawList(sorted,draw_order_scratch_);
 
     glUseProgram(prog_.program);
-    glDisableVertexAttribArray(prog_.a_opacity);
-    glVertexAttrib1f(prog_.a_opacity,1);
     glUniform2f(prog_.u_screen, (float)stage_w_, (float)stage_h_);
     glUniform1i(prog_.u_tex, 0);
     glActiveTexture(GL_TEXTURE0);
@@ -4069,8 +4424,6 @@ bool Compositor::RenderSceneFbo() {
         if (l->yuv_active && l->glyphs.empty()) {
             if (!yuv_prog_.program || !l->yuv_tex_y || !l->yuv_tex_u || !l->yuv_tex_v) return;
             BindYuvDrawState(*l, ea, top_down);
-            glDisableVertexAttribArray(yuv_prog_.a_opacity);
-            glVertexAttrib1f(yuv_prog_.a_opacity, 1.0f);
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             if (!l->mesh.empty() && l->mesh.size() % 4 == 0) {
@@ -4083,17 +4436,10 @@ bool Compositor::RenderSceneFbo() {
                                     {p.first, p.second, l->mesh[i + 2], l->mesh[i + 3], 1.0f});
                 }
                 if (!vertices.empty()) {
-                    glVertexAttribPointer(yuv_prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 20, vertices.data());
-                    glEnableVertexAttribArray(yuv_prog_.a_pos);
-                    glVertexAttribPointer(yuv_prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 20, vertices.data() + 2);
-                    glEnableVertexAttribArray(yuv_prog_.a_uv);
-                    glVertexAttribPointer(yuv_prog_.a_opacity, 1, GL_FLOAT, GL_FALSE, 20, vertices.data() + 4);
-                    glEnableVertexAttribArray(yuv_prog_.a_opacity);
-                    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices.size() / 5));
-                    glDisableVertexAttribArray(yuv_prog_.a_pos);
-                    glDisableVertexAttribArray(yuv_prog_.a_uv);
-                    glDisableVertexAttribArray(yuv_prog_.a_opacity);
-                    glVertexAttrib1f(yuv_prog_.a_opacity, 1.0f);
+                    quad_stream_.DrawPosUvOpacity(GL_TRIANGLES, vertices.data(),
+                                                  vertices.size() / 5,
+                                                  yuv_prog_.a_pos, yuv_prog_.a_uv,
+                                                  yuv_prog_.a_opacity);
                 }
                 return;
             }
@@ -4103,20 +4449,13 @@ bool Compositor::RenderSceneFbo() {
                 p0.first, p0.second, l->u0, l->v0, p1.first, p1.second, l->u1, l->v0,
                 p2.first, p2.second, l->u0, l->v1, p3.first, p3.second, l->u1, l->v1,
             };
-            glVertexAttribPointer(yuv_prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
-            glEnableVertexAttribArray(yuv_prog_.a_pos);
-            glVertexAttribPointer(yuv_prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
-            glEnableVertexAttribArray(yuv_prog_.a_uv);
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-            glDisableVertexAttribArray(yuv_prog_.a_pos);
-            glDisableVertexAttribArray(yuv_prog_.a_uv);
+            quad_stream_.DrawQuad(verts, yuv_prog_.a_pos, yuv_prog_.a_uv, yuv_prog_.a_opacity);
             return;
         }
         glUseProgram(prog_.program);
         glUniform1f(prog_.u_top_down,top_down?1:0);
         glUniform2f(prog_.u_screen,float(stage_w_),float(stage_h_));
         glUniform1i(prog_.u_tex,0);glActiveTexture(GL_TEXTURE0);
-        glDisableVertexAttribArray(prog_.a_opacity);glVertexAttrib1f(prog_.a_opacity,1);
         glEnable(GL_BLEND);
         glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
         glBindTexture(GL_TEXTURE_2D, l->texture);
@@ -4162,15 +4501,9 @@ bool Compositor::RenderSceneFbo() {
                 if (kv.second.empty()) continue;
                 glBindTexture(GL_TEXTURE_2D, kv.first);
                 glUniform1f(prog_.u_alpha,ea);
-                glVertexAttribPointer(prog_.a_pos,2,GL_FLOAT,GL_FALSE,20,kv.second.data());
-                glEnableVertexAttribArray(prog_.a_pos);
-                glVertexAttribPointer(prog_.a_uv,2,GL_FLOAT,GL_FALSE,20,kv.second.data()+2);
-                glEnableVertexAttribArray(prog_.a_uv);
-                glVertexAttribPointer(prog_.a_opacity,1,GL_FLOAT,GL_FALSE,20,kv.second.data()+4);
-                glEnableVertexAttribArray(prog_.a_opacity);
-                glDrawArrays(GL_TRIANGLES,0,kv.second.size()/5);
-                glDisableVertexAttribArray(prog_.a_opacity);
-                glVertexAttrib1f(prog_.a_opacity,1);
+                quad_stream_.DrawPosUvOpacity(GL_TRIANGLES, kv.second.data(),
+                                              kv.second.size() / 5,
+                                              prog_.a_pos, prog_.a_uv, prog_.a_opacity);
             }
             return;
         }
@@ -4187,15 +4520,9 @@ bool Compositor::RenderSceneFbo() {
             }
             if (!vertices.empty()) {
                 glUniform1f(prog_.u_alpha, ea);
-                glVertexAttribPointer(prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 20, vertices.data());
-                glEnableVertexAttribArray(prog_.a_pos);
-                glVertexAttribPointer(prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 20, vertices.data() + 2);
-                glEnableVertexAttribArray(prog_.a_uv);
-                glVertexAttribPointer(prog_.a_opacity, 1, GL_FLOAT, GL_FALSE, 20, vertices.data() + 4);
-                glEnableVertexAttribArray(prog_.a_opacity);
-                glDrawArrays(GL_TRIANGLES, 0, vertices.size() / 5);
-                glDisableVertexAttribArray(prog_.a_opacity);
-                glVertexAttrib1f(prog_.a_opacity, 1);
+                quad_stream_.DrawPosUvOpacity(GL_TRIANGLES, vertices.data(),
+                                              vertices.size() / 5,
+                                              prog_.a_pos, prog_.a_uv, prog_.a_opacity);
             }
             return;
         }
@@ -4207,13 +4534,7 @@ bool Compositor::RenderSceneFbo() {
             p0.first,p0.second,l->u0,l->v0, p1.first,p1.second,l->u1,l->v0,
             p2.first,p2.second,l->u0,l->v1, p3.first,p3.second,l->u1,l->v1,
         };
-        glVertexAttribPointer(prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
-        glEnableVertexAttribArray(prog_.a_pos);
-        glVertexAttribPointer(prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
-        glEnableVertexAttribArray(prog_.a_uv);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        glDisableVertexAttribArray(prog_.a_pos);
-        glDisableVertexAttribArray(prog_.a_uv);
+        quad_stream_.DrawQuad(verts, prog_.a_pos, prog_.a_uv, prog_.a_opacity);
     };
     // Texture table for effect bindings: rebuilt only when a mutation bumped
     // the revision (or when a custom shader cross-samples a dirty YUV layer);
@@ -4278,7 +4599,8 @@ bool Compositor::RenderSceneFbo() {
                 // (including depth >= 1 nested effect groups under supersampling).
                 const int parent_w = target_w;
                 const int parent_h = target_h;
-                const auto intermediate=shaders_.Begin(depth,parent_w,parent_h,target,top_down);
+                const auto intermediate =
+                    shaders_.Begin(depth, parent_w, parent_h, target, top_down, l->effect);
                 if(intermediate) {
                     if (EffectTraceEnabled()) {
                         GLint vp[4] = {0,0,0,0}; glGetIntegerv(GL_VIEWPORT, vp);
@@ -4318,8 +4640,9 @@ bool Compositor::RenderSceneFbo() {
                     }
                     glBindFramebuffer(GL_FRAMEBUFFER, target);
                     glViewport(0, 0, parent_w, parent_h);
-                    shaders_.End(depth,l->effect,target,top_down,transform.alpha/inherited,textures,coverage,
-                                 parent_w, parent_h, stage_w_, stage_h_);
+                    shaders_.End(depth, l->effect, target, top_down, transform.alpha / inherited,
+                                 textures, coverage, parent_w, parent_h, stage_w_, stage_h_,
+                                 static_cast<float>(now_ms_ * 0.001));
                     i=next;continue;
                 }
             }
@@ -4384,10 +4707,14 @@ void Compositor::CommitScene() {
 
 void Compositor::Draw() {
     if (!RenderSceneFbo()) return;
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        // Target framebuffer (e.g. an unattached macOS NSOpenGLView default FBO
+        // during cold-start) is not complete yet; scene_fbo_ is already up to
+        // date, so skip the screen blit cleanly to avoid GL_INVALID_FRAMEBUFFER_OPERATION.
+        return;
+    }
     glDisable(GL_BLEND);
     glUseProgram(prog_.program);
-    glDisableVertexAttribArray(prog_.a_opacity);
-    glVertexAttrib1f(prog_.a_opacity, 1);
     glUniform2f(prog_.u_screen, (float)stage_w_, (float)stage_h_);
     glUniform1i(prog_.u_tex, 0);
     glActiveTexture(GL_TEXTURE0);
@@ -4396,13 +4723,7 @@ void Compositor::Draw() {
     glUniform1f(prog_.u_alpha, 1);
     const float w = float(stage_w_), h = float(stage_h_);
     const float screen[16] = {0,0,0,1, w,0,1,1, 0,h,0,0, w,h,1,0};
-    glVertexAttribPointer(prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, screen);
-    glEnableVertexAttribArray(prog_.a_pos);
-    glVertexAttribPointer(prog_.a_uv, 2, GL_FLOAT, GL_FALSE, 16, screen + 2);
-    glEnableVertexAttribArray(prog_.a_uv);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glDisableVertexAttribArray(prog_.a_pos);
-    glDisableVertexAttribArray(prog_.a_uv);
+    quad_stream_.DrawQuad(screen, prog_.a_pos, prog_.a_uv, prog_.a_opacity);
     // [flip]: the composed frame is now the presentation candidate
     if (present_cb_) present_cb_();
 }
@@ -4486,8 +4807,6 @@ uint32_t Compositor::RenderStageMask(const std::string &key, const std::vector<s
     glUniform1f(prog_.u_top_down, 1);
     glUniform1i(prog_.u_tex, 0);
     glActiveTexture(GL_TEXTURE0);
-    glDisableVertexAttribArray(prog_.a_opacity);
-    glVertexAttrib1f(prog_.a_opacity, 1);
     glEnable(GL_BLEND);
     // Premultiplied over-compositing accumulates overlapping mask shapes into
     // one coverage (the reference host draws every mask command).
@@ -4503,10 +4822,9 @@ uint32_t Compositor::RenderStageMask(const std::string &key, const std::vector<s
                              layer->yuv_tex_y && layer->yuv_tex_u && layer->yuv_tex_v;
         const int a_pos = use_yuv ? yuv_prog_.a_pos : prog_.a_pos;
         const int a_uv = use_yuv ? yuv_prog_.a_uv : prog_.a_uv;
+        const int a_opacity = use_yuv ? yuv_prog_.a_opacity : prog_.a_opacity;
         if (use_yuv) {
             BindYuvDrawState(*layer, 1.0f, true);
-            glDisableVertexAttribArray(yuv_prog_.a_opacity);
-            glVertexAttrib1f(yuv_prog_.a_opacity, 1.0f);
         } else {
             glUseProgram(prog_.program);
             glUniform2f(prog_.u_screen, float(stage_w_), float(stage_h_));
@@ -4537,13 +4855,7 @@ uint32_t Compositor::RenderStageMask(const std::string &key, const std::vector<s
                                 {p.first, p.second, layer->mesh[i + 2], layer->mesh[i + 3]});
             }
             if (vertices.empty()) continue;
-            glVertexAttribPointer(a_pos, 2, GL_FLOAT, GL_FALSE, 16, vertices.data());
-            glEnableVertexAttribArray(a_pos);
-            glVertexAttribPointer(a_uv, 2, GL_FLOAT, GL_FALSE, 16, vertices.data() + 2);
-            glEnableVertexAttribArray(a_uv);
-            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(count));
-            glDisableVertexAttribArray(a_pos);
-            glDisableVertexAttribArray(a_uv);
+            quad_stream_.DrawPosUv(GL_TRIANGLES, vertices.data(), count, a_pos, a_uv, a_opacity);
             any = true;
             continue;
         }
@@ -4555,13 +4867,7 @@ uint32_t Compositor::RenderStageMask(const std::string &key, const std::vector<s
             p2.first, p2.second, layer->u0, layer->v1,
             p3.first, p3.second, layer->u1, layer->v1,
         };
-        glVertexAttribPointer(a_pos, 2, GL_FLOAT, GL_FALSE, 16, verts);
-        glEnableVertexAttribArray(a_pos);
-        glVertexAttribPointer(a_uv, 2, GL_FLOAT, GL_FALSE, 16, verts + 2);
-        glEnableVertexAttribArray(a_uv);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        glDisableVertexAttribArray(a_pos);
-        glDisableVertexAttribArray(a_uv);
+        quad_stream_.DrawQuad(verts, a_pos, a_uv, a_opacity);
         any = true;
     }
     glDisable(GL_BLEND);
@@ -4942,7 +5248,9 @@ void Compositor::ResetScene() {
     trans_start_ms_ = 0;
     trans_time_ms_ = 0;
 }
-void Compositor::ReleaseGl() { ResetScene(); gl_ready_ = false; }
+void Compositor::ReleaseGl() { ResetScene(); shader_diag_logged_.clear(); gl_ready_ = false; }
+uint32_t Compositor::LoadAuxTexture(const std::string &) { return 0; }
+void Compositor::ReleaseAuxTexturesGl() { aux_textures_.clear(); }
 bool Compositor::RenderSceneFbo() { return false; }
 void Compositor::CommitScene() { trans_active_ = false; trans_start_ms_ = 0; trans_time_ms_ = 0; }
 uint32_t Compositor::RenderStageMask(const std::string &, const std::vector<std::string> &) { return 0; }
