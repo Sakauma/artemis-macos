@@ -573,6 +573,7 @@ class TestEndToEndAppAssembly(unittest.TestCase):
             "    'argv': sys.argv[1:],\n"
             "    'app_name': os.environ.get('ARTC_APP_NAME', ''),\n"
             "    'launched_from_finder': os.environ.get('ARTC_LAUNCHED_FROM_FINDER', ''),\n"
+            "    'shader_override_dir': os.environ.get('ARTC_SHADER_OVERRIDE_DIR', ''),\n"
             "}))\n",
             encoding="utf-8",
         )
@@ -1720,6 +1721,409 @@ Load command 9
                     check=True,
                 )
                 self.assertIn("already up to date", cached.stdout)
+
+
+class TestDxbcOfflineTranspilation(unittest.TestCase):
+    """Cross-platform synthetic unit tests for --transpile-dxbc offline DXBC->GLSL."""
+
+    @staticmethod
+    def _make_dxbc_blob(tag: bytes) -> bytes:
+        # Synthetic clean-room DXBC header (magic + dummy checksum + payload tag).
+        return b"DXBC" + b"\x00" * 28 + tag
+
+    @staticmethod
+    def _make_mock_vkd3d_shader(path: Path, *, fail_on_tag: bytes | None = None) -> Path:
+        fail_repr = repr(fail_on_tag)
+        path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "target = None\n"
+            "out_path = None\n"
+            "in_path = None\n"
+            "i = 0\n"
+            "while i < len(args):\n"
+            "    a = args[i]\n"
+            "    if a in ('--target', '-b', '-t') and i + 1 < len(args):\n"
+            "        target = args[i + 1]\n"
+            "        i += 2\n"
+            "    elif a.startswith('--target='):\n"
+            "        target = a.split('=', 1)[1]\n"
+            "        i += 1\n"
+            "    elif a in ('-o', '--output') and i + 1 < len(args):\n"
+            "        out_path = args[i + 1]\n"
+            "        i += 2\n"
+            "    elif a.startswith('--output='):\n"
+            "        out_path = a.split('=', 1)[1]\n"
+            "        i += 1\n"
+            "    else:\n"
+            "        in_path = a\n"
+            "        i += 1\n"
+            "if target != 'glsl' or not out_path or not in_path:\n"
+            "    sys.stderr.write(f'bad args: {args!r}\\n')\n"
+            "    sys.exit(2)\n"
+            "raw = Path(in_path).read_bytes()\n"
+            "if not raw.startswith(b'DXBC'):\n"
+            "    sys.stderr.write('input is not DXBC\\n')\n"
+            "    sys.exit(3)\n"
+            f"fail_tag = {fail_repr}\n"
+            "if fail_tag is not None and fail_tag in raw:\n"
+            "    sys.stderr.write('mock vkd3d-shader simulated compile error\\n')\n"
+            "    sys.exit(1)\n"
+            "tag_txt = raw[32:].decode('ascii', errors='replace')\n"
+            "glsl = (\n"
+            "    '#version 410 core\\n'\n"
+            "    f'// transpiled-tag: {tag_txt}\\n'\n"
+            "    'layout(location = 0) out vec4 artc_frag_color;\\n'\n"
+            "    'void main() { artc_frag_color = vec4(1.0); }\\n'\n"
+            ")\n"
+            "Path(out_path).write_text(glsl, encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o755)
+        return path
+
+    @staticmethod
+    def _make_mock_runtime(path: Path) -> Path:
+        path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "print(json.dumps({\n"
+            "    'argv': sys.argv[1:],\n"
+            "    'shader_override_dir': os.environ.get('ARTC_SHADER_OVERRIDE_DIR', ''),\n"
+            "}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o755)
+        return path
+
+    def _build_synthetic_dxbc_game(self, game_dir: Path) -> tuple[Path, Path]:
+        ini = b"[WINDOWS]\nTITLE=DxbcTestGame\nWIDTH=1280\nHEIGHT=720\n"
+        hlsl_src = b"Texture2D t0; SamplerState s0; float4 ps(float2 uv : TEXCOORD0) : SV_Target { return t0.Sample(s0, uv); }\n"
+        glsl_src = b"precision highp float; void main() { gl_FragColor = vec4(1.0); }\n"
+
+        base_pfs = game_dir / "root.pfs"
+        base_pfs.write_bytes(
+            build_synthetic_pf_pack(
+                {
+                    "system.ini": ini,
+                    # 1. Standalone DXBC in PF8 -> MUST be transpiled
+                    "system/shader/pc/standalone.cso": self._make_dxbc_blob(b"STANDALONE_CSO"),
+                    # 2. DXBC with same-dir .hlsl source fallback -> MUST be skipped
+                    "system/shader/pc/with_hlsl.cso": self._make_dxbc_blob(b"SKIP_SAME_HLSL"),
+                    "system/shader/pc/with_hlsl.hlsl": hlsl_src,
+                    # 3. dx11/ DXBC with parent-dir .hlsl fallback -> MUST be skipped
+                    "system/shader/pc/dx11/parent_fb.cso": self._make_dxbc_blob(b"SKIP_PARENT_HLSL"),
+                    "system/shader/pc/parent_fb.hlsl": hlsl_src,
+                    # 4. DXBC in PF8 overridden by loose .glsl fallback -> MUST be skipped
+                    "system/shader/pc/loose_fb.cso": self._make_dxbc_blob(b"SKIP_LOOSE_GLSL"),
+                    # 5. Same-dir stem collision between two standalone DXBC files -> disambiguated
+                    "system/shader/pc/collide.cso": self._make_dxbc_blob(b"COLLIDE_CSO"),
+                    "system/shader/pc/collide.psh": self._make_dxbc_blob(b"COLLIDE_PSH"),
+                },
+                version="8",
+            )
+        )
+        patch_pfs = game_dir / "root.pfs.010"
+        patch_pfs.write_bytes(
+            build_synthetic_pf_pack(
+                {
+                    # 6. Standalone DXBC introduced in patch volume (non-.cso extension with DXBC magic)
+                    "system/shader/pc/patched_fx.psh": self._make_dxbc_blob(b"PATCHED_PSH"),
+                },
+                version="6",
+            )
+        )
+
+        # Loose .glsl fallback on disk for loose_fb.cso + loose standalone DXBC
+        loose_dir = game_dir / "system" / "shader" / "pc"
+        loose_dir.mkdir(parents=True)
+        (loose_dir / "loose_fb.glsl").write_bytes(glsl_src)
+        (loose_dir / "loose_only.cso").write_bytes(self._make_dxbc_blob(b"LOOSE_CSO"))
+        return base_pfs, patch_pfs
+
+    def test_dxbc_discovery_fallback_skip_and_collision(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pack_dxbc_disc_") as tmp:
+            game_dir = Path(tmp) / "Game"
+            game_dir.mkdir()
+            self._build_synthetic_dxbc_game(game_dir)
+
+            disc = packager.discover_game(game_dir)
+            dxbc = packager.discover_dxbc_shaders(disc)
+
+            by_vfs = {c.vfs_path: c for c in dxbc.candidates}
+            self.assertEqual(
+                set(by_vfs.keys()),
+                {
+                    "system/shader/pc/standalone.cso",
+                    "system/shader/pc/patched_fx.psh",
+                    "system/shader/pc/loose_only.cso",
+                    "system/shader/pc/collide.cso",
+                    "system/shader/pc/collide.psh",
+                },
+            )
+            self.assertEqual(
+                by_vfs["system/shader/pc/standalone.cso"].output_rel_path,
+                "system/shader/pc/standalone.glsl",
+            )
+            self.assertEqual(
+                by_vfs["system/shader/pc/patched_fx.psh"].output_rel_path,
+                "system/shader/pc/patched_fx.glsl",
+            )
+            self.assertEqual(
+                by_vfs["system/shader/pc/loose_only.cso"].output_rel_path,
+                "system/shader/pc/loose_only.glsl",
+            )
+            # Same-dir stem collision disambiguates via `<vfs_path>.glsl`
+            self.assertEqual(
+                by_vfs["system/shader/pc/collide.cso"].output_rel_path,
+                "system/shader/pc/collide.cso.glsl",
+            )
+            self.assertEqual(
+                by_vfs["system/shader/pc/collide.psh"].output_rel_path,
+                "system/shader/pc/collide.psh.glsl",
+            )
+
+            skipped_map = dict(dxbc.skipped_with_fallback)
+            self.assertEqual(
+                skipped_map,
+                {
+                    "system/shader/pc/with_hlsl.cso": "system/shader/pc/with_hlsl.hlsl",
+                    "system/shader/pc/dx11/parent_fb.cso": "system/shader/pc/parent_fb.hlsl",
+                    "system/shader/pc/loose_fb.cso": "system/shader/pc/loose_fb.glsl",
+                },
+            )
+
+    def test_transpile_dxbc_end_to_end_and_pfs_untouched(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pack_dxbc_e2e_") as tmp:
+            tmp_path = Path(tmp)
+            game_dir = tmp_path / "Game"
+            game_dir.mkdir()
+            base_pfs, patch_pfs = self._build_synthetic_dxbc_game(game_dir)
+
+            base_sha_before = hashlib.sha256(base_pfs.read_bytes()).hexdigest()
+            patch_sha_before = hashlib.sha256(patch_pfs.read_bytes()).hexdigest()
+
+            mock_bin = self._make_mock_runtime(tmp_path / "mock-artemis-mac")
+            mock_tool_dir = tmp_path / "mock_tools"
+            mock_tool_dir.mkdir()
+            mock_vkd3d = self._make_mock_vkd3d_shader(mock_tool_dir / "vkd3d-shader")
+
+            # 1. Dry-run finds tool on PATH and reports planned transpilation without writing .app.
+            dry_app = tmp_path / "DryDxbc.app"
+            dry_env = {
+                **os.environ,
+                "PATH": f"{mock_tool_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            dry_env.pop("ARTC_VKD3D_SHADER", None)
+            dry_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "artemis-pack-macos.py"),
+                    str(game_dir),
+                    "--binary",
+                    str(mock_bin),
+                    "--output",
+                    str(dry_app),
+                    "--transpile-dxbc",
+                    "--no-sign",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                env=dry_env,
+            )
+            self.assertEqual(dry_res.returncode, 0, dry_res.stderr + dry_res.stdout)
+            self.assertIn("5 to transpile", dry_res.stdout)
+            self.assertIn("skipped 3 with source fallback", dry_res.stdout)
+            self.assertFalse(dry_app.exists())
+
+            # 2. Full pack with --transpile-dxbc (using PATH discovery for vkd3d-shader).
+            out_app = tmp_path / "Transpiled.app"
+            pack_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "artemis-pack-macos.py"),
+                    str(game_dir),
+                    "--binary",
+                    str(mock_bin),
+                    "--output",
+                    str(out_app),
+                    "--transpile-dxbc",
+                    "--no-sign",
+                ],
+                capture_output=True,
+                text=True,
+                env=dry_env,
+            )
+            self.assertEqual(pack_res.returncode, 0, pack_res.stderr + pack_res.stdout)
+            self.assertIn("transpiled 5 DXBC shader(s)", pack_res.stdout)
+
+            # Verify every expected transpiled GLSL exists in Contents/Resources/shaders/.
+            shaders_root = out_app / "Contents" / "Resources" / "shaders"
+            expected_outputs = {
+                "system/shader/pc/standalone.glsl": "STANDALONE_CSO",
+                "system/shader/pc/patched_fx.glsl": "PATCHED_PSH",
+                "system/shader/pc/loose_only.glsl": "LOOSE_CSO",
+                "system/shader/pc/collide.cso.glsl": "COLLIDE_CSO",
+                "system/shader/pc/collide.psh.glsl": "COLLIDE_PSH",
+            }
+            for rel, tag in expected_outputs.items():
+                out_file = shaders_root / rel
+                self.assertTrue(out_file.is_file(), f"missing {out_file}")
+                content = out_file.read_text(encoding="utf-8")
+                self.assertIn("#version 410 core", content)
+                self.assertIn(f"transpiled-tag: {tag}", content)
+
+            # Verify shaders with source fallbacks were NOT transpiled.
+            for skipped_rel in (
+                "system/shader/pc/with_hlsl.glsl",
+                "system/shader/pc/dx11/parent_fb.glsl",
+                "system/shader/pc/loose_fb.glsl",
+            ):
+                self.assertFalse((shaders_root / skipped_rel).exists(), skipped_rel)
+
+            # Verify original .pfs archives are bit-for-bit untouched!
+            self.assertEqual(hashlib.sha256(base_pfs.read_bytes()).hexdigest(), base_sha_before)
+            self.assertEqual(hashlib.sha256(patch_pfs.read_bytes()).hexdigest(), patch_sha_before)
+
+            # Verify launcher exports ARTC_SHADER_OVERRIDE_DIR pointing to Contents/Resources/shaders
+            # and respects an explicit caller ARTC_SHADER_OVERRIDE_DIR override.
+            run_script = out_app / "Contents" / "MacOS" / "run"
+            chk = subprocess.run(["bash", "-n", str(run_script)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
+            run_out = subprocess.run(
+                [str(run_script)],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={k: v for k, v in os.environ.items() if k != "ARTC_SHADER_OVERRIDE_DIR"},
+            )
+            payload = json.loads(run_out.stdout)
+            self.assertEqual(Path(payload["shader_override_dir"]).resolve(), shaders_root.resolve())
+
+            custom_override = str(tmp_path / "custom-shaders")
+            run_override = subprocess.run(
+                [str(run_script)],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={**os.environ, "ARTC_SHADER_OVERRIDE_DIR": custom_override},
+            )
+            self.assertEqual(json.loads(run_override.stdout)["shader_override_dir"], custom_override)
+
+            # 3. Without --transpile-dxbc, Contents/Resources/shaders is absent and env var is unset.
+            plain_app = tmp_path / "Plain.app"
+            rc_plain = packager.main(
+                [
+                    str(game_dir),
+                    "--binary",
+                    str(mock_bin),
+                    "--output",
+                    str(plain_app),
+                    "--no-sign",
+                ]
+            )
+            self.assertEqual(rc_plain, 0)
+            self.assertFalse((plain_app / "Contents" / "Resources" / "shaders").exists())
+            plain_out = subprocess.run(
+                [str(plain_app / "Contents" / "MacOS" / "run")],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={k: v for k, v in os.environ.items() if k != "ARTC_SHADER_OVERRIDE_DIR"},
+            )
+            self.assertEqual(json.loads(plain_out.stdout)["shader_override_dir"], "")
+
+            # 4. Explicit --vkd3d-shader option works even without tool on PATH.
+            explicit_app = tmp_path / "ExplicitTool.app"
+            rc_explicit = packager.main(
+                [
+                    str(game_dir),
+                    "--binary",
+                    str(mock_bin),
+                    "--output",
+                    str(explicit_app),
+                    "--transpile-dxbc",
+                    "--vkd3d-shader",
+                    str(mock_vkd3d),
+                    "--no-sign",
+                ]
+            )
+            self.assertEqual(rc_explicit, 0)
+            self.assertTrue(
+                (explicit_app / "Contents" / "Resources" / "shaders" / "system/shader/pc/standalone.glsl").is_file()
+            )
+
+    def test_transpile_dxbc_missing_vkd3d_shader_error_and_hint(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pack_dxbc_missing_") as tmp:
+            tmp_path = Path(tmp)
+            game_dir = tmp_path / "Game"
+            game_dir.mkdir()
+            self._build_synthetic_dxbc_game(game_dir)
+            mock_bin = self._make_mock_runtime(tmp_path / "mock-artemis-mac")
+            out_app = tmp_path / "ShouldNotExist.app"
+
+            # Empty PATH + no ARTC_VKD3D_SHADER ensures vkd3d-shader cannot be found.
+            empty_env = {"PATH": "", "PYTHONDONTWRITEBYTECODE": "1"}
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "artemis-pack-macos.py"),
+                    str(game_dir),
+                    "--binary",
+                    str(mock_bin),
+                    "--output",
+                    str(out_app),
+                    "--transpile-dxbc",
+                    "--no-sign",
+                ],
+                capture_output=True,
+                text=True,
+                env=empty_env,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("vkd3d-shader", res.stderr)
+            self.assertIn("vkd3d", res.stderr.lower())
+            self.assertIn("--vkd3d-shader", res.stderr)
+            self.assertFalse(out_app.exists())
+
+    def test_transpile_dxbc_propagates_transpiler_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pack_dxbc_fail_") as tmp:
+            tmp_path = Path(tmp)
+            game_dir = tmp_path / "Game"
+            game_dir.mkdir()
+            self._build_synthetic_dxbc_game(game_dir)
+            mock_bin = self._make_mock_runtime(tmp_path / "mock-artemis-mac")
+            failing_tool = self._make_mock_vkd3d_shader(
+                tmp_path / "vkd3d-shader", fail_on_tag=b"STANDALONE_CSO"
+            )
+            out_app = tmp_path / "FailTranspile.app"
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "artemis-pack-macos.py"),
+                    str(game_dir),
+                    "--binary",
+                    str(mock_bin),
+                    "--output",
+                    str(out_app),
+                    "--transpile-dxbc",
+                    "--vkd3d-shader",
+                    str(failing_tool),
+                    "--no-sign",
+                ],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("standalone.cso", res.stderr)
+            self.assertIn("simulated compile error", res.stderr)
+            self.assertFalse(out_app.exists())
 
 
 if __name__ == "__main__":

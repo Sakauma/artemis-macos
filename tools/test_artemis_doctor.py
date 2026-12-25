@@ -114,7 +114,7 @@ technique T {
 }
 """
 
-INCOMPAT_DX11_HLSL = b"""
+COMPAT_DX11_SM5_HLSL = b"""
 cbuffer Params : register(b0) { float amount; };
 Texture2D tex0 : register(t0);
 SamplerState sam0 : register(s0);
@@ -124,12 +124,65 @@ float4 ps(float2 uv : TEXCOORD0) : SV_Target0 {
 }
 """
 
+COMPAT_DX11_FULL_HLSL = b"""
+cbuffer EffectParams : register(b0) {
+    float4 tint : packoffset(c0);
+    float amount : packoffset(c1.x);
+};
+Texture2D textureFore : register(t0);
+SamplerState samplerFore : register(s0) {
+    Filter = MIN_MAG_MIP_LINEAR;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct VS_IN { float2 pos : POSITION; float2 uv : TEXCOORD0; };
+struct PS_IN { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+struct PS_OUT { float4 c0 : SV_Target0; float4 c1 : SV_Target1; };
+
+PS_IN vs_main(VS_IN input) {
+    PS_IN o;
+    o.pos = float4(input.pos, 0.0, 1.0);
+    o.uv = input.uv;
+    return o;
+}
+
+PS_OUT ps_main(PS_IN input) {
+    uint w, h;
+    textureFore.GetDimensions(w, h);
+    float4 c = textureFore.Sample(samplerFore, input.uv);
+    float4 t = textureFore.Load(int3(int2(input.pos.xy), 0));
+    float4 g = textureFore.SampleGrad(samplerFore, input.uv, ddx(input.uv), ddy(input.uv));
+    clip(c.a - 0.01);
+    PS_OUT o;
+    o.c0 = lerp(c, t, amount) * tint;
+    o.c1 = g;
+    return o;
+}
+
+technique11 MainTech {
+    pass P0 {
+        SetVertexShader(CompileShader(vs_5_0, vs_main()));
+        SetGeometryShader(NULL);
+        SetPixelShader(CompileShader(ps_5_0, ps_main()));
+    }
+}
+"""
+
 INCOMPAT_GS_MRT_HLSL = b"""
 [maxvertexcount(3)]
 void gs_main(triangle float4 input[3] : SV_Position, inout TriangleStream<float4> stream) {}
 void ps_mrt(float2 uv : TEXCOORD0, out float4 c0 : COLOR0, out float4 c1 : COLOR1) {
     c0 = float4(1, 0, 0, 1);
     c1 = float4(0, 1, 0, 1);
+}
+"""
+
+INCOMPAT_CS_UAV_HLSL = b"""
+RWStructuredBuffer<float4> outBuf : register(u0);
+[numthreads(8, 8, 1)]
+void cs_main(uint3 tid : SV_DispatchThreadID) {
+    outBuf[tid.x] = float4(1, 0, 0, 1);
 }
 """
 
@@ -197,7 +250,8 @@ def make_clean_game_entries() -> list[tuple[str, bytes]]:
         ("system/main.lua", main_lua),
         ("system/main.asb", main_asb),
         ("system/shader/pc/tint.hlsl", COMPAT_HLSL),
-        ("system/shader/pc/dx11/tint.hlsl", INCOMPAT_DX11_HLSL),
+        ("system/shader/pc/dx11/tint.hlsl", COMPAT_DX11_SM5_HLSL),
+        ("system/shader/pc/dx11/tint.cso", b"DXBC" + b"\x00" * 32),
         ("vfx/snow.ogv", ogv_head),
         ("vfx/snow_m.ogv", ogv_head),
         ("bgm/theme.ogg", ogg_head),
@@ -267,12 +321,17 @@ def test_pf6_and_pf8_ready_and_patch_override() -> None:
             assert "setoncustomhook" in sc["matched_tag_names"]
             assert "commented_out_tag" not in sc["matched_tag_names"]
 
-            # Shaders: compatible + paired dx11_optional -> pass!
+            # Shaders: D3D9 + DX11 SM4/5 source both compatible, paired DXBC -> dx11_optional!
             sh = c["shaders"]
             assert sh["status"] == "pass", sh
-            assert sh["compatible"] == 1
+            assert sh["compatible"] == 2
+            assert sh["dx11_compatible"] == 1
             assert sh["dx11_optional"] == 1
             assert sh["incompatible"] == 0
+            by_file = {s["file"]: s for s in sh["shaders"]}
+            assert "dx11-sm4/5" not in by_file["system/shader/pc/tint.hlsl"]["features"]
+            assert "dx11-sm4/5" in by_file["system/shader/pc/dx11/tint.hlsl"]["features"]
+            assert by_file["system/shader/pc/dx11/tint.cso"]["status"] == "dx11_optional"
 
             # E-mote: unused
             assert c["emote"]["status"] == "pass"
@@ -363,9 +422,11 @@ def test_unknown_tags_shaders_emote_and_dlls() -> None:
         ).encode("utf-8")
         entries.append(("system/extra_test.lua", extra_lua))
 
-        # Add standalone incompatible SM5 + GS/MRT + binary DXBC shaders (no SM2 fallback)
-        entries.append(("system/shader/pc/standalone_sm5.hlsl", INCOMPAT_DX11_HLSL))
+        # Add standalone DX11 SM5 (now compatible!) plus truly incompatible
+        # GS, CS/RWStructuredBuffer, and binary DXBC shaders (no fallback)
+        entries.append(("system/shader/pc/standalone_sm5.hlsl", COMPAT_DX11_SM5_HLSL))
         entries.append(("system/shader/pc/mrt_gs.fx", INCOMPAT_GS_MRT_HLSL))
+        entries.append(("system/shader/pc/compute_uav.hlsl", INCOMPAT_CS_UAV_HLSL))
         entries.append(("system/shader/pc/compiled.psh", b"DXBC" + b"\x00" * 32))
 
         # Add E-mote PSB v3, mdf\0 wrapping PSB v4, and lzfs container
@@ -403,6 +464,16 @@ def test_unknown_tags_shaders_emote_and_dlls() -> None:
 
         assert c["shaders"]["status"] == "fail"
         assert c["shaders"]["incompatible"] == 3
+        assert c["shaders"]["dxbc_incompatible"] == 1
+        sh_by_file = {s["file"]: s for s in c["shaders"]["shaders"]}
+        assert sh_by_file["system/shader/pc/standalone_sm5.hlsl"]["status"] == "compatible"
+        assert "dx11-sm4/5" in sh_by_file["system/shader/pc/standalone_sm5.hlsl"]["features"]
+        assert sh_by_file["system/shader/pc/mrt_gs.fx"]["status"] == "incompatible"
+        assert sh_by_file["system/shader/pc/compute_uav.hlsl"]["status"] == "incompatible"
+        assert sh_by_file["system/shader/pc/compiled.psh"]["status"] == "incompatible"
+        assert "--transpile-dxbc" in sh_by_file["system/shader/pc/compiled.psh"]["issues"][0]
+        assert "--transpile-dxbc" in sh_by_file["system/shader/pc/compiled.psh"]["hint"]
+        assert any("--transpile-dxbc" in cmd for cmd in rep["next_commands"])
 
         assert c["emote"]["active"] is True
         assert c["emote"]["count"] == 3
@@ -514,6 +585,133 @@ def test_critical_tag_bad_psb_and_first_record_wins() -> None:
         assert rep["verdict"] == "NEEDS_WORK"
 
 
+def test_dx11_sm45_dxbc_and_incompatible_stages() -> None:
+    # 1. Full DX11 SM4/5 VS+PS + technique11 + SetGeometryShader(NULL) -> compatible + dx11-sm4/5
+    full_info = doc._inspect_shader("system/shader/pc/full_dx11.fx", COMPAT_DX11_FULL_HLSL)
+    assert full_info["status"] == "compatible", full_info
+    assert full_info["language"] == "hlsl"
+    assert full_info["issues"] == []
+    assert full_info["warnings"] == []
+    for expected_feat in (
+        "dx11-sm4/5",
+        "Texture2D",
+        "SamplerState",
+        "Sample",
+        "Load",
+        "GetDimensions",
+        "cbuffer",
+        "SV_Position",
+        "SV_Target",
+        "technique11",
+        "ps_5_0",
+        "vs_5_0",
+        "mrt",
+    ):
+        assert expected_feat in full_info["features"], (expected_feat, full_info["features"])
+
+    # 2. D3D9 shader with register(s0) stays compatible and is NOT tagged dx11-sm4/5
+    d3d9_reg_s0 = b"""
+    sampler2D s0 : register(s0);
+    float4 ps(float2 uv : TEXCOORD0) : COLOR0 { return tex2D(s0, uv); }
+    technique T { pass P0 { PixelShader = compile ps_3_0 ps(); } }
+    """
+    d3d9_info = doc._inspect_shader("system/shader/pc/d3d9_s0.hlsl", d3d9_reg_s0)
+    assert d3d9_info["status"] == "compatible", d3d9_info
+    assert d3d9_info["language"] == "hlsl"
+    assert "dx11-sm4/5" not in d3d9_info["features"]
+
+    # 3. GLSL 100 and GLSL 410 core shaders remain compatible glsl without dx11-sm4/5
+    glsl100 = b"precision highp float; varying vec2 v_uv; uniform sampler2D tex; void main(){ gl_FragColor = texture2D(tex, v_uv); }\n"
+    glsl410 = b"#version 410 core\nlayout(location = 0) out vec4 fragColor;\nvoid main(){ fragColor = vec4(1.0); }\n"
+    for gname, gsrc in (("a.psh", glsl100), ("b.psh", glsl410)):
+        ginfo = doc._inspect_shader(gname, gsrc)
+        assert ginfo["status"] == "compatible", ginfo
+        assert ginfo["language"] == "glsl", ginfo
+        assert "dx11-sm4/5" not in ginfo["features"]
+
+    # 4. Precompiled DXBC (.cso) -> incompatible with --transpile-dxbc hint;
+    #    legacy D3D9 SM2/3 binary bytecode -> distinct language, no --transpile-dxbc hint
+    dxbc_info = doc._inspect_shader("system/shader/pc/blob.cso", b"DXBC" + b"\x01\x02\x03\x04" * 8)
+    assert dxbc_info["status"] == "incompatible", dxbc_info
+    assert dxbc_info["language"] == "compiled-dxbc"
+    assert "dxbc" in dxbc_info["features"]
+    assert "--transpile-dxbc" in dxbc_info["issues"][0]
+    assert "--transpile-dxbc" in dxbc_info["hint"]
+
+    d3d9_bc_info = doc._inspect_shader("system/shader/pc/legacy.psh", b"\x00\x02\xff\xff" + b"\x00" * 28)
+    assert d3d9_bc_info["status"] == "incompatible", d3d9_bc_info
+    assert d3d9_bc_info["language"] == "compiled-d3d9-bytecode"
+    assert "d3d9-bytecode" in d3d9_bc_info["features"]
+    assert "dxbc" not in d3d9_bc_info["features"]
+    assert "--transpile-dxbc" not in d3d9_bc_info["issues"][0]
+
+    # 5. Incompatible stages & DX11 resources remain accurately marked incompatible
+    incompat_cases = [
+        ("gs_profile.hlsl", b"technique11 T { pass P0 { SetGeometryShader(CompileShader(gs_4_0, gs())); } }"),
+        ("gs_obj.hlsl", b"GeometryShader g_gs = CompileShader(gs_5_0, gs_main());"),
+        ("cs_stage.hlsl", INCOMPAT_CS_UAV_HLSL),
+        ("cs_obj.hlsl", b"ComputeShader c = CompileShader(cs_5_0, cs_main());"),
+        ("hs_stage.hlsl", b"HullShader h = CompileShader(hs_5_0, hs_main());"),
+        ("ds_stage.hlsl", b"DomainShader d = CompileShader(ds_5_0, ds_main());"),
+        ("tess_patch.hlsl", b"[domain(\"tri\")] float4 ds_main(OutputPatch<float4, 3> p) : SV_Position { return p[0]; }"),
+        ("rw_buf.hlsl", b"RWStructuredBuffer<float> data : register(u0); float4 ps() : SV_Target { return float4(data[0],0,0,1); }"),
+        ("rw_tex.hlsl", b"RWTexture2D<float4> outTex : register(u0); float4 ps() : SV_Target { return outTex[int2(0,0)]; }"),
+        ("tex3d.hlsl", b"Texture3D vol : register(t0); SamplerState s; float4 ps(float3 u : TEXCOORD0) : SV_Target { return vol.Sample(s, u); }"),
+        ("mrt5.hlsl", b"void ps(out float4 a : SV_Target0, out float4 e : SV_Target4) { a = 1; e = 1; }"),
+    ]
+    for fname, blob in incompat_cases:
+        info = doc._inspect_shader(fname, blob)
+        assert info["status"] == "incompatible", (fname, info)
+        assert info["issues"], (fname, info)
+
+    # 6. End-to-end VFS scan: standalone .cso fails with --transpile-dxbc hint,
+    #    while sibling .glsl fallback downgrades .cso to dx11_optional and passes.
+    with tempfile.TemporaryDirectory(prefix="doctor_dxbc_") as tmp:
+        gdir = Path(tmp)
+        ini = b"[WINDOWS]\nWIDTH=1280\nHEIGHT=720\nBOOT=system/first.iet\n"
+        iet = b"[lyc id=bg file=a]\n"
+        (gdir / "root.pfs").write_bytes(
+            build_pf_archive([
+                ("system.ini", ini),
+                ("system/first.iet", iet),
+                ("system/shader/only_dxbc.cso", b"DXBC" + b"\x00" * 28),
+                ("system/shader/with_fb.cso", b"DXBC" + b"\x00" * 28),
+                ("system/shader/with_fb.glsl", glsl100),
+                ("system/shader/dx11_only.hlsl", COMPAT_DX11_FULL_HLSL),
+            ], version="pf8")
+        )
+        rep = doc.scan_game(gdir)
+        sh = rep["checks"]["shaders"]
+        assert sh["status"] == "fail"
+        assert sh["compatible"] == 1
+        assert sh["dx11_compatible"] == 1
+        assert sh["dx11_optional"] == 1
+        assert sh["incompatible"] == 1
+        assert sh["dxbc_incompatible"] == 1
+        assert any("--transpile-dxbc" in b for b in sh["blockers"])
+        assert any("--transpile-dxbc" in cmd for cmd in rep["next_commands"])
+
+    # 7. Legacy D3D9 SM2/3 binary bytecode alone must NOT increment dxbc_incompatible
+    #    or suggest --transpile-dxbc in next_commands.
+    with tempfile.TemporaryDirectory(prefix="doctor_d3d9bc_") as tmp:
+        gdir = Path(tmp)
+        ini = b"[WINDOWS]\nWIDTH=1280\nHEIGHT=720\nBOOT=system/first.iet\n"
+        iet = b"[lyc id=bg file=a]\n"
+        (gdir / "root.pfs").write_bytes(
+            build_pf_archive([
+                ("system.ini", ini),
+                ("system/first.iet", iet),
+                ("system/shader/legacy_sm2.psh", b"\x00\x02\xff\xff" + b"\x00" * 28),
+            ], version="pf6")
+        )
+        rep = doc.scan_game(gdir)
+        sh = rep["checks"]["shaders"]
+        assert sh["status"] == "fail"
+        assert sh["incompatible"] == 1
+        assert sh["dxbc_incompatible"] == 0
+        assert not any("--transpile-dxbc" in cmd for cmd in rep["next_commands"])
+
+
 def main() -> int:
     test_pf6_and_pf8_ready_and_patch_override()
     test_unsupported_archive_magic_and_missing_ini()
@@ -522,6 +720,7 @@ def main() -> int:
     test_likely_compatible_with_minor_unknown_tag()
     test_cli_json_and_markdown_outputs()
     test_critical_tag_bad_psb_and_first_record_wins()
+    test_dx11_sm45_dxbc_and_incompatible_stages()
     print("test_artemis_doctor: all tests passed")
     return 0
 

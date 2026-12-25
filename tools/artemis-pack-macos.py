@@ -19,6 +19,11 @@ bundle powered by `artemis-mac`:
     ad-hoc signs inside-out with codesign --verify --deep --strict. Automatically
     engaged if the input binary already links relative non-system dylibs (e.g.
     @executable_path/../lib/ from a standalone release archive).
+  - Optional --transpile-dxbc scans the game's VFS (.pfs patch chain + loose
+    files) for precompiled DXBC shaders without a usable source fallback,
+    transpiles them offline to GLSL via `vkd3d-shader`, and embeds them under
+    Contents/Resources/shaders/ (automatically exported via
+    ARTC_SHADER_OVERRIDE_DIR by Contents/MacOS/run) with zero writes to .pfs.
   - --bundle-standalone <stage-dir> turns a staged release archive (<stage>/bin/*)
     into a self-contained relocatable tree by collecting transitive dylibs into
     <stage>/lib/, rewriting load commands, verifying zero Homebrew/usr/local refs,
@@ -40,6 +45,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from typing import Dict, List, Optional, Sequence, Tuple
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -51,7 +57,16 @@ import pe_icon  # noqa: E402
 
 
 MAX_PFS_INDEX_BYTES = 256 * 1024 * 1024
+MAX_SHADER_BYTES = 4 * 1024 * 1024
 DEFAULT_MIN_MACOS_VERSION = "11.0"
+DXBC_MAGIC = b"DXBC"
+SHADER_SCAN_EXTS = frozenset(
+    (".cso", ".hlsl", ".fx", ".psh", ".vsh", ".fsh", ".dxbc", ".fxo", ".glsl")
+)
+USABLE_SOURCE_SHADER_EXTS = frozenset(
+    (".glsl", ".hlsl", ".fx", ".psh", ".vsh", ".fsh")
+)
+BUNDLE_SHADER_OVERRIDE_RELDIR = Path("Contents") / "Resources" / "shaders"
 MACHO_MAGICS = frozenset(
     (
         b"\xfe\xed\xfa\xce",  # MH_MAGIC
@@ -155,6 +170,9 @@ class PfPackReader:
 
     def has(self, name: str) -> bool:
         return _normalize_pack_key(name) in self._index
+
+    def keys(self) -> List[str]:
+        return sorted(self._index.keys())
 
     def read(self, name: str) -> Optional[bytes]:
         entry = self._index.get(_normalize_pack_key(name))
@@ -412,6 +430,272 @@ def discover_game(game_input: Path, target_os: str = "windows") -> GameDiscovery
     )
 
 
+# ---------------------------------------------------------------------------
+# Offline DXBC shader discovery & vkd3d-shader transpilation (--transpile-dxbc)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DxbcShaderCandidate:
+    vfs_path: str
+    source: str
+    output_rel_path: str
+    size: int
+    data: bytes
+
+
+@dataclass
+class DxbcDiscoveryResult:
+    candidates: List[DxbcShaderCandidate] = field(default_factory=list)
+    skipped_with_fallback: List[Tuple[str, str]] = field(default_factory=list)
+
+
+def _safe_vfs_rel_path(raw_key: str) -> Optional[str]:
+    norm = _normalize_pack_key(raw_key)
+    if not norm or norm.startswith("/"):
+        return None
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def _split_vfs_dir_stem(vfs_path: str) -> Tuple[str, str, str]:
+    p = Path(vfs_path)
+    parent = p.parent.as_posix()
+    if parent == ".":
+        parent = ""
+    return parent, p.stem.lower(), p.suffix.lower()
+
+
+def _is_usable_source_shader(ext: str, raw: bytes) -> bool:
+    if ext not in USABLE_SOURCE_SHADER_EXTS:
+        return False
+    if not raw or raw.startswith(DXBC_MAGIC):
+        return False
+    if len(raw) >= 4 and raw[2:4] == b"\xff\xff":
+        return False
+    if b"\x00" in raw[:256]:
+        return False
+    return bool(raw.strip())
+
+
+def _should_skip_loose_shader_dir(dir_name: str, is_root: bool) -> bool:
+    dl = dir_name.lower()
+    if dl.startswith(".") or dl.endswith(".app"):
+        return True
+    if is_root and dl in ("savedata", "save", "__pycache__", ".git"):
+        return True
+    return False
+
+
+def discover_dxbc_shaders(discovery: GameDiscovery) -> DxbcDiscoveryResult:
+    """Scan game VFS (.pfs patch chain + loose overrides) read-only for DXBC shaders.
+
+    Returns DXBC shaders that lack a usable source (.glsl/.hlsl/.fx/.psh/.vsh)
+    fallback, plus the list of DXBC entries skipped because a fallback exists.
+    Original .pfs archives and game directories are never modified.
+    """
+    # Map normalized VFS path -> (source_label, data_bytes) with PackManager precedence:
+    # base .pfs < patch .000..999 < loose files on disk.
+    effective_files: Dict[str, Tuple[str, bytes]] = {}
+
+    pack_chain: List[Path] = []
+    if discovery.base_pack is not None:
+        pack_chain.append(discovery.base_pack)
+        pack_chain.extend(discovery.patch_volumes)
+
+    for pack_path in pack_chain:
+        try:
+            reader = PfPackReader(pack_path)
+        except PackagerError:
+            continue
+        for key in reader.keys():
+            safe_key = _safe_vfs_rel_path(key)
+            if safe_key is None:
+                continue
+            ext = Path(safe_key).suffix.lower()
+            if ext not in SHADER_SCAN_EXTS:
+                continue
+            entry = reader._index.get(key)
+            if entry is None or entry[1] > MAX_SHADER_BYTES:
+                continue
+            raw = reader.read(key)
+            if raw is None:
+                continue
+            effective_files[safe_key] = (pack_path.name, raw)
+
+    # Loose files on disk override packed entries.
+    if discovery.game_dir.is_dir():
+        base_resolved = discovery.game_dir.resolve()
+        for dirpath, dirnames, filenames in os.walk(base_resolved):
+            cur = Path(dirpath)
+            rel_dir = cur.relative_to(base_resolved)
+            is_root = len(rel_dir.parts) == 0
+            dirnames[:] = sorted(
+                d for d in dirnames if not _should_skip_loose_shader_dir(d, is_root)
+            )
+            for fn in sorted(filenames):
+                if fn.startswith("."):
+                    continue
+                ext = Path(fn).suffix.lower()
+                if ext not in SHADER_SCAN_EXTS:
+                    continue
+                full = cur / fn
+                if not full.is_file():
+                    continue
+                try:
+                    if full.stat().st_size > MAX_SHADER_BYTES:
+                        continue
+                    raw = full.read_bytes()
+                except OSError:
+                    continue
+                rel_posix = (rel_dir / fn).as_posix()
+                safe_key = _safe_vfs_rel_path(rel_posix)
+                if safe_key is None:
+                    continue
+                effective_files[safe_key] = ("loose", raw)
+
+    # First pass: collect all usable source shader fallbacks keyed by (parent_dir, stem).
+    usable_sources: Dict[Tuple[str, str], str] = {}
+    dxbc_entries: List[Tuple[str, str, bytes]] = []
+    for vfs_path in sorted(effective_files):
+        source_label, raw = effective_files[vfs_path]
+        parent_dir, stem, ext = _split_vfs_dir_stem(vfs_path)
+        if raw.startswith(DXBC_MAGIC):
+            dxbc_entries.append((vfs_path, source_label, raw))
+        elif _is_usable_source_shader(ext, raw):
+            key = (parent_dir, stem)
+            # Prefer .glsl fallback if multiple source extensions exist.
+            if key not in usable_sources or ext == ".glsl":
+                usable_sources[key] = vfs_path
+
+    # Second pass: filter out DXBC shaders that already have a usable source fallback.
+    need_transpile: List[Tuple[str, str, bytes]] = []
+    skipped: List[Tuple[str, str]] = []
+    for vfs_path, source_label, raw in dxbc_entries:
+        parent_dir, stem, _ext = _split_vfs_dir_stem(vfs_path)
+        fallback = usable_sources.get((parent_dir, stem))
+        if fallback is None and parent_dir:
+            parts = parent_dir.split("/")
+            if parts[-1] in ("dx11", "d3d11"):
+                grandparent = "/".join(parts[:-1])
+                fallback = usable_sources.get((grandparent, stem))
+        if fallback is not None:
+            skipped.append((vfs_path, fallback))
+        else:
+            need_transpile.append((vfs_path, source_label, raw))
+
+    # Resolve sidecar output paths inside Contents/Resources/shaders/:
+    # default `<dir>/<stem>.glsl`; if two DXBC files in the same dir collide on
+    # stem, disambiguate with `<vfs_path>.glsl` (both probed by Compositor::LoadShader).
+    stem_counts: Dict[Tuple[str, str], int] = {}
+    for vfs_path, _src, _raw in need_transpile:
+        parent_dir, stem, _ext = _split_vfs_dir_stem(vfs_path)
+        stem_counts[(parent_dir, stem)] = stem_counts.get((parent_dir, stem), 0) + 1
+
+    candidates: List[DxbcShaderCandidate] = []
+    for vfs_path, source_label, raw in need_transpile:
+        parent_dir, stem, _ext = _split_vfs_dir_stem(vfs_path)
+        if stem_counts[(parent_dir, stem)] > 1:
+            out_rel = f"{vfs_path}.glsl"
+        else:
+            out_rel = f"{parent_dir}/{stem}.glsl" if parent_dir else f"{stem}.glsl"
+        candidates.append(
+            DxbcShaderCandidate(
+                vfs_path=vfs_path,
+                source=source_label,
+                output_rel_path=out_rel,
+                size=len(raw),
+                data=raw,
+            )
+        )
+
+    return DxbcDiscoveryResult(candidates=candidates, skipped_with_fallback=skipped)
+
+
+def resolve_vkd3d_shader(explicit_path: Optional[str] = None) -> Path:
+    """Locate local `vkd3d-shader` (or `vkd3d-compiler`) executable, else fail with hint."""
+    env_override = os.environ.get("ARTC_VKD3D_SHADER", "").strip()
+    chosen = explicit_path or (env_override if env_override else None)
+    if chosen:
+        p = Path(chosen).expanduser().resolve()
+        if not p.is_file() or not os.access(p, os.X_OK):
+            raise PackagerError(
+                f"vkd3d-shader binary is not executable or does not exist: {p}"
+            )
+        return p
+
+    for exe_name in ("vkd3d-shader", "vkd3d-compiler"):
+        found = shutil.which(exe_name)
+        if found:
+            return Path(found).resolve()
+
+    raise PackagerError(
+        "vkd3d-shader executable not found in PATH (required for --transpile-dxbc).\n"
+        "Install WineHQ vkd3d to provide `vkd3d-shader` / `vkd3d-compiler`:\n"
+        "  - macOS: build/install WineHQ vkd3d (https://gitlab.winehq.org/wine/vkd3d)\n"
+        "  - Linux (Debian/Ubuntu): sudo apt install vkd3d-compiler\n"
+        "Or pass --vkd3d-shader /path/to/vkd3d-shader (or set ARTC_VKD3D_SHADER)."
+    )
+
+
+def transpile_dxbc_shaders(
+    candidates: Sequence[DxbcShaderCandidate],
+    override_dir: Path,
+    vkd3d_shader_bin: Path,
+) -> List[Path]:
+    """Offline-transpile DXBC blobs to GLSL under override_dir without touching .pfs."""
+    if not candidates:
+        return []
+
+    override_dir.mkdir(parents=True, exist_ok=True)
+    override_root = override_dir.resolve()
+    written: List[Path] = []
+
+    with tempfile.TemporaryDirectory(prefix="artemis-dxbc-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for idx, cand in enumerate(candidates):
+            in_path = tmp_root / f"shader_{idx}.dxbc"
+            in_path.write_bytes(cand.data)
+
+            out_path = (override_dir / cand.output_rel_path).resolve()
+            if override_root != out_path and override_root not in out_path.parents:
+                raise PackagerError(
+                    f"refusing to write transpiled shader outside override dir: {cand.output_rel_path}"
+                )
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+
+            cmd = [
+                str(vkd3d_shader_bin),
+                "--target",
+                "glsl",
+                "-o",
+                str(out_path),
+                str(in_path),
+            ]
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
+                raise PackagerError(
+                    f"vkd3d-shader failed for '{cand.vfs_path}' ({cand.source}): {detail}"
+                )
+            if not out_path.is_file() and res.stdout.strip():
+                out_path.write_text(res.stdout, encoding="utf-8")
+            if not out_path.is_file() or out_path.stat().st_size == 0:
+                raise PackagerError(
+                    f"vkd3d-shader produced empty output for '{cand.vfs_path}'"
+                )
+            written.append(out_path)
+
+    return written
+
+
 def sanitize_bundle_stem(name: str) -> str:
     """Make a safe macOS .app bundle directory stem from a display name."""
     cleaned = re.sub(r'[/\\:\x00-\x1f]+', "-", name).strip(" .")
@@ -531,6 +815,10 @@ def render_launcher_script(
         '    export ARTC_APP_NAME="$DEFAULT_APP_NAME"\n'
         "fi\n\n"
         'MACOS_DIR=$(cd "$(dirname "$0")" && pwd)\n'
+        'SHADER_OVERRIDE_DIR="$MACOS_DIR/../Resources/shaders"\n'
+        'if [ -z "${ARTC_SHADER_OVERRIDE_DIR:-}" ] && [ -d "$SHADER_OVERRIDE_DIR" ]; then\n'
+        '    export ARTC_SHADER_OVERRIDE_DIR="$SHADER_OVERRIDE_DIR"\n'
+        "fi\n"
         'APP_DIR_LOGICAL=$(cd "$MACOS_DIR/../.." && pwd)\n'
         'APP_DIR_PHYSICAL=$(cd "$MACOS_DIR/../.." && pwd -P)\n'
         'APP_PARENT_LOGICAL=$(dirname "$APP_DIR_LOGICAL")\n'
@@ -1462,6 +1750,9 @@ class PackPlan:
     min_macos_version: str = DEFAULT_MIN_MACOS_VERSION
     min_macos_source: Optional[str] = None
     auto_bundled_reason: Optional[str] = None
+    transpile_dxbc: bool = False
+    vkd3d_shader_path: Optional[Path] = None
+    dxbc_discovery: Optional[DxbcDiscoveryResult] = None
 
 
 def build_pack_plan(args: argparse.Namespace) -> PackPlan:
@@ -1546,6 +1837,13 @@ def build_pack_plan(args: argparse.Namespace) -> PackPlan:
         if src_path is not None:
             min_macos_source = src_path.name
 
+    transpile_dxbc = bool(getattr(args, "transpile_dxbc", False))
+    vkd3d_shader_path: Optional[Path] = None
+    dxbc_discovery: Optional[DxbcDiscoveryResult] = None
+    if transpile_dxbc:
+        vkd3d_shader_path = resolve_vkd3d_shader(getattr(args, "vkd3d_shader", None))
+        dxbc_discovery = discover_dxbc_shaders(discovery)
+
     return PackPlan(
         discovery=discovery,
         app_name=app_name,
@@ -1565,6 +1863,9 @@ def build_pack_plan(args: argparse.Namespace) -> PackPlan:
         min_macos_version=min_macos_version,
         min_macos_source=min_macos_source,
         auto_bundled_reason=auto_bundled_reason,
+        transpile_dxbc=transpile_dxbc,
+        vkd3d_shader_path=vkd3d_shader_path,
+        dxbc_discovery=dxbc_discovery,
     )
 
 
@@ -1613,6 +1914,13 @@ def print_plan(plan: PackPlan, dry_run: bool) -> None:
     else:
         print(f"  Min macOS:     {plan.min_macos_version}")
     print(f"  Code sign:     {'skip (--no-sign)' if plan.no_sign else 'ad-hoc + verify'}")
+    if plan.transpile_dxbc and plan.dxbc_discovery is not None:
+        ncand = len(plan.dxbc_discovery.candidates)
+        nskip = len(plan.dxbc_discovery.skipped_with_fallback)
+        print(
+            f"  DXBC shaders:  {ncand} to transpile -> {BUNDLE_SHADER_OVERRIDE_RELDIR} "
+            f"(skipped {nskip} with source fallback; tool={plan.vkd3d_shader_path})"
+        )
     if plan.install_applications:
         install_dst = Path.home() / "Applications" / f"{plan.bundle_stem}.app"
         print(f"  Install copy:  {install_dst}")
@@ -1626,39 +1934,81 @@ def execute_pack(plan: PackPlan) -> Path:
     resources_dir = contents / "Resources"
     frameworks_dir = contents / "Frameworks"
 
-    if app_path.exists():
-        shutil.rmtree(app_path)
-    macos_dir.mkdir(parents=True, exist_ok=True)
-    resources_dir.mkdir(parents=True, exist_ok=True)
+    # 0. Pre-transpile DXBC shaders into a staging temp dir BEFORE touching any
+    #    existing output .app so transpiler failures never clobber a prior bundle.
+    staged_dxbc_tmp: Optional[tempfile.TemporaryDirectory] = None
+    staged_dxbc_dir: Optional[Path] = None
+    staged_dxbc_count = 0
+    skipped_dxbc_count = 0
+    if plan.transpile_dxbc and plan.dxbc_discovery is not None:
+        assert plan.vkd3d_shader_path is not None
+        skipped_dxbc_count = len(plan.dxbc_discovery.skipped_with_fallback)
+        if plan.dxbc_discovery.candidates:
+            staged_dxbc_tmp = tempfile.TemporaryDirectory(prefix="artemis-dxbc-stage-")
+            staged_dxbc_dir = Path(staged_dxbc_tmp.name) / "shaders"
+            try:
+                written_glsl = transpile_dxbc_shaders(
+                    plan.dxbc_discovery.candidates,
+                    override_dir=staged_dxbc_dir,
+                    vkd3d_shader_bin=plan.vkd3d_shader_path,
+                )
+                staged_dxbc_count = len(written_glsl)
+            except Exception:
+                staged_dxbc_tmp.cleanup()
+                raise
 
-    # 1. Copy runtime binary.
-    bundled_bin = macos_dir / "artemis-mac"
-    shutil.copyfile(plan.binary_path, bundled_bin)
-    os.chmod(bundled_bin, 0o755)
+    try:
+        if app_path.exists():
+            shutil.rmtree(app_path)
+        macos_dir.mkdir(parents=True, exist_ok=True)
+        resources_dir.mkdir(parents=True, exist_ok=True)
 
-    # 2. Extract / build AppIcon.icns.
-    has_icon = False
-    if plan.icon_source is not None:
-        icns_dst = resources_dir / "AppIcon.icns"
-        try:
-            _, extracted = pe_icon.build_icns_from_source(plan.icon_source, icns_dst)
-            has_icon = True
-            if extracted:
-                sizes = ", ".join(f"{ic.width}x{ic.height}" for ic in extracted)
+        # 1. Copy runtime binary.
+        bundled_bin = macos_dir / "artemis-mac"
+        shutil.copyfile(plan.binary_path, bundled_bin)
+        os.chmod(bundled_bin, 0o755)
+
+        # 2. Extract / build AppIcon.icns.
+        has_icon = False
+        if plan.icon_source is not None:
+            icns_dst = resources_dir / "AppIcon.icns"
+            try:
+                _, extracted = pe_icon.build_icns_from_source(plan.icon_source, icns_dst)
+                has_icon = True
+                if extracted:
+                    sizes = ", ".join(f"{ic.width}x{ic.height}" for ic in extracted)
+                    print(
+                        f"  [icon] extracted {len(extracted)} image(s) ({sizes}) -> "
+                        f"AppIcon.icns ({icns_dst.stat().st_size} bytes)"
+                    )
+                else:
+                    print(f"  [icon] copied {plan.icon_source.name} -> AppIcon.icns")
+            except pe_icon.IconExtractionError as exc:
+                # Explicit --icon must fail hard; auto-discovered .exe without icons warns cleanly.
+                if plan.icon_explicit:
+                    raise PackagerError(f"failed to process --icon {plan.icon_source}: {exc}") from exc
                 print(
-                    f"  [icon] extracted {len(extracted)} image(s) ({sizes}) -> "
-                    f"AppIcon.icns ({icns_dst.stat().st_size} bytes)"
+                    f"  [icon] warning: no icon extracted from {plan.icon_source.name}: {exc}",
+                    file=sys.stderr,
+                )
+
+        # 2b. Copy staged offline-transpiled DXBC -> GLSL shaders into
+        #     Contents/Resources/shaders/ (zero modifications to .pfs archives).
+        if plan.transpile_dxbc and plan.dxbc_discovery is not None:
+            if staged_dxbc_dir is not None and staged_dxbc_count > 0:
+                shutil.copytree(staged_dxbc_dir, resources_dir / "shaders")
+                print(
+                    f"  [dxbc] transpiled {staged_dxbc_count} DXBC shader(s) -> "
+                    f"{BUNDLE_SHADER_OVERRIDE_RELDIR}/ (skipped {skipped_dxbc_count} with source fallback)"
                 )
             else:
-                print(f"  [icon] copied {plan.icon_source.name} -> AppIcon.icns")
-        except pe_icon.IconExtractionError as exc:
-            # Explicit --icon must fail hard; auto-discovered .exe without icons warns cleanly.
-            if plan.icon_explicit:
-                raise PackagerError(f"failed to process --icon {plan.icon_source}: {exc}") from exc
-            print(
-                f"  [icon] warning: no icon extracted from {plan.icon_source.name}: {exc}",
-                file=sys.stderr,
-            )
+                print(
+                    f"  [dxbc] no standalone DXBC shaders found "
+                    f"(skipped {skipped_dxbc_count} with source fallback)"
+                )
+    finally:
+        if staged_dxbc_tmp is not None:
+            staged_dxbc_tmp.cleanup()
 
     # 3. Optional recursive dylib bundling & relocation (runs before Info.plist
     #    so LSMinimumSystemVersion reflects every bundled Mach-O binary).
@@ -1794,6 +2144,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Bundle all non-system dylibs into Contents/Frameworks/ and relocate Mach-O load paths",
     )
     parser.add_argument(
+        "--transpile-dxbc",
+        action="store_true",
+        help="Scan VFS (.pfs / loose files) for precompiled DXBC shaders without a source fallback, offline-transpile via vkd3d-shader into Contents/Resources/shaders/ without modifying .pfs",
+    )
+    parser.add_argument(
+        "--vkd3d-shader",
+        metavar="PATH",
+        help="Optional explicit path to vkd3d-shader / vkd3d-compiler binary (default: search PATH or ARTC_VKD3D_SHADER)",
+    )
+    parser.add_argument(
         "--install-applications",
         action="store_true",
         help="Also copy the signed .app into ~/Applications/<AppName>.app",
@@ -1818,6 +2178,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.bundle_standalone:
             if args.game_dir:
                 raise PackagerError("--bundle-standalone cannot be combined with game_dir")
+            if args.transpile_dxbc:
+                raise PackagerError("--transpile-dxbc cannot be combined with --bundle-standalone")
             stage_path = Path(args.bundle_standalone).expanduser().resolve()
             bin_machos, bundled_dylibs = bundle_standalone_stage(
                 stage_path, sign=not args.no_sign

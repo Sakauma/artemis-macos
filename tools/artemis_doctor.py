@@ -12,7 +12,7 @@ Checks performed:
                               SAVEPATH, TITLE, FIXED_ASPECT_RATIO (UTF-8/CP932).
   3. Script & e:tag Coverage— Lua / IET / binary ASB scan across effective
                               winning pack chain vs live engine tag registry.
-  4. HLSL Shaders           — .hlsl / .fx / .psh feature & shader-model audit.
+  4. HLSL Shaders           — .hlsl / .fx / .psh / .vsh / .cso feature & shader-model audit.
   5. E-mote (.psb / .mmo)   — PSB v2/v3/v4, mdf\\0, lzfs header inspection.
   6. Audio & Video          — movie/ + .ogv/.ogg/.sli container & codec probe,
                               paired *_m.ogv alpha VFX count, FFmpeg check.
@@ -98,7 +98,7 @@ CRITICAL_ENGINE_TAGS: frozenset[str] = frozenset({
 })
 
 SCRIPT_EXTS = frozenset({".lua", ".iet", ".asb"})
-SHADER_EXTS = frozenset({".hlsl", ".fx", ".psh"})
+SHADER_EXTS = frozenset({".hlsl", ".fx", ".psh", ".vsh", ".cso"})
 EMOTE_EXTS = frozenset({".psb", ".mmo"})
 VIDEO_EXTS = frozenset({
     ".ogv", ".mp4", ".m4v", ".webm", ".mkv", ".wmv", ".asf",
@@ -1647,25 +1647,64 @@ def _strip_c_comments(src: str) -> str:
 
 
 def _inspect_shader(name: str, raw: bytes) -> dict[str, Any]:
-    # Detect compiled DirectX shader bytecode (DXBC or SM2/3 binary token)
-    if raw.startswith(b"DXBC") or (len(raw) >= 4 and raw[2:4] == b"\xff\xff"):
+    # Detect compiled DirectX shader bytecode (DXBC or legacy SM2/3 binary token)
+    if raw.startswith(b"DXBC"):
         return {
             "file": name,
             "status": "incompatible",
             "language": "compiled-dxbc",
-            "features": ["binary_bytecode"],
-            "issues": ["Precompiled DirectX bytecode cannot be translated by hlsl_glsl"],
+            "features": ["binary_bytecode", "dxbc"],
+            "issues": [
+                "Precompiled DXBC bytecode cannot be translated at runtime — "
+                "offline-transpile with `artemis-pack-macos.py --transpile-dxbc` "
+                "(requires `vkd3d-shader`) or provide HLSL/GLSL source"
+            ],
             "warnings": [],
+            "hint": (
+                "Use `python3 tools/artemis-pack-macos.py <game-dir> --transpile-dxbc` "
+                "(requires `vkd3d-shader`) to transpile DXBC into bundle GLSL overrides."
+            ),
+        }
+    if len(raw) >= 4 and raw[2:4] == b"\xff\xff":
+        return {
+            "file": name,
+            "status": "incompatible",
+            "language": "compiled-d3d9-bytecode",
+            "features": ["binary_bytecode", "d3d9-bytecode"],
+            "issues": [
+                "Precompiled D3D9 SM2/3 binary bytecode cannot be translated at runtime; "
+                "provide HLSL or GLSL source"
+            ],
+            "warnings": [],
+            "hint": (
+                "Provide HLSL or GLSL source (legacy D3D9 SM2/3 bytecode is not DXBC "
+                "and is not handled by --transpile-dxbc)."
+            ),
         }
 
     text, _ = decode_text_auto(raw)
     clean = _strip_c_comments(text)
 
-    is_glsl = bool(re.search(r"\bgl_FragColor\b|\btexture2D\s*\(|\b#version\b", clean))
+    is_glsl = bool(
+        re.search(
+            r"\bgl_FragColor\b|\btexture2D\s*\(|\b#version\b|\blayout\s*\(\s*(?:location|std140)\b",
+            clean,
+        )
+    )
     is_hlsl = bool(
         re.search(
-            r"\b(?:tex2D|sampler_state|technique|register|Texture2D|SamplerState|"
-            r"float[234]\s+ps\s*\(|void\s+ps\s*\(|TEXCOORD0)\b",
+            r"\b(?:tex2D|sampler_state|technique|technique11|register|Texture2D|SamplerState|"
+            r"cbuffer|tbuffer|CompileShader|SetPixelShader|SetVertexShader)\b|"
+            r"\b(?:float[234]|void)\s+ps\s*\(",
+            clean,
+        )
+        or re.search(
+            r":\s*(?:TEXCOORD[0-9]|SV_Position|SV_Target[0-9]?|COLOR[0-9]?)\b",
+            clean,
+            flags=re.I,
+        )
+        or re.search(
+            r"\.\s*(?:Sample|SampleLevel|SampleBias|SampleGrad|Load|GetDimensions)\s*\(",
             clean,
         )
     )
@@ -1688,7 +1727,7 @@ def _inspect_shader(name: str, raw: bytes) -> dict[str, Any]:
 
     # Detect helper functions (functions other than vs / ps / main)
     func_names = re.findall(
-        r"\b(?:void|float[234]?|half[234]?|int|bool|vec[234])\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*\{",
+        r"\b(?:void|float[234]?|half[234]?|int|uint|bool|vec[234])\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*\{",
         clean,
     )
     helpers = [fn for fn in func_names if fn not in ("vs", "ps", "main")]
@@ -1696,39 +1735,102 @@ def _inspect_shader(name: str, raw: bytes) -> dict[str, Any]:
         features.append(f"helpers({len(helpers)})")
 
     # Detect shader models declared in technique passes
-    models = sorted(set(re.findall(r"\b(?:ps|vs|gs|cs|hs|ds)_[0-9]_[0-9a-z]\b", clean, flags=re.I)))
+    models = sorted(
+        set(re.findall(r"\b(?:ps|vs|gs|cs|hs|ds)_[0-9]_[0-9a-z]\b", clean, flags=re.I))
+    )
+
+    # Detect supported DX11 SM4/5 VS/PS features (natively translated by hlsl_glsl)
+    dx11_feature_hits: list[str] = []
+    for feat, pat, flags in (
+        ("Texture2D", r"\bTexture2D\b", 0),
+        ("SamplerState", r"\bSamplerState\b", 0),
+        ("Sample", r"\.\s*(?:Sample|SampleLevel|SampleBias|SampleGrad)\s*\(", 0),
+        ("Load", r"\.\s*Load\s*\(", 0),
+        ("GetDimensions", r"\.\s*GetDimensions\s*\(", 0),
+        ("cbuffer", r"\b(?:cbuffer|tbuffer)\b", 0),
+        ("SV_Position", r":\s*SV_Position\b", re.I),
+        ("SV_Target", r":\s*SV_Target[0-9]?\b", re.I),
+        ("technique11", r"\btechnique11\b", 0),
+        ("CompileShader", r"\bCompileShader\s*\(", 0),
+    ):
+        if re.search(pat, clean, flags=flags):
+            dx11_feature_hits.append(feat)
+
+    has_dx11_profile = any(
+        re.fullmatch(r"(?:ps|vs)_[45]_[01]", m, flags=re.I) for m in models
+    )
+    has_dx11_reg = bool(
+        re.search(r":\s*register\s*\(\s*[bt][0-9]+\s*\)", clean, flags=re.I)
+    )
+    if dx11_feature_hits or has_dx11_profile or has_dx11_reg:
+        features.append("dx11-sm4/5")
+        for feat in dx11_feature_hits:
+            if feat not in features:
+                features.append(feat)
+
     if models:
         features.extend(models)
 
-    # Unsupported SM4/5 features
-    if re.search(r"\bTexture(?:2D|3D|Cube|2DArray)\b", clean) or re.search(
-        r"\.\s*(?:Sample|SampleLevel|SampleGrad|SampleCmp|Load)\s*\(", clean
+    if re.search(r":\s*(?:COLOR[1-3]|SV_Target[1-3])\b", clean, flags=re.I):
+        features.append("mrt")
+
+    # Unsupported shader stages (GS / CS / HS / DS).
+    # Allow harmless `SetGeometryShader(NULL)` / `GeometryShader = NULL` boilerplate.
+    if (
+        re.search(r"\b(?:gs|cs|hs|ds)_[0-9]_[0-9a-z]\b", clean, flags=re.I)
+        or re.search(
+            r"\b(?:GeometryShader|ComputeShader|HullShader|DomainShader)\b"
+            r"(?!\s*=\s*(?:NULL|0)\b)",
+            clean,
+            flags=re.I,
+        )
+        or re.search(
+            r"\bSet(?:Geometry|Compute|Hull|Domain)Shader\s*\(\s*(?!(?:NULL|0)\s*\))",
+            clean,
+            flags=re.I,
+        )
+        or re.search(
+            r"\b(?:TriangleStream|PointStream|LineStream|InputPatch|OutputPatch|"
+            r"groupshared|GroupMemoryBarrierWithGroupSync|"
+            r"AllMemoryBarrierWithGroupSync|DeviceMemoryBarrierWithGroupSync)\b|"
+            r"\[\s*(?:maxvertexcount|numthreads|domain|partitioning|"
+            r"outputtopology|outputcontrolpoints|patchconstantfunc)\s*\(",
+            clean,
+            flags=re.I,
+        )
     ):
-        issues.append("SM4/SM5 Texture2D / .Sample() syntax is not supported by hlsl_glsl")
-    if re.search(r"\b(?:cbuffer|tbuffer|StructuredBuffer|RWTexture2D|RWStructuredBuffer)\b", clean):
-        issues.append("SM4/SM5 constant/structured buffers are not supported")
+        issues.append("Geometry/compute/tessellation shader stage is not supported")
+
+    # Unsupported DX11 buffer / non-2D texture / comparison sampler resources
     if re.search(
-        r"\b(?:GeometryShader|TriangleStream|PointStream|LineStream)\b|"
-        r"\[\s*(?:maxvertexcount|numthreads)\s*\(|"
-        r"\b(?:gs|cs|hs|ds)_[45]_0\b",
+        r"\b(?:RWStructuredBuffer|RWTexture1D|RWTexture2D|RWTexture3D|"
+        r"RWByteAddressBuffer|AppendStructuredBuffer|ConsumeStructuredBuffer|"
+        r"StructuredBuffer|ByteAddressBuffer|"
+        r"Texture1D|Texture1DArray|Texture2DArray|Texture2DMS|Texture2DMSArray|"
+        r"Texture3D|TextureCube|TextureCubeArray|SamplerComparisonState)\b|"
+        r"\bBuffer\s*<|"
+        r"\.\s*(?:SampleCmp|SampleCmpLevelZero)\s*\(",
+        clean,
+    ):
+        issues.append(
+            "Unsupported DX11 resource type (UAV/StructuredBuffer/non-2D texture/"
+            "comparison sampler is not supported)"
+        )
+
+    # MRT beyond 4 color attachments (COLOR4+ / SV_Target4+)
+    if re.search(
+        r":\s*(?:COLOR(?:[4-9]|[1-9][0-9]+)|SV_Target(?:[4-9]|[1-9][0-9]+))\b",
         clean,
         flags=re.I,
     ):
-        issues.append("Geometry/compute/tessellation shader stage is not supported")
-    if re.search(r"\b(?:ps|vs)_[45]_[01]\b", clean, flags=re.I):
-        issues.append("SM4/SM5 shader profile target (ps_4_0/ps_5_0) is not supported")
-    if re.search(r":\s*(?:COLOR[1-9]|SV_Target[1-9])\b", clean, flags=re.I):
-        issues.append("Multiple Render Targets (COLOR1+/SV_Target1+) are not supported")
+        issues.append(
+            "Multiple Render Targets beyond 4 attachments (COLOR4+/SV_Target4+) "
+            "are not supported"
+        )
 
     # Non-blocking translator cautions
-    if re.search(r"\b(?:tex2Dlod|tex2Dproj|tex2Dbias)\s*\(", clean):
-        warnings.append("Uses tex2Dlod/tex2Dproj/tex2Dbias (check GLSL ES2 compatibility)")
-    if re.search(r"\b(?:ddx|ddy)\s*\(", clean):
-        warnings.append("Uses screen-space derivatives ddx/ddy")
-    if re.search(r"\bclip\s*\(", clean):
-        warnings.append("Uses HLSL clip() intrinsic (requires manual discard check)")
-    if re.search(r":\s*SV_Target0?\b", clean, flags=re.I) and not issues:
-        warnings.append("Uses SV_Target semantic (SM4+ style)")
+    if re.search(r"\btex2Dproj\s*\(", clean):
+        warnings.append("Uses tex2Dproj() (verify projective UV compatibility)")
 
     language = "hlsl" if is_hlsl else ("glsl" if is_glsl else "unknown")
     status = "incompatible" if issues else ("warn" if warnings else "compatible")
@@ -1747,17 +1849,25 @@ def _is_dx11_shader_path(name: str) -> bool:
     return any(p in ("dx11", "d3d11") for p in parts)
 
 
+def _norm_parent_dir(name: str) -> str:
+    parent = Path(name).parent.as_posix().lower()
+    return "" if parent == "." else parent
+
+
 def run_check_shaders(vfs: ArtemisVfs) -> dict[str, Any]:
     shaders: list[dict[str, Any]] = []
     blockers: list[str] = []
     warnings: list[str] = []
 
-    # Collect .glsl shader stems in VFS as valid OpenGL fallbacks for dx11/ variants.
+    # Collect .glsl shader stems in VFS as valid OpenGL fallbacks.
     glsl_stems: set[str] = set()
+    compat_source_dir_stems: set[tuple[str, str]] = set()
     for norm_key, vf in vfs.files.items():
         p = Path(vf.name)
         if p.suffix.lower() == ".glsl":
-            glsl_stems.add(p.stem.lower())
+            stem_l = p.stem.lower()
+            glsl_stems.add(stem_l)
+            compat_source_dir_stems.add((_norm_parent_dir(vf.name), stem_l))
 
     for norm_key in sorted(vfs.files):
         vf = vfs.files[norm_key]
@@ -1775,22 +1885,34 @@ def run_check_shaders(vfs: ArtemisVfs) -> dict[str, Any]:
         info = _inspect_shader(vf.name, raw)
         shaders.append(info)
 
-    # Identify compatible non-DX11 shader stems (SM2/3 HLSL or GLSL) so Artemis
-    # DX11-only sidecar variants (`.../dx11/add.hlsl` paired with `.../add.hlsl`
-    # or `add.glsl`) are not falsely flagged as OpenGL blockers.
+    # Identify compatible source shader stems so incompatible DX11-only sidecar
+    # variants (e.g. `.../dx11/foo.cso` or `.../dx11/foo.hlsl` with GS/CS) paired
+    # with a compatible source/GLSL fallback are not falsely flagged as blockers.
     compat_non_dx11_stems: set[str] = set(glsl_stems)
     for info in shaders:
-        if info["status"] in ("compatible", "warn") and not _is_dx11_shader_path(info["file"]):
-            compat_non_dx11_stems.add(Path(info["file"]).stem.lower())
+        if info["status"] in ("compatible", "warn"):
+            stem_l = Path(info["file"]).stem.lower()
+            compat_source_dir_stems.add((_norm_parent_dir(info["file"]), stem_l))
+            if not _is_dx11_shader_path(info["file"]):
+                compat_non_dx11_stems.add(stem_l)
 
     for info in shaders:
         if info["status"] == "incompatible":
             stem_l = Path(info["file"]).stem.lower()
+            parent_l = _norm_parent_dir(info["file"])
             if _is_dx11_shader_path(info["file"]) and stem_l in compat_non_dx11_stems:
                 info["status"] = "dx11_optional"
                 info["note"] = (
-                    "DX11-only SM4/5 variant skipped on macOS OpenGL "
-                    "(compatible SM2/3 or GLSL fallback present)"
+                    "DX11-only variant skipped on macOS OpenGL "
+                    "(compatible source or GLSL fallback present)"
+                )
+            elif info["language"] in ("compiled-dxbc", "compiled-d3d9-bytecode") and (
+                (parent_l, stem_l) in compat_source_dir_stems or stem_l in glsl_stems
+            ):
+                info["status"] = "dx11_optional"
+                info["note"] = (
+                    "Precompiled shader bytecode skipped on macOS OpenGL "
+                    "(compatible source or GLSL fallback present)"
                 )
             else:
                 blockers.append(f"{info['file']}: {'; '.join(info['issues'])}")
@@ -1798,7 +1920,17 @@ def run_check_shaders(vfs: ArtemisVfs) -> dict[str, Any]:
             warnings.append(f"{info['file']}: {'; '.join(info['warnings'])}")
 
     compat_count = sum(1 for s in shaders if s["status"] == "compatible")
+    dx11_compat_count = sum(
+        1
+        for s in shaders
+        if s["status"] in ("compatible", "warn") and "dx11-sm4/5" in s["features"]
+    )
     dx11_opt_count = sum(1 for s in shaders if s["status"] == "dx11_optional")
+    dxbc_incompat_count = sum(
+        1
+        for s in shaders
+        if s["status"] == "incompatible" and s["language"] == "compiled-dxbc"
+    )
     warn_count = sum(1 for s in shaders if s["status"] == "warn")
     incompat_count = sum(1 for s in shaders if s["status"] == "incompatible")
     status = "fail" if blockers else ("warn" if warnings else "pass")
@@ -1806,7 +1938,9 @@ def run_check_shaders(vfs: ArtemisVfs) -> dict[str, Any]:
         "status": status,
         "total": len(shaders),
         "compatible": compat_count,
+        "dx11_compatible": dx11_compat_count,
         "dx11_optional": dx11_opt_count,
+        "dxbc_incompatible": dxbc_incompat_count,
         "glsl_fallback_count": len(glsl_stems),
         "warnings_count": warn_count,
         "incompatible": incompat_count,
@@ -2374,9 +2508,15 @@ def scan_game(
     game_dir_str = str(vfs.game_dir)
     save_rel = c2.get("effective", {}).get("SAVEPATH") or "savedata"
     win_save_example = str((vfs.game_dir / save_rel.replace("\\", "/")))
+    pack_cmd = (
+        f"python3 tools/artemis-pack-macos.py {shlex.quote(game_dir_str)} "
+        f"--install-applications"
+    )
+    if c4.get("dxbc_incompatible", 0) > 0:
+        pack_cmd += " --transpile-dxbc"
     next_commands = [
         "bash tools/build-macos.sh",
-        f"python3 tools/artemis-pack-macos.py {shlex.quote(game_dir_str)} --install-applications",
+        pack_cmd,
         f"python3 tools/artemis_save_converter.py win2mac {shlex.quote(win_save_example)} /path/to/mac/savedata",
     ]
 
@@ -2475,10 +2615,11 @@ def format_terminal_report(report: dict[str, Any], use_color: bool = False) -> s
 
     # 4. Shaders
     sh = c["shaders"]
+    dx11_sm_note = f" (dx11-sm4/5={sh['dx11_compatible']})" if sh.get("dx11_compatible") else ""
     dx11_note = f" dx11_optional={sh['dx11_optional']}" if sh.get("dx11_optional") else ""
     lines.append(
         f"4. HLSL Shaders           {_status_badge(sh['status'], use_color)} "
-        f"total={sh['total']} compatible={sh['compatible']}{dx11_note} "
+        f"total={sh['total']} compatible={sh['compatible']}{dx11_sm_note}{dx11_note} "
         f"warn={sh['warnings_count']} incompatible={sh['incompatible']}"
     )
     for sitem in sh["shaders"]:
@@ -2566,7 +2707,7 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         f"| 1 | Archive & Pack Chain | `{a['status'].upper()}` | mode=`{a['mode']}`, volumes={a['volume_count']}, unique_files={a['unique_files']}, loose_overrides={a['loose_overrides']}, system.ini={'yes' if a['has_system_ini'] else 'no'} |",
         f"| 2 | `system.ini` & Stage | `{s['status'].upper()}` | `{eff.get('WIDTH', '?')}x{eff.get('HEIGHT', '?')}`, encoding=`{s.get('encoding') or 'n/a'}`, boot=`{s.get('boot_script') or 'n/a'}` ({'found' if s.get('boot_exists') else 'missing'}) |",
         f"| 3 | Script & `e:tag` Coverage | `{sc['status'].upper()}` | **{sc['coverage_pct']:.1f}%** ({sc['matched_engine_tags']} engine, {sc['script_defined_tags']} script-defined, {sc['unknown_tag_count']} unknown across {sc['scripts_scanned']} scripts) |",
-        f"| 4 | HLSL Shaders | `{sh['status'].upper()}` | total={sh['total']} (compatible={sh['compatible']}, dx11_optional={sh.get('dx11_optional', 0)}, warn={sh['warnings_count']}, incompatible={sh['incompatible']}) |",
+        f"| 4 | HLSL Shaders | `{sh['status'].upper()}` | total={sh['total']} (compatible={sh['compatible']}, dx11-sm4/5={sh.get('dx11_compatible', 0)}, dx11_optional={sh.get('dx11_optional', 0)}, warn={sh['warnings_count']}, incompatible={sh['incompatible']}) |",
         f"| 5 | E-mote (`.psb`/`.mmo`) | `{em['status'].upper()}` | {em['note']} |",
         f"| 6 | Audio & Video | `{md['status'].upper()}` | videos={md['video_count']} (`*_m.ogv` alpha pairs={md['alpha_vfx_pair_count']}), `.ogg`={md['ogg_audio_count']}, `.sli`={md['sli_label_count']} |",
         f"| 7 | Native DLLs | `{nd['status'].upper()}` | disk_dlls={len(nd['dll_files'])}, unknown_dlls={len(nd['unknown_dll_files'])}, `callnative`={nd['callnative_total_calls']} |",
